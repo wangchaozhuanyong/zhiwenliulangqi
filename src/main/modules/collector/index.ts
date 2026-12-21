@@ -14,12 +14,14 @@ import {
   formatCurrencyAmount,
   resolveAisCurrency,
   resolveGcpCurrency,
+  type BillingSnapshot,
   type CollectorConfig,
   type CollectorFlaggedItem,
   type CollectorLogEntry,
   type CollectorRunState,
   type CollectorStartPayload,
-  type CollectorWebhookTestResult
+  type CollectorWebhookTestResult,
+  type ReadActivePageBillingResult
 } from '../../../shared/modules'
 import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../shared/sessions'
 import { partitionFor } from '../../browser/registry'
@@ -119,6 +121,7 @@ export interface CollectorModule {
   updateConfig(patch: Partial<CollectorConfig>): Promise<CollectorConfig>
   getState(): CollectorRunState
   startNow(payload?: CollectorStartPayload): Promise<CollectorRunState>
+  collectOneAccountNow(sessionId: string): Promise<ReadActivePageBillingResult>
   stop(): CollectorRunState
   clearLogs(): CollectorRunState
   testWebhook(urlOverride?: string): Promise<CollectorWebhookTestResult>
@@ -162,6 +165,7 @@ export function createCollectorModule(deps: {
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
   let powerResumeListener: (() => void) | null = null
   const activeHiddenWindows = new Set<BrowserWindow>()
+  const inFlightManualReads = new Map<string, Promise<ReadActivePageBillingResult>>()
   // 记录每个分区当前正在采集的隐藏 webContentsId，按 ID 精准拦截省流量（绝不影响前台浏览）
   const bandwidthSaverWebContentsIds = new Set<number>()
   const hookedSessions = new WeakSet<Electron.Session>()
@@ -883,6 +887,290 @@ export function createCollectorModule(deps: {
     rescheduleTimer({ fromStartup: true })
   }
 
+  /** 单号全自动后台直读：无论当前前台停在哪个页面，静默依次访问 GCP 结算/付款/赠金与 AI Studio 读取并入库 */
+  function collectOneAccountNow(sessionId: string): Promise<ReadActivePageBillingResult> {
+    if (!sessionId) {
+      return Promise.resolve({ ok: false, sessionId: '', error: '请先选中一个谷歌账号窗口' })
+    }
+    const existing = inFlightManualReads.get(sessionId)
+    if (existing) return existing
+
+    const run = (async (): Promise<ReadActivePageBillingResult> => {
+      const db = await deps.storage.load()
+      const cfg = normalizeCollectorConfig(db.collectorConfig)
+      const snap = await loadSnapshot()
+      const sessionItem = snap.sessions.find((s) => s.id === sessionId)
+      const accountName = sessionItem?.name || sessionId
+
+      // 1. 代理与硬熔断检查
+      const { proxy, killSwitchEnabled } = deps.proxyPool.resolveSessionUpstream(sessionId)
+      if (killSwitchEnabled && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
+        const detail = !proxy
+          ? '该账号未绑定代理 IP 且已开启断连硬熔断，请先绑定代理或在「设置」中关闭硬熔断'
+          : `代理 ${proxy.host} 已离线或禁用且开启硬熔断，请换绑在线代理后再读账单`
+        appendLog('warn', `[单号直读·熔断] ${accountName} — ${detail}`, { sessionId, accountName })
+        return { ok: false, sessionId, error: detail }
+      }
+
+      await deps.proxyBridge.applyForSession(sessionId)
+      deps.antiLeak.applyForSession(sessionId)
+
+      const partition = partitionFor(sessionId)
+      const targetSession = session.fromPartition(partition)
+      if (cfg.saveBandwidth) {
+        ensureBandwidthHook(targetSession)
+      }
+
+      const controller = new AbortController()
+      const overallTimeout = setTimeout(() => controller.abort(), 50_000)
+      const signal = controller.signal
+
+      const hiddenWin = new BrowserWindow({
+        show: false,
+        width: 1280,
+        height: 840,
+        webPreferences: {
+          partition,
+          sandbox: true,
+          contextIsolation: true,
+          backgroundThrottling: false
+        }
+      })
+      activeHiddenWindows.add(hiddenWin)
+      const wcId = hiddenWin.webContents.id
+      if (cfg.saveBandwidth) {
+        bandwidthSaverWebContentsIds.add(wcId)
+      }
+
+      appendLog('info', `[单号直读] 开始自动后台读取「${accountName}」GCP 结算、赠金与 AI Studio 账单…`, {
+        sessionId,
+        accountName
+      })
+
+      let latestSnap: BillingSnapshot | null = null
+      let gcpOk = false
+      let aisOk = false
+      let hitNeedLogin = false
+      let noBillingAccount = false
+      let lastErr = ''
+
+      try {
+        // Step A: 打开 GCP Billing 入口并自动发现 18 位结算账号 ID
+        const loaded = await loadUrlAndWait(hiddenWin, gcpVtBillingProvider.defaultUrl, signal)
+        if (!signal.aborted && loaded && !hiddenWin.isDestroyed()) {
+          let discovery = await inspectBillingPageState(hiddenWin.webContents)
+          const waitStart = Date.now()
+          while (
+            !signal.aborted &&
+            !hiddenWin.isDestroyed() &&
+            !discovery.needLogin &&
+            !discovery.billingAccountId &&
+            !discovery.noBillingAccount &&
+            Date.now() - waitStart < 14_000
+          ) {
+            await abortableSleep(650, signal)
+            if (signal.aborted || hiddenWin.isDestroyed()) break
+            discovery = await inspectBillingPageState(hiddenWin.webContents)
+          }
+
+          if (discovery.needLogin) {
+            hitNeedLogin = true
+            await deps.billing.recordProviderResult(
+              sessionId,
+              {
+                ok: false,
+                platform: 'gcp_vt',
+                pageUrl: discovery.href,
+                currency: 'USD',
+                rawText: null,
+                rawAmount: null,
+                needLogin: true,
+                error: '检测到 Google 登录页面，请先在该账号窗口完成登录'
+              },
+              'manual_read'
+            )
+            appendLog('warn', `[单号直读·需登录] ${accountName} — 未登录谷歌云或登录态已过期`, {
+              sessionId,
+              accountName
+            })
+            return {
+              ok: false,
+              sessionId,
+              platform: 'gcp_vt',
+              needLogin: true,
+              error: `「${accountName}」未登录谷歌云或登录态已过期，请先在右侧完成登录后再点读账单`
+            }
+          }
+
+          if (discovery.billingAccountId && !signal.aborted && !hiddenWin.isDestroyed()) {
+            const billingId = discovery.billingAccountId
+
+            // Step B1: 直达 /billing/<ID>/payment 读取 GCP 后付费 + 内嵌 AI Studio 预付费 (Cloud Prepay)
+            const payUrl = `https://console.cloud.google.com/billing/${billingId}/payment?hl=zh-CN`
+            const payLoaded = await loadUrlAndWait(hiddenWin, payUrl, signal)
+            if (payLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+              const payWaitStart = Date.now()
+              let payState = await inspectBillingPageState(hiddenWin.webContents)
+              while (
+                !signal.aborted &&
+                !hiddenWin.isDestroyed() &&
+                !payState.needLogin &&
+                !payState.hasPaymentIframeReady &&
+                Date.now() - payWaitStart < 16_000
+              ) {
+                await abortableSleep(700, signal)
+                if (signal.aborted || hiddenWin.isDestroyed()) break
+                payState = await inspectBillingPageState(hiddenWin.webContents)
+              }
+              if (!signal.aborted && !hiddenWin.isDestroyed()) {
+                await abortableSleep(900, signal)
+              }
+
+              const payRes = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+
+              // Step B2: 顺手直达 /billing/<ID>/credits 读取赠金剩余金额与剩余天数
+              let creditsInfo: Awaited<ReturnType<typeof extractCreditsFromWebContents>> | null = null
+              if (!signal.aborted && !hiddenWin.isDestroyed()) {
+                const creditsUrl = `https://console.cloud.google.com/billing/${billingId}/credits?hl=zh-CN`
+                const credLoaded = await loadUrlAndWait(hiddenWin, creditsUrl, signal)
+                if (credLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+                  await abortableSleep(3200, signal)
+                  if (!signal.aborted && !hiddenWin.isDestroyed()) {
+                    creditsInfo = await extractCreditsFromWebContents(hiddenWin.webContents)
+                  }
+                }
+              }
+
+              const mergedGcpRes = {
+                ...payRes,
+                trialRemaining:
+                  creditsInfo?.found && creditsInfo.trialRemaining !== null
+                    ? creditsInfo.trialRemaining
+                    : (payRes.trialRemaining ?? null),
+                trialDaysLeft: creditsInfo?.trialDaysLeft ?? payRes.trialDaysLeft ?? null
+              }
+              latestSnap = await deps.billing.recordProviderResult(
+                sessionId,
+                mergedGcpRes,
+                'manual_read'
+              )
+              if (mergedGcpRes.ok) {
+                gcpOk = true
+              } else if (mergedGcpRes.error) {
+                lastErr = mergedGcpRes.error
+              }
+
+              if (payRes.companionAiStudio?.ok) {
+                latestSnap = await deps.billing.recordProviderResult(
+                  sessionId,
+                  payRes.companionAiStudio,
+                  'manual_read'
+                )
+                aisOk = true
+              }
+            }
+          } else if (!signal.aborted && !hiddenWin.isDestroyed()) {
+            const res = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+            latestSnap = await deps.billing.recordProviderResult(sessionId, res, 'manual_read')
+            if (res.noBillingAccount) {
+              noBillingAccount = true
+            }
+            if (res.error) lastErr = res.error
+          }
+        } else {
+          lastErr = '无法打开谷歌云结算页，请检查网络或代理连通性'
+        }
+
+        // Step C: 若 /payment 未读到内嵌 AI Studio 预付钱包，再兜底访问 AI Studio 页面
+        if (!aisOk && !hitNeedLogin && !signal.aborted && !hiddenWin.isDestroyed()) {
+          const aisLoaded = await loadUrlAndWait(hiddenWin, aiStudioBillingProvider.defaultUrl, signal)
+          if (aisLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+            await abortableSleep(SPA_SETTLE_MS, signal)
+            if (!signal.aborted && !hiddenWin.isDestroyed()) {
+              const aisRes = await aiStudioBillingProvider.extractFromWebContents(
+                hiddenWin.webContents
+              )
+              latestSnap = await deps.billing.recordProviderResult(sessionId, aisRes, 'manual_read', {
+                silentError: gcpOk && !aisRes.needLogin
+              })
+              if (aisRes.ok) {
+                aisOk = true
+              } else if (!gcpOk && aisRes.error && !lastErr) {
+                lastErr = aisRes.error
+              }
+            }
+          }
+        }
+
+        if ((gcpOk || aisOk) && latestSnap) {
+          const gCur = resolveGcpCurrency(latestSnap)
+          const aCur = resolveAisCurrency(latestSnap)
+          const parts: string[] = []
+          if (gcpOk && latestSnap.gcpBalance !== null) {
+            const gText =
+              latestSnap.gcpBalance < 0
+                ? `GCP 欠款 ${formatCurrencyAmount(Math.abs(latestSnap.gcpBalance), gCur)}`
+                : `GCP 余 ${formatCurrencyAmount(latestSnap.gcpBalance, gCur)}`
+            parts.push(gText)
+          }
+          if (latestSnap.gcpTrialRemaining !== null && latestSnap.gcpTrialRemaining > 0) {
+            const daysPart =
+              latestSnap.gcpTrialDaysLeft !== null ? `(${latestSnap.gcpTrialDaysLeft}天)` : ''
+            parts.push(`赠金 ${formatCurrencyAmount(latestSnap.gcpTrialRemaining, gCur)}${daysPart}`)
+          }
+          if (aisOk && latestSnap.aisBalance !== null) {
+            const aText =
+              latestSnap.aisBalance < 0
+                ? `AI Studio 欠款 ${formatCurrencyAmount(Math.abs(latestSnap.aisBalance), aCur)}`
+                : `AI Studio 余 ${formatCurrencyAmount(latestSnap.aisBalance, aCur)}`
+            parts.push(aText)
+          }
+
+          const summaryText = `「${accountName}」读账单完成：${parts.join(' · ') || '已更新账单记录'}`
+          appendLog('ok', `[单号直读成功] ${summaryText}`, { sessionId, accountName })
+          return {
+            ok: true,
+            sessionId,
+            platform: gcpOk ? 'gcp_vt' : 'ai_studio',
+            currency: gcpOk ? gCur : aCur,
+            rawText: gcpOk ? (latestSnap.gcpRawText ?? undefined) : (latestSnap.aisRawText ?? undefined),
+            rawAmount: gcpOk ? latestSnap.gcpRawAmount : latestSnap.aisRawAmount,
+            normalizedBalance: gcpOk ? latestSnap.gcpBalance : latestSnap.aisBalance,
+            debtAmount: gcpOk ? latestSnap.gcpDebt : latestSnap.aisDebt,
+            trialRemaining: latestSnap.gcpTrialRemaining,
+            trialDaysLeft: latestSnap.gcpTrialDaysLeft,
+            billingStatus: latestSnap.gcpBillingStatus,
+            gcpCurrency: gCur,
+            gcpBalance: latestSnap.gcpBalance,
+            gcpDebt: latestSnap.gcpDebt,
+            aisCurrency: aCur,
+            aisBalance: latestSnap.aisBalance,
+            aisDebt: latestSnap.aisDebt,
+            summaryText
+          }
+        }
+
+        const errMsg = noBillingAccount
+          ? `「${accountName}」暂未开通 Google Cloud 结算账号，请先在右侧完成开通/绑卡后再读账单`
+          : lastErr || `未能从「${accountName}」读取到有效 GCP 或 AI Studio 账单金额`
+        appendLog('warn', `[单号直读未读到] ${accountName} — ${errMsg}`, { sessionId, accountName })
+        return { ok: false, sessionId, error: errMsg }
+      } finally {
+        clearTimeout(overallTimeout)
+        bandwidthSaverWebContentsIds.delete(wcId)
+        activeHiddenWindows.delete(hiddenWin)
+        if (!hiddenWin.isDestroyed()) {
+          hiddenWin.destroy()
+        }
+      }
+    })().finally(() => {
+      inFlightManualReads.delete(sessionId)
+    })
+
+    inFlightManualReads.set(sessionId, run)
+    return run
+  }
+
   function registerIpc(): void {
     ipcMain.handle(COLLECTOR_CHANNELS.getConfig, () => getConfig())
     ipcMain.handle(COLLECTOR_CHANNELS.updateConfig, (_e, patch: Partial<CollectorConfig>) =>
@@ -921,6 +1209,7 @@ export function createCollectorModule(deps: {
     updateConfig,
     getState,
     startNow,
+    collectOneAccountNow,
     stop,
     clearLogs,
     testWebhook,

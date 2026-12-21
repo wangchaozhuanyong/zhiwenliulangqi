@@ -73,6 +73,7 @@ export interface BillingLedgerModule {
   getExchangeRates(): Promise<ExchangeRatesSnapshot>
   refreshExchangeRates(): Promise<RefreshExchangeRatesResult>
   updateExchangeRates(patch: Record<string, number>): Promise<ExchangeRatesSnapshot>
+  setAutoCollector(fn: (sessionId: string) => Promise<ReadActivePageBillingResult>): void
   recordProviderResult(
     sessionId: string,
     extracted: ProviderExtractResult,
@@ -90,6 +91,13 @@ export function createBillingLedgerModule(deps: {
   registry: SessionBrowserRegistry
   getMainWindow: () => BrowserWindow | null
 }): BillingLedgerModule {
+  let autoCollectorFn: ((sessionId: string) => Promise<ReadActivePageBillingResult>) | null = null
+
+  function setAutoCollector(
+    fn: (sessionId: string) => Promise<ReadActivePageBillingResult>
+  ): void {
+    autoCollectorFn = fn
+  }
   function broadcastBilling(): void {
     const win = deps.getMainWindow()
     if (!win || win.isDestroyed()) return
@@ -343,6 +351,11 @@ export function createBillingLedgerModule(deps: {
     if (!sessionId) {
       return { ok: false, sessionId: '', error: '请先选中一个谷歌账号窗口' }
     }
+    // 优先走全自动后台双平台直读：不管当前停在哪个网页，自动依次读取 GCP 结算 + 赠金 + AI Studio，不打断前台浏览
+    if (autoCollectorFn) {
+      return autoCollectorFn(sessionId)
+    }
+
     const activeId = deps.registry.getActiveSessionId()
     if (activeId !== sessionId) {
       return { ok: false, sessionId, error: '目标账号不是当前激活窗口，请先切换到该窗口' }
@@ -614,6 +627,7 @@ export function createBillingLedgerModule(deps: {
     getExchangeRates,
     refreshExchangeRates,
     updateExchangeRates,
+    setAutoCollector,
     recordProviderResult,
     readActivePage,
     manualUpsert,

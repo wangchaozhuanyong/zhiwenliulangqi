@@ -177,6 +177,14 @@ export interface ReadActivePageBillingResult {
   trialRemaining?: number | null
   trialDaysLeft?: number | null
   billingStatus?: string | null
+  /** 全自动单号双平台直读汇总字段 */
+  gcpCurrency?: string
+  gcpBalance?: number | null
+  gcpDebt?: number | null
+  aisCurrency?: string
+  aisBalance?: number | null
+  aisDebt?: number | null
+  summaryText?: string
   needLogin?: boolean
   error?: string
   debugHint?: string

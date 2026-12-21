@@ -244,10 +244,24 @@ export default function GoogleQuickBar(): React.JSX.Element {
   const handleReadCurrentBill = async (): Promise<void> => {
     if (!activeSession) return
     setReadingBill(true)
+    const msgKey = `read-bill-${activeSession.id}`
+    message.loading({
+      key: msgKey,
+      content: `正在后台自动进入 GCP 结算、赠金与 AI Studio 读取「${activeSession.name}」账单（无需切页）…`,
+      duration: 0
+    })
     try {
       const res = await readActivePageBilling(activeSession.id)
       if (!res.ok) {
-        message.warning(res.error || '未识别到账单数字')
+        message.warning({
+          key: msgKey,
+          content: res.error || '未识别到账单数字',
+          duration: 6
+        })
+        return
+      }
+      if (res.summaryText) {
+        message.success({ key: msgKey, content: res.summaryText, duration: 6 })
         return
       }
       const platformLabel = res.platform === 'gcp_vt' ? 'GCP/VT' : 'AI Studio'
@@ -263,9 +277,11 @@ export default function GoogleQuickBar(): React.JSX.Element {
         res.trialRemaining !== null && res.trialRemaining !== undefined
           ? ` · 赠金余 ${formatCurrencyAmount(res.trialRemaining, cur)}`
           : ''
-      message.success(
-        `${platformLabel} [${cur}] 读取成功：原值 ${res.rawText ?? '—'} → ${balText}${trialText}`
-      )
+      message.success({
+        key: msgKey,
+        content: `${platformLabel} [${cur}] 读取成功：原值 ${res.rawText ?? '—'} → ${balText}${trialText}`,
+        duration: 6
+      })
     } finally {
       setReadingBill(false)
     }
@@ -607,10 +623,10 @@ export default function GoogleQuickBar(): React.JSX.Element {
               className="cd-btn cd-btn-soft"
               style={{ height: 24, padding: '0 8px', fontSize: 11 }}
               disabled={readingBill}
-              title="从当前打开的谷歌云 Billing/VT 或 AI Studio 网页提取账单并按双口径换算入库"
+              title="任意页面点击即可自动在后台读取本号 GCP 余额、赠金与 AI Studio 余额（无需手动切页，也不打断当前浏览）"
               onClick={() => void handleReadCurrentBill()}
             >
-              <span>{readingBill ? '读取中...' : '⚡ 读账单'}</span>
+              <span>{readingBill ? '⏳ 自动读取中...' : '⚡ 读账单'}</span>
             </button>
           )}
         </div>

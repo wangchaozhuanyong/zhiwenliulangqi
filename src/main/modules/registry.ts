@@ -102,6 +102,7 @@ export async function registerCloudDockModules(deps: {
     billing,
     getMainWindow: deps.getMainWindow
   })
+  billing.setAutoCollector((sessionId) => collector.collectOneAccountNow(sessionId))
 
   settings.registerIpc()
   accounts.registerIpc()

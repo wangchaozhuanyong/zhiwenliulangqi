@@ -34,6 +34,7 @@ export default function BillingDashboardView(): React.JSX.Element {
   const billing = useCloudDockStore((s) => s.billing)
   const exchangeRates = useCloudDockStore((s) => s.exchangeRates)
   const manualUpsertBilling = useCloudDockStore((s) => s.manualUpsertBilling)
+  const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
   const exportBillingCsv = useCloudDockStore((s) => s.exportBillingCsv)
   const refreshExchangeRates = useCloudDockStore((s) => s.refreshExchangeRates)
   const updateExchangeRates = useCloudDockStore((s) => s.updateExchangeRates)
@@ -46,6 +47,7 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [exporting, setExporting] = useState(false)
+  const [readingIds, setReadingIds] = useState<Record<string, boolean>>({})
 
   // 手工校准弹窗（支持 GCP 与 AI Studio 独立选币种）
   const [editTarget, setEditTarget] = useState<StoredSession | null>(null)
@@ -262,6 +264,34 @@ export default function BillingDashboardView(): React.JSX.Element {
       }
     } finally {
       setExporting(false)
+    }
+  }
+
+  const handleReadOneRow = async (s: StoredSession): Promise<void> => {
+    setReadingIds((prev) => ({ ...prev, [s.id]: true }))
+    const msgKey = `dash-read-${s.id}`
+    message.loading({
+      key: msgKey,
+      content: `正在后台自动读取「${s.name}」GCP 结算、赠金与 AI Studio 账单…`,
+      duration: 0
+    })
+    try {
+      const res = await readActivePageBilling(s.id)
+      if (!res.ok) {
+        message.warning({ key: msgKey, content: res.error || '未读取到有效账单', duration: 6 })
+      } else {
+        message.success({
+          key: msgKey,
+          content: res.summaryText || `「${s.name}」账单已更新`,
+          duration: 6
+        })
+      }
+    } finally {
+      setReadingIds((prev) => {
+        const next = { ...prev }
+        delete next[s.id]
+        return next
+      })
     }
   }
 
@@ -616,12 +646,21 @@ export default function BillingDashboardView(): React.JSX.Element {
                           <span className="cd-mono" style={{ fontSize: 11, color: 'var(--cd-text-faint)' }}>
                             {fmtTime(latestTs)}
                           </span>
+                          <button
+                            type="button"
+                            className="cd-btn cd-btn-soft"
+                            disabled={Boolean(readingIds[s.id])}
+                            title="无需打开窗口，直接后台自动读取该号 GCP 余额、赠金与 AI Studio 余额"
+                            onClick={() => void handleReadOneRow(s)}
+                          >
+                            {readingIds[s.id] ? '读取中…' : '⚡ 读账单'}
+                          </button>
                           <button type="button" className="cd-btn" onClick={() => openEditModal(s)}>
                             校准
                           </button>
                           <button
                             type="button"
-                            className="cd-btn cd-btn-soft"
+                            className="cd-btn"
                             onClick={() => {
                               void selectSession(s.id)
                               setActiveView('workbench')
