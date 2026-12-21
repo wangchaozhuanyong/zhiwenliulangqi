@@ -693,38 +693,28 @@ function Toolbar({
         void state.focusPane(paneId)
       }}
     >
-      {/* 导航钮组（步骤 2：自绘 glyph + 悬停气泡 TooltipSlot 槽，.chrome-tools 同构——
-          四件套单点接线；React 焦点事件按 focusin/focusout 冒泡，内层 button 聚焦
-          即达 span。原生 title 提示退役，气泡 label 渲染期经 kind 动态取——刷新/停止
-          共用一槽，加载态翻转时按钮与文案即时跟随）。
-          后退/前进：主窗口已移侧栏顶行（第八轮「顶栏融壳」），仅独立窗渲染本条；
-          刷新/停止：2026-12-16 用户裁决移至地址栏左侧（原右端 .chrome-omnibox-action
-          内嵌钮退役），两窗同位、工具栏左起第一钮 */}
+      {/* 导航钮组：统一在地址栏左侧显示 后退(←) / 前进(→) / 刷新或停止(↻/✕)，主窗口与独立窗口及分栏保持一致 */}
       <div className="chrome-nav">
-        {windowIdentity.mode === 'independent' && (
-          <>
-            <TooltipSlot label={backLabel} onEnter={showToolsPop} onLeave={hideToolsPop}>
-              <button
-                type="button"
-                aria-label={backLabel}
-                disabled={!activeTab?.canGoBack}
-                onClick={goBack}
-              >
-                <NavChevron direction="left" />
-              </button>
-            </TooltipSlot>
-            <TooltipSlot label={forwardLabel} onEnter={showToolsPop} onLeave={hideToolsPop}>
-              <button
-                type="button"
-                aria-label={forwardLabel}
-                disabled={!activeTab?.canGoForward}
-                onClick={goForward}
-              >
-                <NavChevron direction="right" />
-              </button>
-            </TooltipSlot>
-          </>
-        )}
+        <TooltipSlot label={backLabel} onEnter={showToolsPop} onLeave={hideToolsPop}>
+          <button
+            type="button"
+            aria-label={backLabel}
+            disabled={!activeTab?.canGoBack}
+            onClick={goBack}
+          >
+            <NavChevron direction="left" />
+          </button>
+        </TooltipSlot>
+        <TooltipSlot label={forwardLabel} onEnter={showToolsPop} onLeave={hideToolsPop}>
+          <button
+            type="button"
+            aria-label={forwardLabel}
+            disabled={!activeTab?.canGoForward}
+            onClick={goForward}
+          >
+            <NavChevron direction="right" />
+          </button>
+        </TooltipSlot>
         <TooltipSlot
           label={reloadLabel}
           keyText={reloadKeyText}
