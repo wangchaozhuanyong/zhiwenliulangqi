@@ -1,5 +1,5 @@
 // Phase 2 智能代理池中心：支持千条级代理池流畅分页管理 + 单 IP 限绑 1~1000 + 文件/文本/API 批量导入 + 10 并发测活（可中途停止）+ 清理离线
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Checkbox, Input, InputNumber, Modal, Popconfirm, Select } from 'antd'
 import { computeProxyPoolStats, type ProxyKind, type ProxyPoolProtocol } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
@@ -109,9 +109,12 @@ export default function ProxyPoolView(): React.JSX.Element {
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, totalPages)
 
-  useEffect(() => {
+  const filterKey = `${search}\0${typeFilter}\0${availFilter}\0${pageSize}`
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey)
     setPage(1)
-  }, [search, typeFilter, availFilter, pageSize])
+  }
 
   const pagedRows = useMemo(() => {
     const start = (safePage - 1) * pageSize

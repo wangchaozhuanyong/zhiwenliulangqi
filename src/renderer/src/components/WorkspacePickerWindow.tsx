@@ -1,4 +1,5 @@
 import { UpdateDetailsSheet } from './UpdateDetailsSheet'
+import { VtPolicyConfirmSheet, VtProjectPickerSheet } from './VtApiSheets'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { type WorkspacePickerContext } from '../../../shared/dialog'
 import appIcon from '../../../../resources/icon.png'
@@ -312,6 +313,8 @@ export default function WorkspacePickerWindow(): React.JSX.Element {
   }
 
   if (context?.kind === 'app-update') return <UpdateDetailsSheet context={context} />
+  if (context?.kind === 'vt-project-select') return <VtProjectPickerSheet context={context} />
+  if (context?.kind === 'vt-policy-confirm') return <VtPolicyConfirmSheet context={context} />
 
   const title = context
     ? isRename

@@ -187,9 +187,10 @@ export function extractProxyLinesFromApiBody(bodyText: string): string[] {
 }
 
 function toPublicItem(record: StoredProxyRecord, boundSessionIds: string[]): ProxyPoolItem {
-  const { passwordEnc: _enc, ...rest } = record
+  const clone: Partial<StoredProxyRecord> = { ...record }
+  delete clone.passwordEnc
   return {
-    ...rest,
+    ...(clone as Omit<StoredProxyRecord, 'passwordEnc'>),
     boundSessionIds,
     boundCount: boundSessionIds.length
   }
@@ -486,7 +487,7 @@ export function createProxyPoolModule(deps: {
     const idSet = new Set((proxyIds || []).filter(Boolean))
     if (idSet.size === 0) return 0
     let removedCount = 0
-    let affectedSessionIds: string[] = []
+    const affectedSessionIds: string[] = []
     await deps.storage.mutate((db) => {
       const before = db.proxies.length
       db.proxies = db.proxies.filter((p) => !idSet.has(p.id))

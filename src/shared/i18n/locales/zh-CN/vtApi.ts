@@ -1,0 +1,79 @@
+// Vertex API Key 右键自动化文案（源语言 zh-CN）
+export const vtApi = {
+  menuEntry: '执行 VT API',
+  steps: {
+    lock_session: '锁定会话',
+    select_project: '确认项目',
+    check_readiness: '检查可用性',
+    handle_policy: '处理策略',
+    create_key: '创建并回读',
+    deliver: '交付密钥'
+  },
+  status: {
+    idle: '空闲',
+    locking_session: '正在切换并锁定账号会话…',
+    selecting_project: '正在核对 Google Cloud 项目…',
+    checking_readiness: '正在检查登录态、权限与 Vertex AI API…',
+    handling_policy: '正在检查 API 密钥创建策略…',
+    creating_key: '正在点击创建 API 密钥…',
+    verifying_readback: '正在回读校验新凭证与权限范围…',
+    paused: '已暂停，等待人工处理',
+    created: '已创建',
+    created_syncing: '已创建（同步中）',
+    verified_manual: '已测通',
+    cancelled: '已停止',
+    failed: '执行失败'
+  },
+  pauseReasons: {
+    session_switched: '检测到当前激活账号已切换，任务已安全暂停；点「继续」将切回原账号并重新校验。',
+    tab_switched: '检测到已切换离任务标签页，任务已暂停；点「继续」将回到锁定标签并复验。',
+    tab_closed: '任务专用标签页已被关闭，任务已暂停；点「继续」将在原会话重新打开并核验。',
+    unexpected_domain: '页面已离开 Google Cloud 官方控制台域，已停止自动化点击。',
+    login_required: '当前账号未登录 Google Cloud 或登录态已过期，请在右侧完成登录后点「继续」。',
+    mfa_required: '检测到 Google 安全验证（2FA），请在右侧完成验证后点「继续」。',
+    project_access_denied: '当前登录身份无权访问所选项目，请确认项目权限后点「继续」。',
+    billing_restricted: '当前项目结算状态受限或未启用结算，请在右侧处理结算问题后点「继续」。',
+    policy_admin_required:
+      '受组织策略 iam.managed.disableServiceAccountApiKeyCreation 拦截，当前身份缺少组织策略编辑权限。请由管理员处理后点「继续」重检有效策略。',
+    policy_complex:
+      '检测到复杂继承策略或条件规则，为避免误改已停止自动写入。请由管理员处理后点「继续」。',
+    dom_changed: '未能匹配到预期的 Google 控制台页面结构（可能已改版），已停在当前页保留状态。',
+    ambiguous_control: '页面匹配到多个同名操作控件，为防误操作已停止点击，请人工核对。',
+    write_unconfirmed_retryable:
+      '创建请求超时或断连，经回读原项目确认尚未建出新密钥。可人工点击「重试创建」。'
+  },
+  dialogs: {
+    enableApiTitle: '启用 Vertex AI API 确认',
+    enableApiMessage: '项目「{projectId}」尚未启用 Vertex AI API（aiplatform.googleapis.com）。',
+    enableApiDetail:
+      '是否允许脚本在当前锁定项目的 Google 控制台页点击一次「启用」按钮，并在启用完成后继续创建 Vertex API Key？',
+    enableApiConfirm: '确认启用并继续',
+    cancel: '取消',
+    projectPickerTitle: '选择要创建 Vertex API Key 的 Google Cloud 项目',
+    projectPickerDesc: '账号「{account}」下检测到多个可访问项目或当前位于总览页，请以真实项目 ID 为准：',
+    projectPickerSearchPlaceholder: '搜索项目名称或项目 ID…',
+    projectPickerCurrentBadge: '当前页',
+    projectPickerConfirm: '确认项目并继续',
+    policySheetTitle: '确认组织策略变更（仅绑定当前项目）',
+    policySheetDesc:
+      '检测到项目「{projectId}」受策略 iam.managed.disableServiceAccountApiKeyCreation 拦截，当前身份具备策略编辑权限。',
+    policyScopeLabel: '作用范围',
+    policyScopeValue: '仅项目 {projectId}（不改组织级全局规则）',
+    policyEnforcementLabel: '执行方式',
+    policyEnforcementValue: '保持强制执行（Enforced），仅追加允许的服务',
+    policyExistingLabel: '当前已确认的 allowedServices',
+    policyExistingEmpty: '（空列表）',
+    policyAppendLabel: '本次将追加的服务',
+    policyConfirmBtn: '确认提交策略变更'
+  },
+  actions: {
+    resume: '继续',
+    retryCreate: '重试创建',
+    reverify: '重新核验',
+    stop: '停止',
+    close: '收起',
+    openKeyDetails: '打开 Google 密钥详情',
+    recordManualTest: '记录联通单测',
+    alreadyRunningHint: '当前已有一项 VT API 任务在运行，已为你定位到该任务进度'
+  }
+}

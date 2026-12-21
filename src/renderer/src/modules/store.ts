@@ -38,7 +38,11 @@ import {
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
   type UpdateAccountMetaPayload,
-  type UpdateProxyPayload
+  type UpdateProxyPayload,
+  type VtApiActionResult,
+  type VtApiCredentialRecord,
+  type VtApiRecordManualTestPayload,
+  type VtApiTaskState
 } from '../../../shared/modules'
 
 interface CloudDockState {
@@ -56,6 +60,8 @@ interface CloudDockState {
   exchangeRates: ExchangeRatesSnapshot
   collectorConfig: CollectorConfig
   collectorState: CollectorRunState
+  vtApiState: VtApiTaskState | null
+  vtApiRecords: Record<string, VtApiCredentialRecord>
   init: () => Promise<void>
   setActiveView: (view: CloudDockViewId) => void
   setOverlayModalOpen: (open: boolean) => void
@@ -99,6 +105,15 @@ interface CloudDockState {
   stopCollector: () => Promise<CollectorRunState>
   clearCollectorLogs: () => Promise<CollectorRunState>
   testCollectorWebhook: (urlOverride?: string) => Promise<CollectorWebhookTestResult>
+  // Phase 6 Vertex API Key Automation Actions
+  startVtApi: (sessionId: string) => Promise<VtApiActionResult>
+  resumeVtApi: (taskId: string) => Promise<VtApiActionResult>
+  retryVtApiCreate: (taskId: string) => Promise<VtApiActionResult>
+  reverifyVtApi: (taskId: string) => Promise<VtApiActionResult>
+  cancelVtApi: (taskId: string) => Promise<VtApiActionResult>
+  dismissVtApi: () => Promise<VtApiActionResult>
+  openVtApiKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
+  recordVtApiManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
 }
 
 let inited = false
@@ -110,6 +125,8 @@ let unsubBilling: (() => void) | null = null
 let unsubRates: (() => void) | null = null
 let unsubCollectorState: (() => void) | null = null
 let unsubCollectorConfig: (() => void) | null = null
+let unsubVtApiState: (() => void) | null = null
+let unsubVtApiRecords: (() => void) | null = null
 
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
@@ -128,6 +145,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   billing: {},
   exchangeRates: { ...DEFAULT_EXCHANGE_RATES_SNAPSHOT, rates: { ...DEFAULT_EXCHANGE_RATES_SNAPSHOT.rates } },
   collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
+  vtApiState: null,
+  vtApiRecords: {},
   collectorState: {
     running: false,
     startedAt: null,
@@ -172,6 +191,12 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubCollectorConfig = window.api.cloudDock.collector.onConfigChanged((collectorConfig) => {
         set({ collectorConfig })
       })
+      unsubVtApiState = window.api.cloudDock.vtApi.onStateChanged((vtApiState) => {
+        set({ vtApiState })
+      })
+      unsubVtApiRecords = window.api.cloudDock.vtApi.onRecordsChanged((vtApiRecords) => {
+        set({ vtApiRecords })
+      })
       const boot = await window.api.cloudDock.bootstrap()
       set({
         initialized: true,
@@ -182,7 +207,9 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
         billing: boot.billing,
         exchangeRates: boot.exchangeRates ?? DEFAULT_EXCHANGE_RATES_SNAPSHOT,
         collectorConfig: boot.collectorConfig,
-        collectorState: boot.collectorState
+        collectorState: boot.collectorState,
+        vtApiState: boot.vtApiState ?? null,
+        vtApiRecords: boot.vtApiRecords ?? {}
       })
     } catch (error) {
       inited = false
@@ -194,6 +221,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubRates?.()
       unsubCollectorState?.()
       unsubCollectorConfig?.()
+      unsubVtApiState?.()
+      unsubVtApiRecords?.()
       console.error('[clouddock] 初始化失败:', error)
     }
   },
@@ -356,6 +385,52 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   testCollectorWebhook: async (urlOverride) => {
     return window.api.cloudDock.collector.testWebhook(urlOverride)
+  },
+
+  startVtApi: async (sessionId) => {
+    const res = await window.api.cloudDock.vtApi.start(sessionId)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
+  },
+
+  resumeVtApi: async (taskId) => {
+    const res = await window.api.cloudDock.vtApi.resume(taskId)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
+  },
+
+  retryVtApiCreate: async (taskId) => {
+    const res = await window.api.cloudDock.vtApi.retryCreate(taskId)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
+  },
+
+  reverifyVtApi: async (taskId) => {
+    const res = await window.api.cloudDock.vtApi.reverify(taskId)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
+  },
+
+  cancelVtApi: async (taskId) => {
+    const res = await window.api.cloudDock.vtApi.cancel(taskId)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
+  },
+
+  dismissVtApi: async () => {
+    const res = await window.api.cloudDock.vtApi.dismiss()
+    if (res.ok) set({ vtApiState: null })
+    return res
+  },
+
+  openVtApiKeyDetails: async (sessionId) => {
+    return window.api.cloudDock.vtApi.openKeyDetails(sessionId)
+  },
+
+  recordVtApiManualTest: async (payload) => {
+    const res = await window.api.cloudDock.vtApi.recordManualTest(payload)
+    if (res.state !== undefined) set({ vtApiState: res.state })
+    return res
   }
 }))
 
@@ -369,6 +444,8 @@ if (import.meta.hot) {
     unsubRates?.()
     unsubCollectorState?.()
     unsubCollectorConfig?.()
+    unsubVtApiState?.()
+    unsubVtApiRecords?.()
     inited = false
   })
 }

@@ -424,11 +424,20 @@ export interface PopupRowMenuPayload {
   id: string
   x: number
   y: number
+  /** 仅当主窗工作台卡片传入 'workbench' 时，才在原生菜单中显示「执行 VT API」入口 */
+  context?: 'workbench'
 }
 
 /** 菜单项动作键（与 renderer 既有编排一一对应） */
 export type RowMenuActionKey =
-  'rename' | 'editNote' | 'clone' | 'move' | 'importChrome' | 'proxy' | 'delete'
+  | 'rename'
+  | 'editNote'
+  | 'clone'
+  | 'move'
+  | 'importChrome'
+  | 'proxy'
+  | 'runVtApi'
+  | 'delete'
 
 /** 主进程 → renderer：菜单项点击结论，定向推回发起 popup 的 webContents */
 export interface RowMenuActionPayload {

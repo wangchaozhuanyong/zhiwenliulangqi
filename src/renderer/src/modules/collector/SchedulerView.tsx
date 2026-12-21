@@ -46,9 +46,12 @@ export default function SchedulerView(): React.JSX.Element {
 
   useEffect(() => {
     if (!config.enabled || !runState.nextScheduledAt) return
-    setNowTick(Date.now())
+    const initTimer = setTimeout(() => setNowTick(Date.now()), 0)
     const timer = setInterval(() => setNowTick(Date.now()), 10_000)
-    return () => clearInterval(timer)
+    return () => {
+      clearTimeout(initTimer)
+      clearInterval(timer)
+    }
   }, [config.enabled, runState.nextScheduledAt])
 
   const filteredFlagged = useMemo(() => {
@@ -59,18 +62,23 @@ export default function SchedulerView(): React.JSX.Element {
   const flaggedTotalPages = Math.max(1, Math.ceil(filteredFlagged.length / flaggedPageSize))
   const safeFlaggedPage = Math.min(flaggedPage, flaggedTotalPages)
 
-  useEffect(() => {
+  const flaggedResetKey = `${flaggedFilter}\0${flaggedPageSize}`
+  const [prevFlaggedKey, setPrevFlaggedKey] = useState(flaggedResetKey)
+  if (prevFlaggedKey !== flaggedResetKey) {
+    setPrevFlaggedKey(flaggedResetKey)
     setFlaggedPage(1)
-  }, [flaggedFilter, flaggedPageSize])
+  }
 
   const pagedFlagged = useMemo(() => {
     const start = (safeFlaggedPage - 1) * flaggedPageSize
     return filteredFlagged.slice(start, start + flaggedPageSize)
   }, [filteredFlagged, safeFlaggedPage, flaggedPageSize])
 
-  useEffect(() => {
+  const [prevWebhookUrl, setPrevWebhookUrl] = useState(config.webhookUrl)
+  if (prevWebhookUrl !== config.webhookUrl) {
+    setPrevWebhookUrl(config.webhookUrl)
     setWebhookDraft(config.webhookUrl)
-  }, [config.webhookUrl])
+  }
 
   const pct =
     runState.totalCount > 0

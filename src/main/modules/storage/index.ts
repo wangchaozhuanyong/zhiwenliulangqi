@@ -19,7 +19,8 @@ import {
   type CollectorConfig,
   type ExchangeRatesSnapshot,
   type ProxyRecord,
-  type QuickLinkItem
+  type QuickLinkItem,
+  type VtApiCredentialRecord
 } from '../../../shared/modules'
 
 export const CLOUDDOCK_DB_VERSION = 1
@@ -37,6 +38,8 @@ export interface CloudDockDbSchema {
   billingHistory: BillingHistoryEntry[]
   exchangeRates: ExchangeRatesSnapshot
   collectorConfig: CollectorConfig
+  /** 各账号最近一次 Vertex API Key 非敏感交付元数据（严禁存储密钥明文） */
+  vtApiRecords: Record<string, VtApiCredentialRecord>
 }
 
 function normalizeExchangeRates(raw: Partial<ExchangeRatesSnapshot> | undefined): ExchangeRatesSnapshot {
@@ -69,7 +72,8 @@ function createEmptyDb(): CloudDockDbSchema {
     billingLatest: {},
     billingHistory: [],
     exchangeRates: normalizeExchangeRates(DEFAULT_EXCHANGE_RATES_SNAPSHOT),
-    collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG }
+    collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
+    vtApiRecords: {}
   }
 }
 
@@ -206,7 +210,11 @@ export function createCloudDockStorage(): CloudDockStorage {
           ...(parsed.collectorConfig && typeof parsed.collectorConfig === 'object'
             ? parsed.collectorConfig
             : {})
-        }
+        },
+        vtApiRecords:
+          parsed.vtApiRecords && typeof parsed.vtApiRecords === 'object'
+            ? (parsed.vtApiRecords as Record<string, VtApiCredentialRecord>)
+            : {}
       }
     } catch (error) {
       const code = (error as { code?: string })?.code

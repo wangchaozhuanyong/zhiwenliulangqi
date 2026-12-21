@@ -5,6 +5,7 @@ import {
   CLOUDDOCK_CHANNELS,
   COLLECTOR_CHANNELS,
   PROXY_POOL_CHANNELS,
+  VT_API_CHANNELS,
   type AccountMeta,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
@@ -40,7 +41,11 @@ import {
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
   type UpdateAccountMetaPayload,
-  type UpdateProxyPayload
+  type UpdateProxyPayload,
+  type VtApiActionResult,
+  type VtApiCredentialRecord,
+  type VtApiRecordManualTestPayload,
+  type VtApiTaskState
 } from '../../shared/modules'
 
 export interface CloudDockPreloadApi {
@@ -119,6 +124,22 @@ export interface CloudDockPreloadApi {
     testWebhook: (urlOverride?: string) => Promise<CollectorWebhookTestResult>
     onStateChanged: (callback: (state: CollectorRunState) => void) => () => void
     onConfigChanged: (callback: (cfg: CollectorConfig) => void) => () => void
+  }
+  vtApi: {
+    getState: () => Promise<VtApiTaskState | null>
+    listRecords: () => Promise<Record<string, VtApiCredentialRecord>>
+    start: (sessionId: string) => Promise<VtApiActionResult>
+    resume: (taskId: string) => Promise<VtApiActionResult>
+    retryCreate: (taskId: string) => Promise<VtApiActionResult>
+    reverify: (taskId: string) => Promise<VtApiActionResult>
+    cancel: (taskId: string) => Promise<VtApiActionResult>
+    dismiss: () => Promise<VtApiActionResult>
+    openKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
+    recordManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
+    onStateChanged: (callback: (state: VtApiTaskState | null) => void) => () => void
+    onRecordsChanged: (
+      callback: (records: Record<string, VtApiCredentialRecord>) => void
+    ) => () => void
   }
 }
 
@@ -260,6 +281,35 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(COLLECTOR_CHANNELS.configChanged, listener)
         return () => ipcRenderer.removeListener(COLLECTOR_CHANNELS.configChanged, listener)
+      }
+    },
+    vtApi: {
+      getState: () => ipcRenderer.invoke(VT_API_CHANNELS.getState),
+      listRecords: () => ipcRenderer.invoke(VT_API_CHANNELS.listRecords),
+      start: (sessionId) => ipcRenderer.invoke(VT_API_CHANNELS.start, sessionId),
+      resume: (taskId) => ipcRenderer.invoke(VT_API_CHANNELS.resume, taskId),
+      retryCreate: (taskId) => ipcRenderer.invoke(VT_API_CHANNELS.retryCreate, taskId),
+      reverify: (taskId) => ipcRenderer.invoke(VT_API_CHANNELS.reverify, taskId),
+      cancel: (taskId) => ipcRenderer.invoke(VT_API_CHANNELS.cancel, taskId),
+      dismiss: () => ipcRenderer.invoke(VT_API_CHANNELS.dismiss),
+      openKeyDetails: (sessionId) => ipcRenderer.invoke(VT_API_CHANNELS.openKeyDetails, sessionId),
+      recordManualTest: (payload) => ipcRenderer.invoke(VT_API_CHANNELS.recordManualTest, payload),
+      onStateChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, state: VtApiTaskState | null): void => {
+          callback(state)
+        }
+        ipcRenderer.on(VT_API_CHANNELS.stateChanged, listener)
+        return () => ipcRenderer.removeListener(VT_API_CHANNELS.stateChanged, listener)
+      },
+      onRecordsChanged: (callback) => {
+        const listener = (
+          _event: IpcRendererEvent,
+          records: Record<string, VtApiCredentialRecord>
+        ): void => {
+          callback(records)
+        }
+        ipcRenderer.on(VT_API_CHANNELS.recordsChanged, listener)
+        return () => ipcRenderer.removeListener(VT_API_CHANNELS.recordsChanged, listener)
       }
     }
   }

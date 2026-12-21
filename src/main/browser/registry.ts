@@ -211,7 +211,11 @@ export interface SessionBrowserRegistry extends TabManager {
   /** 独立窗口已销毁：销毁该窗口作用域全部 Tab（含 webContents）并清槽位 */
   onIndependentWindowClosed(sessionId: string, windowId: string): void
   /** 切换激活会话：旧 manager 激活 view 摘除但 webContents 全部保活，新 manager 即时挂入；null = 摘除全部 */
-  switchSession(id: string | null): void
+  switchSession(id: string | null): Promise<void> | void
+  /** 按精确 sessionId + tabId 取受控 WebContents（主进程内部任务锁校验用，不暴露 IPC） */
+  getSessionTabWebContents(sessionId: string, tabId: string, windowId?: string): WebContents | null
+  /** 仅当目标会话已挂载时返回其作用域快照（不触发跨会话读取） */
+  getSessionSnapshot(sessionId: string, windowId?: string): BrowserSnapshot | null
   /** 销毁该会话全部 webContents 并彻底清分区数据（销毁 → clearStorageData → 删分区目录，顺序不可颠倒） */
   destroySession(id: string): Promise<void>
   /**
@@ -1127,6 +1131,25 @@ export function createSessionBrowserRegistry(deps: {
     return scopedManager(windowId)?.getActiveWebContents(windowId) ?? null
   }
 
+  function getTabWebContents(tabId: string, windowId: string = WINDOW_ID_MAIN): WebContents | null {
+    return scopedManager(windowId)?.getTabWebContents(tabId, windowId) ?? null
+  }
+
+  function getSessionTabWebContents(
+    sessionId: string,
+    tabId: string,
+    windowId: string = WINDOW_ID_MAIN
+  ): WebContents | null {
+    return managers.get(sessionId)?.getTabWebContents(tabId, windowId) ?? null
+  }
+
+  function getSessionSnapshot(
+    sessionId: string,
+    windowId: string = WINDOW_ID_MAIN
+  ): BrowserSnapshot | null {
+    return managers.get(sessionId)?.getSnapshot(windowId) ?? null
+  }
+
   function setBounds(payload: PanesBoundsPayload, windowId: string = WINDOW_ID_MAIN): void {
     if (windowId === WINDOW_ID_MAIN) {
       const container = payload.container
@@ -1208,7 +1231,7 @@ export function createSessionBrowserRegistry(deps: {
    * tab 右键菜单三原语路由（2026-12-14 交互调整）：呈现态与批量关闭都路由到作用域
    * manager（窗格从锚点标签派生，见 manager 实现注）
    */
-  function tabMenuState(windowId: string, tabId: string) {
+  function tabMenuState(windowId: string, tabId: string): ReturnType<TabManager['tabMenuState']> {
     const manager = scopedManager(windowId)
     return manager ? manager.tabMenuState(windowId, tabId) : null
   }
@@ -1551,6 +1574,9 @@ export function createSessionBrowserRegistry(deps: {
     toggleDevTools,
     closeDevTools,
     getActiveWebContents,
+    getTabWebContents,
+    getSessionTabWebContents,
+    getSessionSnapshot,
     attachToWindow,
     detachFromWindow,
     destroyTabsInWindow,

@@ -1,5 +1,5 @@
 // Phase 4 双平台多币种财务对账大盘：支持全球 24 币种（含马币 RM/MYR）原币忠实记录 + 实时/自定义汇率折算统一 USD 汇总、分页检索、手工校准与双轨 CSV 导出
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { App as AntdApp, InputNumber, Modal, Select } from 'antd'
 import {
   SUPPORTED_CURRENCIES,
@@ -179,9 +179,12 @@ export default function BillingDashboardView(): React.JSX.Element {
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, totalPages)
 
-  useEffect(() => {
+  const filterResetKey = `${search}\0${groupFilter}\0${statusFilter}\0${currencyFilter}\0${pageSize}`
+  const [prevFilterKey, setPrevFilterKey] = useState(filterResetKey)
+  if (prevFilterKey !== filterResetKey) {
+    setPrevFilterKey(filterResetKey)
     setPage(1)
-  }, [search, groupFilter, statusFilter, currencyFilter, pageSize])
+  }
 
   const pagedRows = useMemo(() => {
     const start = (safePage - 1) * pageSize

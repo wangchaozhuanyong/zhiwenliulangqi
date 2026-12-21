@@ -38,13 +38,13 @@ export function createCloudDockSettingsModule(deps: {
     let prevKillSwitch = true
     let prevWebRtc = true
     let prevGeoSync = true
-    let prevBrowserLang = 'zh-CN'
+    let prevBrowserLang = 'en-US'
     const updated = await deps.storage.mutate((db) => {
       prevLruMax = db.settings.lruMaxActive
       prevKillSwitch = db.settings.killSwitchEnabled
       prevWebRtc = db.settings.blockWebRtcLeak
       prevGeoSync = db.settings.autoGeoSync
-      prevBrowserLang = db.settings.browserLanguage ?? 'zh-CN'
+      prevBrowserLang = db.settings.browserLanguage ?? 'en-US'
       if (typeof patch.appName === 'string' && patch.appName.trim()) {
         db.settings.appName = patch.appName.trim().slice(0, 40)
       }
@@ -105,7 +105,7 @@ export function createCloudDockSettingsModule(deps: {
     if (
       updated.blockWebRtcLeak !== prevWebRtc ||
       updated.autoGeoSync !== prevGeoSync ||
-      (updated.browserLanguage ?? 'zh-CN') !== prevBrowserLang
+      (updated.browserLanguage ?? 'en-US') !== prevBrowserLang
     ) {
       deps.onAntiLeakChanged?.()
     }

@@ -842,6 +842,10 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
     ) {
       return fail('坐标非法')
     }
+    const isWorkbenchContext = payload.context === 'workbench'
+    if (payload.context !== undefined && !isWorkbenchContext) {
+      return fail('菜单上下文非法')
+    }
     const sender = event.sender
     const win = BrowserWindow.fromWebContents(sender)
     if (!win || win.isDestroyed()) return fail('发起窗口缺失')
@@ -867,6 +871,15 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
           click: () => dispatch(key)
         })
       const menu = new Menu()
+      if (isWorkbenchContext) {
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.runVtApi'),
+            click: () => dispatch('runVtApi')
+          })
+        )
+        menu.append(new MenuItem({ type: 'separator' }))
+      }
       menu.append(item('rename'))
       menu.append(item('editNote'))
       menu.append(new MenuItem({ type: 'separator' }))

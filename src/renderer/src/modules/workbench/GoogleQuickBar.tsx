@@ -61,7 +61,14 @@ export default function GoogleQuickBar(): React.JSX.Element {
   const importRawCookies = useCloudDockStore((s) => s.importRawCookies)
   const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
 
-  const [envProfile, setEnvProfile] = useState<SessionEnvProfile | null>(null)
+  const [envProfileState, setEnvProfileState] = useState<{
+    sessionId: string
+    profile: SessionEnvProfile
+  } | null>(null)
+  const envProfile =
+    activeSession && envProfileState?.sessionId === activeSession.id
+      ? envProfileState.profile
+      : null
   const [launchingFp, setLaunchingFp] = useState(false)
   const [launchingLogin, setLaunchingLogin] = useState(false)
   const [syncingCookies, setSyncingCookies] = useState(false)
@@ -142,14 +149,12 @@ export default function GoogleQuickBar(): React.JSX.Element {
   )
 
   useEffect(() => {
-    if (!activeSession) {
-      setEnvProfile(null)
-      return
-    }
+    if (!activeSession) return
     let cancelled = false
-    void getSessionEnv(activeSession.id)
+    const sid = activeSession.id
+    void getSessionEnv(sid)
       .then((res) => {
-        if (!cancelled) setEnvProfile(res)
+        if (!cancelled) setEnvProfileState({ sessionId: sid, profile: res })
       })
       .catch(() => undefined)
     return () => {

@@ -1,0 +1,81 @@
+// Vertex API Key 右鍵自動化文案（zh-TW）
+import type { Dictionary } from '../../index'
+
+export const vtApi: Dictionary['vtApi'] = {
+  menuEntry: '執行 VT API',
+  steps: {
+    lock_session: '鎖定會話',
+    select_project: '確認專案',
+    check_readiness: '檢查可用性',
+    handle_policy: '處理策略',
+    create_key: '建立並回讀',
+    deliver: '交付金鑰'
+  },
+  status: {
+    idle: '閒置',
+    locking_session: '正在切換並鎖定帳號會話…',
+    selecting_project: '正在核對 Google Cloud 專案…',
+    checking_readiness: '正在檢查登入態、權限與 Vertex AI API…',
+    handling_policy: '正在檢查 API 金鑰建立策略…',
+    creating_key: '正在點擊建立 API 金鑰…',
+    verifying_readback: '正在回讀校驗新憑證與權限範圍…',
+    paused: '已暫停，等待人工處理',
+    created: '已建立',
+    created_syncing: '已建立（同步中）',
+    verified_manual: '已測通',
+    cancelled: '已停止',
+    failed: '執行失敗'
+  },
+  pauseReasons: {
+    session_switched: '偵測到目前作用中帳號已切換，任務已安全暫停；按「繼續」將切回原帳號並重新校驗。',
+    tab_switched: '偵測到已切換離開任務分頁，任務已暫停；按「繼續」將回到鎖定分頁並複驗。',
+    tab_closed: '任務專用分頁已被關閉，任務已暫停；按「繼續」將在原會話重新開啟並核驗。',
+    unexpected_domain: '頁面已離開 Google Cloud 官方主控台網域，已停止自動化點擊。',
+    login_required: '目前帳號未登入 Google Cloud 或登入態已過期，請在右側完成登入後按「繼續」。',
+    mfa_required: '偵測到 Google 安全驗證（2FA），請在右側完成驗證後按「繼續」。',
+    project_access_denied: '目前登入身分無權存取所選專案，請確認專案權限後按「繼續」。',
+    billing_restricted: '目前專案結算狀態受限或未啟用結算，請在右側處理結算問題後按「繼續」。',
+    policy_admin_required:
+      '受組織策略 iam.managed.disableServiceAccountApiKeyCreation 攔截，目前身分缺少組織策略編輯權限。請由管理員處理後按「繼續」重檢有效策略。',
+    policy_complex:
+      '偵測到複雜繼承策略或條件規則，為避免誤改已停止自動寫入。請由管理員處理後按「繼續」。',
+    dom_changed: '未能符合預期的 Google 主控台頁面結構（可能已改版），已停在目前頁面保留狀態。',
+    ambiguous_control: '頁面符合多個同名操作控制項，為防誤操作已停止點擊，請人工核對。',
+    write_unconfirmed_retryable:
+      '建立請求逾時或斷線，經回讀原專案確認尚未建出新金鑰。可人工點擊「重試建立」。'
+  },
+  dialogs: {
+    enableApiTitle: '啟用 Vertex AI API 確認',
+    enableApiMessage: '專案「{projectId}」尚未啟用 Vertex AI API（aiplatform.googleapis.com）。',
+    enableApiDetail:
+      '是否允許腳本在目前鎖定專案的 Google 主控台頁點擊一次「啟用」按鈕，並在啟用完成後繼續建立 Vertex API Key？',
+    enableApiConfirm: '確認啟用並繼續',
+    cancel: '取消',
+    projectPickerTitle: '選擇要建立 Vertex API Key 的 Google Cloud 專案',
+    projectPickerDesc: '帳號「{account}」下偵測到多個可存取專案或目前位於總覽頁，請以真實專案 ID 為準：',
+    projectPickerSearchPlaceholder: '搜尋專案名稱或專案 ID…',
+    projectPickerCurrentBadge: '目前頁面',
+    projectPickerConfirm: '確認專案並繼續',
+    policySheetTitle: '確認組織策略變更（僅綁定目前專案）',
+    policySheetDesc:
+      '偵測到專案「{projectId}」受策略 iam.managed.disableServiceAccountApiKeyCreation 攔截，目前身分具備策略編輯權限。',
+    policyScopeLabel: '作用範圍',
+    policyScopeValue: '僅專案 {projectId}（不改組織級全域規則）',
+    policyEnforcementLabel: '執行方式',
+    policyEnforcementValue: '維持強制執行（Enforced），僅追加允許的服務',
+    policyExistingLabel: '目前已確認的 allowedServices',
+    policyExistingEmpty: '（空清單）',
+    policyAppendLabel: '本次將追加的服務',
+    policyConfirmBtn: '確認提交策略變更'
+  },
+  actions: {
+    resume: '繼續',
+    retryCreate: '重試建立',
+    reverify: '重新核驗',
+    stop: '停止',
+    close: '收合',
+    openKeyDetails: '開啟 Google 金鑰詳情',
+    recordManualTest: '記錄聯通單測',
+    alreadyRunningHint: '目前已有一項 VT API 任務在執行，已為你定位到該任務進度'
+  }
+}

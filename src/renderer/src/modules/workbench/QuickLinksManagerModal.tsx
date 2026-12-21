@@ -1,5 +1,5 @@
 // 自定义「同号直达」快捷链接管理弹窗：支持添加、填入当前网页、修改、上下排序/置顶、删除与恢复默认
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { App as AntdApp, Input, Modal, Popconfirm } from 'antd'
 import { DEFAULT_QUICK_LINKS, type QuickLinkItem } from '../../../../shared/modules'
 
@@ -42,11 +42,11 @@ export default function QuickLinksManagerModal({
   const [editLabel, setEditLabel] = useState('')
   const [editUrl, setEditUrl] = useState('')
 
-  useEffect(() => {
-    if (open) {
-      setEditingId(null)
-    }
-  }, [open])
+  const [prevOpen, setPrevOpen] = useState(open)
+  if (prevOpen !== open) {
+    setPrevOpen(open)
+    if (open) setEditingId(null)
+  }
 
   const persist = async (next: QuickLinkItem[], okMsg?: string): Promise<void> => {
     setSaving(true)

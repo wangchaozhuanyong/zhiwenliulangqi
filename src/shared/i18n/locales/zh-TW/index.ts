@@ -11,6 +11,7 @@ import { browser } from './browser'
 import { settings } from './settings'
 import { chromeImport } from './chromeImport'
 import { capture } from './capture'
+import { vtApi } from './vtApi'
 
 export const zhTW: Dictionary = {
   common,
@@ -23,5 +24,6 @@ export const zhTW: Dictionary = {
   chromeImport,
   capture,
   updates,
-  storePage
+  storePage,
+  vtApi
 }

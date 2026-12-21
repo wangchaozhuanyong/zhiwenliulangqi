@@ -1,5 +1,5 @@
 // 全局统一大数据分页栏组件：支持桌面表格完整模式与左侧窄栏紧凑模式，内置页码直达与每页条数切换
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 export interface PaginationBarProps {
   total: number
@@ -28,10 +28,11 @@ export default function PaginationBar({
   const totalPages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)))
   const safePage = Math.max(1, Math.min(page, totalPages))
   const [jumpDraft, setJumpDraft] = useState(String(safePage))
-
-  useEffect(() => {
+  const [prevSafePage, setPrevSafePage] = useState(safePage)
+  if (prevSafePage !== safePage) {
+    setPrevSafePage(safePage)
     setJumpDraft(String(safePage))
-  }, [safePage])
+  }
 
   if (total === 0) return null
   if (!alwaysShow && total <= pageSize && !onPageSizeChange) return null

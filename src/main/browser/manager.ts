@@ -174,6 +174,8 @@ export interface TabManager {
   closeDevTools: (windowId?: string) => BrowserSnapshot
   /** 该窗口焦点窗格激活 Tab 的 webContents；无激活 Tab 或已销毁时返回 null（导航类命令的唯一取用口） */
   getActiveWebContents: (windowId?: string) => WebContents | null
+  /** 按精确 tabId 与窗口作用域取受控 WebContents（不依赖焦点/激活位，防止误操作他标签） */
+  getTabWebContents: (tabId: string, windowId?: string) => WebContents | null
   /** 窗口（重）建后重挂该窗口全部窗格的激活 view；macOS 关窗重开由 index.ts 调用 */
   attachToWindow: (windowId?: string) => void
   /** 会话切换时摘除该窗口全部窗格视图，保留实例。 */
@@ -2188,6 +2190,12 @@ export function createTabManager(
     return tab.view.webContents
   }
 
+  function getTabWebContents(tabId: string, windowId: string = WINDOW_ID_MAIN): WebContents | null {
+    const tab = tabs.get(tabId)
+    if (!tab || tab.windowId !== windowId || tab.view.webContents.isDestroyed()) return null
+    return tab.view.webContents
+  }
+
   /**
    * 窗口（重）建或会话切回后重挂该窗口全部窗格的激活 view（macOS 关窗重开由 index.ts、
    * 独立窗口就绪由 windows.ts、HTML 全屏退出由 leave-html-full-screen 调用）：
@@ -2346,6 +2354,7 @@ export function createTabManager(
     toggleDevTools,
     closeDevTools,
     getActiveWebContents,
+    getTabWebContents,
     attachToWindow,
     detachFromWindow,
     dispose,

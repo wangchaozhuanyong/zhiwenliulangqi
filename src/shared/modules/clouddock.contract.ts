@@ -1,6 +1,7 @@
 import type { ProxyPoolItem } from './proxy-pool.contract'
 import type { CollectorConfig, CollectorRunState } from './collector.contract'
 import type { ExchangeRatesSnapshot } from './billing.contract'
+import type { VtApiCredentialRecord, VtApiTaskState } from './vt-api.contract'
 
 // CloudDock 共享契约层（纯 TypeScript 类型与常量，零运行时依赖，主进程/Preload/渲染层共用）
 
@@ -13,8 +14,8 @@ export type AccountHealthStatus = 'active' | 'need_login' | 'suspended' | 'disab
 
 /** 同一谷歌账号单窗口内置快捷直达地址 */
 export const GOOGLE_QUICK_URLS = {
-  gcpBilling: 'https://console.cloud.google.com/billing?hl=zh-CN',
-  vertexAi: 'https://console.cloud.google.com/vertex-ai?hl=zh-CN',
+  gcpBilling: 'https://console.cloud.google.com/billing',
+  vertexAi: 'https://console.cloud.google.com/vertex-ai',
   aiStudio: 'https://aistudio.google.com/',
   gmail: 'https://mail.google.com/'
 } as const
@@ -78,7 +79,7 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   killSwitchEnabled: true,
   blockWebRtcLeak: true,
   autoGeoSync: false,
-  browserLanguage: 'zh-CN',
+  browserLanguage: 'en-US',
   externalKernelPath: '/Applications/FingerprintChromium.app/Contents/MacOS/Chromium',
   autoTranslateHosts: [],
   quickLinks: DEFAULT_QUICK_LINKS
@@ -196,6 +197,8 @@ export interface CloudDockBootstrapSnapshot {
   exchangeRates?: ExchangeRatesSnapshot
   collectorConfig: CollectorConfig
   collectorState: CollectorRunState
+  vtApiState?: VtApiTaskState | null
+  vtApiRecords?: Record<string, VtApiCredentialRecord>
 }
 
 export const CLOUDDOCK_CHANNELS = {

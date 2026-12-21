@@ -16,10 +16,13 @@ export default function SettingsView(): React.JSX.Element {
   const [kernelPathDraft, setKernelPathDraft] = useState(settings.externalKernelPath)
   const [kernelStatusText, setKernelStatusText] = useState<string>('')
 
-  useEffect(() => {
+  const settingsSyncKey = `${settings.appName}\0${settings.externalKernelPath}`
+  const [prevSettingsKey, setPrevSettingsKey] = useState(settingsSyncKey)
+  if (prevSettingsKey !== settingsSyncKey) {
+    setPrevSettingsKey(settingsSyncKey)
     setAppNameDraft(settings.appName)
     setKernelPathDraft(settings.externalKernelPath)
-  }, [settings.appName, settings.externalKernelPath])
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -234,18 +237,18 @@ export default function SettingsView(): React.JSX.Element {
             <div>
               <div style={{ fontWeight: 600 }}>右侧浏览器默认网页语言</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                默认简体中文（GCP 结算 / Vertex AI / Gmail 原生中文显示），也可切为跟随代理地区
+                默认美式英文（en-US，底层内核与请求头统一纯英文），也可切为跟随代理地区或简体中文
               </div>
             </div>
             <div style={{ display: 'flex', gap: 5 }}>
               {(
                 [
-                  { id: 'zh-CN', label: '简体中文' },
+                  { id: 'en-US', label: 'English' },
                   { id: 'auto_proxy', label: '跟随代理' },
-                  { id: 'en-US', label: 'English' }
+                  { id: 'zh-CN', label: '简体中文' }
                 ] as const
               ).map((opt) => {
-                const active = (settings.browserLanguage ?? 'zh-CN') === opt.id
+                const active = (settings.browserLanguage ?? 'en-US') === opt.id
                 return (
                   <button
                     key={opt.id}

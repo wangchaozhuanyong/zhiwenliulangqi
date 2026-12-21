@@ -902,6 +902,7 @@ description: Master index of the book — the map of every document. Regenerate 
 - [2026-12-15-brand-website-seo-geo.md](plans/2026-12-15-brand-website-seo-geo.md) — L 级品牌建设、三语项目官网（oil-ui）、SEO/GEO 优化与 GitHub Pages 部署计划及实时 Todo 清单
 - [2026-12-19-官网与GitHub的SEO-GEO优化.md](plans/2026-12-19-官网与GitHub的SEO-GEO优化.md) — 长尾优先的 SEO/GEO 补强计划——新增电商划界专题、FAQ 划界条目、IndexNow 自动 ping、og 图重截、demo 忽略、Discussions、分发清单与站长工具动作清单。
 - [2026-12-19-网页优先处理查找快捷键.md](plans/2026-12-19-网页优先处理查找快捷键.md) — 让聚焦的网页优先处理查找快捷键，并通过 Electron 原生菜单为普通网页保留浏览器查找
+- [2026-12-21-Vertex-API-Key-右键自动化.md](plans/2026-12-21-Vertex-API-Key-右键自动化.md) — 在模钥工作台右键运行 Vertex API Key 创建流程，复用该账号登录态并核验项目和密钥范围
 - [20260910183402-阶段1会话持久化开发计划.md](plans/20260910183402-阶段1会话持久化开发计划.md) — "阶段 1 开发计划：会话持久化"
 - [20260910211644-阶段2浏览器内嵌开发计划.md](plans/20260910211644-阶段2浏览器内嵌开发计划.md) — "阶段 2 开发计划：浏览器内嵌（右侧浏览器基础功能）"
 - [20260911014828-阶段3开发者模式对接开发计划.md](plans/20260911014828-阶段3开发者模式对接开发计划.md) — "阶段 3 开发计划：开发者模式对接（chrome 开发者工具）"
@@ -967,4 +968,4 @@ description: Master index of the book — the map of every document. Regenerate 
 - [20261112-自研插件宿主集成.md](plans/20261112-自研插件宿主集成.md) — 自研截图/录屏插件宿主内功能打通——库缺的五个核心 API（captureVisibleTab/tabCapture/offscreen/getContexts/tab源授流）由宿主 shim 层补齐
 - [README.md](plans/README.md) — Plans directory usage — implementation plans land here after Phase 2 approval, with naming and the plan template
 
-<!-- 822 documents -->
+<!-- 823 documents -->

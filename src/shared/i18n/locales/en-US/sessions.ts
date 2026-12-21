@@ -23,6 +23,7 @@ export const sessions: Dictionary['sessions'] = {
       editNote: 'Edit note',
       clone: 'Clone session',
       move: 'Move to workspace…',
+      runVtApi: 'Run VT API',
       delete: 'Delete session'
     },
     deleteConfirm: {

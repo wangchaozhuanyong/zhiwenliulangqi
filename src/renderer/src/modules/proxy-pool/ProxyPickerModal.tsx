@@ -1,5 +1,5 @@
 // 可复用的智能代理选择弹窗：支持一键自动匹配最优空位 + 手动选择（实时展示每条 IP 已绑 X/上限 与已绑窗口名单）
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { App as AntdApp, Checkbox, Input, Modal, Select } from 'antd'
 import type { ProxyKind } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
@@ -37,19 +37,26 @@ export default function ProxyPickerModal(): React.JSX.Element {
   const targetMeta = sessionId ? accountMeta[sessionId] : undefined
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
 
-  useEffect(() => {
+  const targetBoundProxyId = sessionId ? (accountMeta[sessionId]?.proxyId ?? null) : null
+  const pickerOpenKey = `${sessionId ?? ''}\0${targetBoundProxyId ?? ''}`
+  const [prevPickerKey, setPrevPickerKey] = useState(pickerOpenKey)
+  if (prevPickerKey !== pickerOpenKey) {
+    setPrevPickerKey(pickerOpenKey)
     if (sessionId) {
-      setSelectedId(accountMeta[sessionId]?.proxyId ?? null)
+      setSelectedId(targetBoundProxyId)
       setForceOverbind(false)
       setSearch('')
       setTypeFilter('all')
       setVisibleLimit(60)
     }
-  }, [sessionId, accountMeta])
+  }
 
-  useEffect(() => {
+  const filterKey = `${search}\0${typeFilter}\0${onlyAvail}`
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey)
     setVisibleLimit(60)
-  }, [search, typeFilter, onlyAvail])
+  }
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()

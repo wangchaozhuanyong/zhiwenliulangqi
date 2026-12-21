@@ -1,6 +1,7 @@
 // CloudDock 主进程模块总装配中心（唯一与上游 main/index.ts 对接的极薄入口）
 import { BrowserWindow, ipcMain } from 'electron'
 import { CLOUDDOCK_CHANNELS, type CloudDockBootstrapSnapshot } from '../../shared/modules'
+import type { ResolvedTheme } from '../../shared/appearance'
 import type { SessionBrowserRegistry } from '../browser/registry'
 import { createCloudDockStorage } from './storage'
 import { createCloudDockSettingsModule } from './settings'
@@ -11,6 +12,7 @@ import { createProxyBridgeService, type ProxyBridgeService } from './proxy-bridg
 import { createAntiLeakModule } from './anti-leak'
 import { createBillingLedgerModule } from './billing'
 import { createCollectorModule } from './collector'
+import { createVtApiModule } from './vt-api'
 import { attachBrowserContextMenuHook } from './context-menu'
 
 export interface CloudDockMainRuntime {
@@ -23,11 +25,13 @@ export interface CloudDockMainRuntime {
 export async function registerCloudDockModules(deps: {
   registry: SessionBrowserRegistry
   getMainWindow: () => BrowserWindow | null
+  getResolvedTheme: () => ResolvedTheme
 }): Promise<CloudDockMainRuntime> {
   const storage = createCloudDockStorage()
   await storage.load()
 
   let lruRef: ReturnType<typeof createCloudDockLruModule> | null = null
+  let vtApiRef: ReturnType<typeof createVtApiModule> | null = null
   let bridgeRef: ProxyBridgeService | null = null
 
   const proxyPool = createProxyPoolModule({
@@ -84,7 +88,7 @@ export async function registerCloudDockModules(deps: {
     registry: deps.registry,
     storage,
     getMainWindow: deps.getMainWindow,
-    isPinned: (id) => accounts.isPinned(id)
+    isPinned: (id) => accounts.isPinned(id) || Boolean(vtApiRef?.isSessionLocked(id))
   })
   lruRef = lru
 
@@ -104,6 +108,16 @@ export async function registerCloudDockModules(deps: {
   })
   billing.setAutoCollector((sessionId) => collector.collectOneAccountNow(sessionId))
 
+  const vtApi = createVtApiModule({
+    storage,
+    registry: deps.registry,
+    proxyBridge,
+    antiLeak,
+    getMainWindow: deps.getMainWindow,
+    getResolvedTheme: deps.getResolvedTheme
+  })
+  vtApiRef = vtApi
+
   settings.registerIpc()
   accounts.registerIpc()
   lru.registerIpc()
@@ -111,6 +125,7 @@ export async function registerCloudDockModules(deps: {
   antiLeak.registerIpc()
   billing.registerIpc()
   collector.registerIpc()
+  vtApi.registerIpc()
   await collector.initScheduler()
 
   ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (): Promise<CloudDockBootstrapSnapshot> => {
@@ -124,7 +139,9 @@ export async function registerCloudDockModules(deps: {
       billing: { ...db.billingLatest },
       exchangeRates: { ...db.exchangeRates, rates: { ...db.exchangeRates.rates } },
       collectorConfig: { ...db.collectorConfig },
-      collectorState: collector.getState()
+      collectorState: collector.getState(),
+      vtApiState: vtApi.getState(),
+      vtApiRecords: { ...db.vtApiRecords }
     }
   })
 
@@ -149,10 +166,12 @@ export async function registerCloudDockModules(deps: {
     },
     onSessionsDeleted: (ids: string[]) => {
       for (const id of ids) proxyBridge.disposeSession(id)
+      vtApi.onSessionsDeleted(ids)
       // 删除账号窗口后立即释放其代理占用并向顶栏与代理池广播最新空位计数
       void accounts.removeMeta(ids).then(() => proxyPool.refreshAndBroadcast())
     },
     dispose: () => {
+      vtApi.dispose()
       collector.dispose()
       detachContextMenu()
       detachLru()

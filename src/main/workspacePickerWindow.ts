@@ -27,6 +27,7 @@ import { is } from '@electron-toolkit/utils'
 import {
   DIALOG_CHANNELS,
   UPDATE_DETAILS_WIDTH,
+  VT_SHEET_WIDTH,
   PICKER_WINDOW_WIDTH,
   SHEET_FORM_WIDTH,
   WORKSPACE_PICKER_WINDOW_ROLE,
@@ -37,6 +38,7 @@ import {
   type WorkspacePickerKind,
   type WorkspacePickerResult
 } from '../shared/dialog'
+import type { VtApiPolicyChangeSummary, VtApiProjectOption } from '../shared/modules/vt-api.contract'
 import {
   normalizeProxyConfig,
   SESSION_ID_RE,
@@ -68,7 +70,10 @@ import type { ResolvedTheme } from '../shared/appearance'
 
 /** kind 白名单（对齐 CONFIRM_KINDS allowlist 先例），白名单外整单拒绝；
  * workspace-move-batch 已于 2026-10-23 随批量多选退役删除 */
-const PICKER_KINDS: readonly Exclude<WorkspacePickerKind, 'app-update'>[] = [
+const PICKER_KINDS: readonly Exclude<
+  WorkspacePickerKind,
+  'app-update' | 'vt-project-select' | 'vt-policy-confirm'
+>[] = [
   'workspace-move-single',
   'workspace-rename',
   'chrome-import-select',
@@ -76,7 +81,9 @@ const PICKER_KINDS: readonly Exclude<WorkspacePickerKind, 'app-update'>[] = [
   'session-proxy'
 ]
 
-function isPickerKind(value: string): value is Exclude<WorkspacePickerKind, 'app-update'> {
+function isPickerKind(
+  value: string
+): value is Exclude<WorkspacePickerKind, 'app-update' | 'vt-project-select' | 'vt-policy-confirm'> {
   return (PICKER_KINDS as readonly string[]).includes(value)
 }
 
@@ -380,6 +387,67 @@ export function showUpdateDetailsWindow(
   })
 }
 
+/** VT API 自动化：多项目原生选择 Sheet（仅主进程任务域直调，不经渲染层 show 通道，不隐藏右区浏览视图） */
+export function showVtProjectPickerSheet(
+  parent: BrowserWindow,
+  data: { accountName: string; projects: VtApiProjectOption[] },
+  deps: { getResolvedTheme: () => ResolvedTheme }
+): Promise<WorkspacePickerResult> {
+  if (pending || managedImport || parent.isDestroyed() || data.projects.length === 0) {
+    return Promise.resolve({ status: 'cancelled' })
+  }
+  return new Promise((resolve) => {
+    const requestId = randomUUID()
+    const context: WorkspacePickerContext = {
+      requestId,
+      kind: 'vt-project-select',
+      sessionName: data.accountName,
+      options: [],
+      showMoveOut: false,
+      vtProjects: data.projects.map((p) => ({ ...p }))
+    }
+    pending = { requestId, context, resolve, sheet: null }
+    try {
+      openSheet(parent, deps, context)
+    } catch (error) {
+      console.warn('[vt-api] 原生项目选择窗口打开失败:', error)
+      resolveCancelled('项目选择窗口打开失败')
+    }
+  })
+}
+
+/** VT API 自动化：项目级组织策略变更确认 Sheet（清晰展示只绑定当前项目 + 原列表与追加项对比） */
+export function showVtPolicyConfirmSheet(
+  parent: BrowserWindow,
+  summary: VtApiPolicyChangeSummary,
+  deps: { getResolvedTheme: () => ResolvedTheme }
+): Promise<WorkspacePickerResult> {
+  if (pending || managedImport || parent.isDestroyed()) {
+    return Promise.resolve({ status: 'cancelled' })
+  }
+  return new Promise((resolve) => {
+    const requestId = randomUUID()
+    const context: WorkspacePickerContext = {
+      requestId,
+      kind: 'vt-policy-confirm',
+      options: [],
+      showMoveOut: false,
+      vtPolicySummary: {
+        ...summary,
+        existingAllowedServices: [...summary.existingAllowedServices],
+        resultingAllowedServices: [...summary.resultingAllowedServices]
+      }
+    }
+    pending = { requestId, context, resolve, sheet: null }
+    try {
+      openSheet(parent, deps, context)
+    } catch (error) {
+      console.warn('[vt-api] 原生策略确认窗口打开失败:', error)
+      resolveCancelled('策略确认窗口打开失败')
+    }
+  })
+}
+
 export function registerWorkspacePickerIpc(deps: {
   /** 主窗口解析（parent 归属 + sender 白名单判据；macOS 关窗期间为 null → cancelled） */
   getMainWindow: () => BrowserWindow | null
@@ -459,8 +527,14 @@ export function registerWorkspacePickerIpc(deps: {
   ipcMain.handle(DIALOG_CHANNELS.workspacePickerPayload, (event): WorkspacePickerContext | null => {
     if (!pending || !pending.context || !pending.sheet || pending.sheet.isDestroyed()) return null
     if (event.sender !== pending.sheet.webContents) return null
-    if (pending.context.kind === 'app-update' && event.senderFrame !== event.sender.mainFrame)
+    if (
+      (pending.context.kind === 'app-update' ||
+        pending.context.kind === 'vt-project-select' ||
+        pending.context.kind === 'vt-policy-confirm') &&
+      event.senderFrame !== event.sender.mainFrame
+    ) {
       return null
+    }
     return pending.context
   })
 
@@ -489,8 +563,26 @@ export function registerWorkspacePickerIpc(deps: {
       (payload.updateVersion !== undefined || payload.updateAction !== undefined)
     )
       throw invalidParams()
+    if (pending.context?.kind !== 'vt-project-select' && payload.vtProjectId !== undefined) {
+      throw invalidParams()
+    }
+    if (pending.context?.kind !== 'vt-policy-confirm' && payload.vtPolicyConfirmed !== undefined) {
+      throw invalidParams()
+    }
     let result: WorkspacePickerResult
-    if (pending.context?.kind === 'app-update') {
+    if (pending.context?.kind === 'vt-project-select') {
+      if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
+      const projectId = typeof payload.vtProjectId === 'string' ? payload.vtProjectId.trim() : ''
+      const allowed = pending.context.vtProjects ?? []
+      if (!projectId || !allowed.some((p) => p.projectId === projectId)) {
+        throw invalidParams()
+      }
+      result = { status: 'vt-project-picked', projectId }
+    } else if (pending.context?.kind === 'vt-policy-confirm') {
+      if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
+      if (payload.vtPolicyConfirmed !== true) throw invalidParams()
+      result = { status: 'vt-policy-confirmed', confirmed: true }
+    } else if (pending.context?.kind === 'app-update') {
       if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
       const details = pending.context.updateDetails
       const version = details?.downloadedVersion ?? details?.candidateVersion
@@ -643,9 +735,11 @@ function openSheet(
   const width =
     context.kind === 'app-update'
       ? UPDATE_DETAILS_WIDTH
-      : context.kind === 'session-proxy'
-        ? SHEET_FORM_WIDTH
-        : PICKER_WINDOW_WIDTH
+      : context.kind === 'vt-project-select' || context.kind === 'vt-policy-confirm'
+        ? VT_SHEET_WIDTH
+        : context.kind === 'session-proxy'
+          ? SHEET_FORM_WIDTH
+          : PICKER_WINDOW_WIDTH
   const sheet = new BrowserWindow({
     width,
     // darwin 创建期补偿（实测 sheet 附加扣减 28px，见 ready-to-show 复核注释）——
@@ -662,13 +756,17 @@ function openSheet(
     title:
       context.kind === 'app-update'
         ? t('updates.detailsTitle')
-        : context.kind === 'workspace-rename'
-          ? t('sessions.workspaceSwitcher.renameModalTitle')
-          : context.kind === 'chrome-import-select' || context.kind === 'chrome-import-conflict'
-            ? t('chromeImport.dialog.title')
-            : context.kind === 'session-proxy'
-              ? t('sessions.sessionProxy.sheetTitle', { name: context.sessionName ?? '' })
-              : t('sessions.moveModal.titleFallback'),
+        : context.kind === 'vt-project-select'
+          ? t('vtApi.dialogs.projectPickerTitle')
+          : context.kind === 'vt-policy-confirm'
+            ? t('vtApi.dialogs.policySheetTitle')
+            : context.kind === 'workspace-rename'
+              ? t('sessions.workspaceSwitcher.renameModalTitle')
+              : context.kind === 'chrome-import-select' || context.kind === 'chrome-import-conflict'
+                ? t('chromeImport.dialog.title')
+                : context.kind === 'session-proxy'
+                  ? t('sessions.sessionProxy.sheetTitle', { name: context.sessionName ?? '' })
+                  : t('sessions.moveModal.titleFallback'),
     autoHideMenuBar: true,
     // darwin 无框 sheet 走原生 vibrancy: 'sheet' 与 OS 原生圆角裁切（页内不自绘 CSS
     // border-radius，避免与系统原生圆角叠出四角白边）

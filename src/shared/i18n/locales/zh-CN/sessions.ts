@@ -27,6 +27,7 @@ export const sessions = {
       editNote: '编辑备注',
       clone: '克隆会话',
       move: '移动到工作区…',
+      runVtApi: '执行 VT API',
       delete: '删除会话'
     },
     deleteConfirm: {

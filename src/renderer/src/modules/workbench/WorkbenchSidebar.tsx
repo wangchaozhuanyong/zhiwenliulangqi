@@ -70,6 +70,9 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
+  const vtApiState = useCloudDockStore((s) => s.vtApiState)
+  const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
+  const startVtApi = useCloudDockStore((s) => s.startVtApi)
 
   const proxyById = useMemo(() => new Map(proxies.map((p) => [p.id, p])), [proxies])
 
@@ -130,10 +133,18 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         )
       } else if (payload.key === 'proxy') {
         openProxyPicker(target.id)
+      } else if (payload.key === 'runVtApi') {
+        void startVtApi(target.id).then((res) => {
+          if (res.alreadyRunning) {
+            message.info('当前已有一项 VT API 任务在运行，已定位到同一任务进度')
+          } else if (!res.ok && res.error) {
+            message.warning(res.error)
+          }
+        })
       }
     })
     return () => off()
-  }, [cloneSession, moveSessionToWorkspace, openProxyPicker, removeSession])
+  }, [cloneSession, message, moveSessionToWorkspace, openProxyPicker, removeSession, startVtApi])
 
   const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])
   const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
@@ -179,18 +190,25 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const safePage = Math.min(page, totalPages)
 
   // 搜索 / 切分组 / 筛选状态变化时自动回第 1 页
-  useEffect(() => {
+  const filterResetKey = `${search}\0${activeWorkspaceId}\0${statusFilter}\0${pageSize}`
+  const [prevFilterKey, setPrevFilterKey] = useState(filterResetKey)
+  if (prevFilterKey !== filterResetKey) {
+    setPrevFilterKey(filterResetKey)
     setPage(1)
-  }, [search, activeWorkspaceId, statusFilter, pageSize])
+  }
 
   // 选中或从「对账大盘 / 代理池 / 定时采」跳转到某个账号时，自动翻到该账号所在页
-  useEffect(() => {
-    if (!activeId) return
-    const idx = visibleSessions.findIndex((s) => s.id === activeId)
-    if (idx < 0) return
-    const targetPage = Math.floor(idx / pageSize) + 1
-    setPage((prev) => (prev === targetPage ? prev : targetPage))
-  }, [activeId, visibleSessions, pageSize])
+  const [prevActiveId, setPrevActiveId] = useState<string | null>(activeId)
+  if (prevActiveId !== activeId) {
+    setPrevActiveId(activeId)
+    if (activeId) {
+      const idx = visibleSessions.findIndex((s) => s.id === activeId)
+      if (idx >= 0) {
+        const targetPage = Math.floor(idx / pageSize) + 1
+        if (targetPage !== page) setPage(targetPage)
+      }
+    }
+  }
 
   const pagedSessions = useMemo(() => {
     const start = (safePage - 1) * pageSize
@@ -442,7 +460,8 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                   window.api.sessions.popupRowMenu({
                     id: s.id,
                     x: Math.round(e.clientX),
-                    y: Math.round(e.clientY)
+                    y: Math.round(e.clientY),
+                    context: 'workbench'
                   })
                 }}
               >
@@ -615,6 +634,62 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                         赠{formatCurrencyAmount(b.gcpTrialRemaining, gCur, { compact: true, decimals: 0 })}
                       </span>
                     )}
+                  {(() => {
+                    const isVtActive =
+                      vtApiState &&
+                      vtApiState.sessionId === s.id &&
+                      vtApiState.status !== 'cancelled' &&
+                      vtApiState.status !== 'failed' &&
+                      vtApiState.status !== 'idle'
+                    const vtRec = vtApiRecords[s.id]
+                    if (isVtActive && vtApiState.status === 'paused') {
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={{ background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }}
+                          title={vtApiState.statusMessage}
+                        >
+                          VT已暂停
+                        </span>
+                      )
+                    }
+                    if (
+                      isVtActive &&
+                      vtApiState.status !== 'created' &&
+                      vtApiState.status !== 'created_syncing' &&
+                      vtApiState.status !== 'verified_manual'
+                    ) {
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={{ background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }}
+                          title={vtApiState.statusMessage}
+                        >
+                          VT执行中
+                        </span>
+                      )
+                    }
+                    if (vtRec) {
+                      const verified = vtRec.verificationStatus === 'verified_manual'
+                      const syncing = vtRec.verificationStatus === 'created_syncing'
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={
+                            verified
+                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+                              : syncing
+                                ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+                                : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }
+                          }
+                          title={`项目 ${vtRec.projectId} · ${vtRec.displayName}`}
+                        >
+                          {verified ? 'VT已测通' : syncing ? 'VT同步中' : 'VT已创建'}
+                        </span>
+                      )
+                    }
+                    return null
+                  })()}
                   <span className={`cd-mini-tag ${isLive ? 'live' : ''}`}>
                     {isLive ? '运行中' : '已休眠'}
                   </span>

@@ -8,6 +8,7 @@ import TopHeader from './layout/TopHeader'
 import NavRail from './layout/NavRail'
 import WorkbenchSidebar from './workbench/WorkbenchSidebar'
 import GoogleQuickBar from './workbench/GoogleQuickBar'
+import VtApiTaskBar from './workbench/VtApiTaskBar'
 import KillSwitchOverlay from './workbench/KillSwitchOverlay'
 import ProxyPoolView from './proxy-pool/ProxyPoolView'
 import ProxyPickerModal from './proxy-pool/ProxyPickerModal'
@@ -107,6 +108,7 @@ export default function CloudDockShell(): React.JSX.Element {
               />
               <section className="cd-browser-col">
                 <GoogleQuickBar />
+                <VtApiTaskBar />
                 <div className="cd-browser-host">
                   {showNativeBrowser ? (
                     <BrowserFrame />

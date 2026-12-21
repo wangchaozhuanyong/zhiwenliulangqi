@@ -185,7 +185,15 @@ function decryptMacCookieBytes(encrypted: Buffer, hostKey: string, keys: Buffer[
       }
       // 兼容旧版无 32B 哈希头的纯 UTF-8 密文
       const text = plain.toString('utf8')
-      if (!/[\x00-\x08\x0e-\x1f]/.test(text)) {
+      let hasCtrl = false
+      for (let i = 0; i < text.length; i += 1) {
+        const c = text.charCodeAt(i)
+        if (c <= 0x08 || (c >= 0x0e && c <= 0x1f)) {
+          hasCtrl = true
+          break
+        }
+      }
+      if (!hasCtrl) {
         return text
       }
     } catch {
@@ -446,7 +454,7 @@ function writeProfileEngineMeta(
   }
 }
 
-function buildCookieUrl(hostKey: string, path: string, _secure: boolean): string {
+function buildCookieUrl(hostKey: string, path: string): string {
   const cleanHost = hostKey.replace(/^\.+/, '')
   const cleanPath = path.startsWith('/') ? path : `/${path || ''}`
   return `https://${cleanHost}${cleanPath}`
@@ -557,6 +565,40 @@ export function createAntiLeakModule(deps: {
    * 2. 对 GCP / Vertex AI / AI Studio / Gmail 等所有业务域保留完整现代 Chrome UA 并补齐
    *    "Google Chrome" Client Hints 品牌头，确保控制台 UI 与安全策略全功能正常。
    */
+  function applyAcceptLanguageHeader(
+    headers: Record<string, string>,
+    acceptLang: string
+  ): void {
+    let hadAcceptLang = false
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === 'accept-language') {
+        headers[k] = acceptLang
+        hadAcceptLang = true
+      }
+    }
+    if (!hadAcceptLang) {
+      headers['Accept-Language'] = acceptLang
+    }
+  }
+
+  function applySpellCheckerLocale(targetSession: Electron.Session, locale: string): void {
+    try {
+      targetSession.setSpellCheckerLanguages([locale])
+    } catch {
+      try {
+        targetSession.setSpellCheckerLanguages(['en-US'])
+      } catch {
+        // ignore unsupported locale
+      }
+    }
+  }
+
+  function extractSessionIdFromStoragePath(storagePath: string): string | null {
+    const clean = storagePath.replace(/[\\/]+$/, '')
+    const match = /(?:^|[\\/])sess-([^\\/]+)$/.exec(clean)
+    return match ? match[1] : null
+  }
+
   function ensureChromeHeaderHook(targetSession: Electron.Session): void {
     if (headerHookedSessions.has(targetSession)) return
     headerHookedSessions.add(targetSession)
@@ -566,6 +608,14 @@ export function createAntiLeakModule(deps: {
 
     targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = { ...details.requestHeaders }
+      const sid = sessionIdByElectronSession.get(targetSession)
+      const acceptLang = sid
+        ? getSessionEnv(sid).acceptLanguage
+        : deps.storage.getCached().settings.browserLanguage === 'zh-CN'
+          ? 'zh-CN,zh;q=0.9,en;q=0.8'
+          : 'en-US,en;q=0.9'
+      applyAcceptLanguageHeader(headers, acceptLang)
+
       let isGoogleAuth = false
       try {
         const host = new URL(details.url).hostname.toLowerCase()
@@ -619,16 +669,16 @@ export function createAntiLeakModule(deps: {
     const geo = COUNTRY_GEO_MAP[country] ?? COUNTRY_GEO_MAP.US
     const timezone = proxy?.timezone || geo.timezone
     const seed = meta?.fingerprintSeed || sessionId
-    const langMode = db.settings.browserLanguage ?? 'zh-CN'
+    const langMode = db.settings.browserLanguage ?? 'en-US'
 
-    let locale = 'zh-CN'
-    let acceptLanguage = 'zh-CN,zh;q=0.9,en;q=0.8'
+    let locale = 'en-US'
+    let acceptLanguage = 'en-US,en;q=0.9'
     if (langMode === 'auto_proxy') {
       locale = geo.locale
       acceptLanguage = geo.acceptLanguage
-    } else if (langMode === 'en-US') {
-      locale = 'en-US'
-      acceptLanguage = 'en-US,en;q=0.9'
+    } else if (langMode === 'zh-CN') {
+      locale = 'zh-CN'
+      acceptLanguage = 'zh-CN,zh;q=0.9,en;q=0.8'
     }
 
     return {
@@ -662,8 +712,9 @@ export function createAntiLeakModule(deps: {
       sessionIdByElectronSession.set(targetSession, sessionId)
       const env = getSessionEnv(sessionId)
 
-      // 1. 原生 HTTP Accept-Language & User-Agent 对齐（默认简体中文 zh-CN，可选跟随代理国家）
+      // 1. 原生 HTTP Accept-Language、User-Agent 与拼写检查语言对齐（默认纯英文 en-US，可选跟随代理国家或简体中文）
       targetSession.setUserAgent(baseUserAgent, env.acceptLanguage)
+      applySpellCheckerLocale(targetSession, env.locale)
       ensureChromeHeaderHook(targetSession)
 
       // 2. 对该分区当前已存活的所有 WebContents 应用 WebRTC 禁泄策略
@@ -687,14 +738,20 @@ export function createAntiLeakModule(deps: {
     const listener = (_event: Electron.Event, wc: WebContents): void => {
       const storagePath = wc.session.storagePath || ''
       if (sessionIdByElectronSession.has(wc.session) || storagePath.includes('sess-')) {
+        if (!sessionIdByElectronSession.has(wc.session)) {
+          const sid = extractSessionIdFromStoragePath(storagePath)
+          if (sid) {
+            applyForSession(sid)
+          } else {
+            const langMode = deps.storage.getCached().settings.browserLanguage ?? 'en-US'
+            const defaultAccept =
+              langMode === 'zh-CN' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9'
+            wc.session.setUserAgent(baseUserAgent, defaultAccept)
+            applySpellCheckerLocale(wc.session, langMode === 'zh-CN' ? 'zh-CN' : 'en-US')
+          }
+        }
         applyWebRtcToWebContents(wc)
         ensureChromeHeaderHook(wc.session)
-        if (!sessionIdByElectronSession.has(wc.session)) {
-          const langMode = deps.storage.getCached().settings.browserLanguage ?? 'zh-CN'
-          const defaultAccept =
-            langMode === 'en-US' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8'
-          wc.session.setUserAgent(baseUserAgent, defaultAccept)
-        }
       }
     }
     app.on('web-contents-created', listener)
@@ -964,7 +1021,7 @@ export function createAntiLeakModule(deps: {
         isHostPrefix || isSecurePrefix || c.sameSite === 'no_restriction' ? true : c.secure
       const path = isHostPrefix ? '/' : c.path || '/'
       const details: CookiesSetDetails = {
-        url: buildCookieUrl(c.domain, path, secure),
+        url: buildCookieUrl(c.domain, path),
         name: c.name,
         value: c.value,
         path,
@@ -1268,7 +1325,7 @@ export function createAntiLeakModule(deps: {
       const sameSite = mapChromeSameSite(c.sameSite)
       const secure = sameSite === 'no_restriction' || c.name.startsWith('__Secure-') || c.name.startsWith('__Host-') ? true : c.secure
       const details: CookiesSetDetails = {
-        url: buildCookieUrl(c.domain, c.path, secure),
+        url: buildCookieUrl(c.domain, c.path),
         name: c.name,
         value: c.value,
         path: c.path,

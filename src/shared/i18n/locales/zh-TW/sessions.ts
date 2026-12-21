@@ -28,6 +28,7 @@ export const sessions: Dictionary['sessions'] = {
       editNote: '編輯備註',
       clone: '克隆會話',
       move: '移動到工作區…',
+      runVtApi: '執行 VT API',
       delete: '刪除會話'
     },
     deleteConfirm: {
