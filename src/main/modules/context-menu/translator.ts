@@ -1,15 +1,19 @@
 // 模块 8 子引擎：仿 Chrome 原生体验的网页实时翻译引擎
 // 核心能力：
-// 1. 递归穿透 Shadow DOM（完整覆盖 GCP Console / Vertex AI / Google AI Studio 的 Lit/WebComponents 界面）
-// 2. 同时翻译文本节点 + placeholder + title + 按钮 value（自动跳过金额/数字/代码/邮箱/输入框，不破坏账单采集与交互）
-// 3. 持续 MutationObserver 增量监听：滚动加载、点开菜单、切换子页或流式输出新英文内容自动实时翻译
-// 4. 仿 Chrome 右上角悬浮译文控制条：[ 原文 | 简体中文 ] 零延迟瞬切 + [ 始终翻译此网站 ] 持久化规则
-// 5. 全局词典 LRU 缓存：跨百个账号复用常见 GCP/AI Studio 界面词条，毫秒级出译文
+// 1. 100% 兼容 Trusted Types 严格 CSP 站点（GCP Console / Vertex AI / Google AI Studio / Gmail，绝不使用 innerHTML）
+// 2. 递归穿透 Shadow DOM + 同步翻译可见子 iframe（如 GCP 结算页内嵌的 payments.google.com 卡片）
+// 3. 精准跳过 Material Icons / Google Symbols / .notranslate / 金额币种 / 项目 ID / 邮箱代码，绝不破坏图标与账单数据
+// 4. 采用 Chrome 官方批量翻译接口 translate_a/t（POST 1:1 JSON 精确映射，无分隔符错位、无 client=gtx 429 拦截）+ 多节点自动降级
+// 5. 持续 MutationObserver 增量监听 + 仿 Chrome 右上角悬浮译文控制条：[ 原文 | 简体中文 ] 瞬切 + [ 始终翻译此网站 ]
+// 6. 全局词典 LRU 缓存：跨百个账号复用常见 GCP/AI Studio 界面词条，毫秒级出译文
 
-import { net, type WebContents } from 'electron'
+import { net, type WebContents, type WebFrameMain } from 'electron'
 
-const DELIM_RE = /\s*⟪CD(\d+)⟫\s*/g
+const FALLBACK_DELIM_RE = /\s*[⟪<«]{1,2}\s*CD\s*(\d+)\s*[⟫>»]{1,2}\s*/gi
 const MAX_CACHE_ENTRIES = 8000
+const FETCH_TIMEOUT_MS = 9000
+const CHROME_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 
 /** 主进程跨窗口共享翻译缓存（key = `${targetLang}\0${src}`） */
 const globalDictCache = new Map<string, string>()
@@ -51,6 +55,211 @@ function extractHostname(url: string): string {
   }
 }
 
+/** 获取当前标签页内需要翻译的目标 Frame（主 Frame + 业务可见子 iframe，跳过登录与辅助隐藏 Frame） */
+function getTranslatableFrames(wc: WebContents): WebFrameMain[] {
+  if (wc.isDestroyed()) return []
+  const main = wc.mainFrame
+  if (!main) return []
+  const frames: WebFrameMain[] = [main]
+  try {
+    for (const f of main.framesInSubtree) {
+      if (f === main || f.isDestroyed()) continue
+      const u = f.url || ''
+      if (!u.startsWith('http://') && !u.startsWith('https://')) continue
+      const host = extractHostname(u)
+      if (
+        !host ||
+        host === 'accounts.google.com' ||
+        host === 'accounts.youtube.com' ||
+        u.includes('/RotateCookiesPage') ||
+        u.includes('/p/bscframe')
+      ) {
+        continue
+      }
+      frames.push(f)
+    }
+  } catch {
+    // 忽略瞬态帧遍历异常
+  }
+  return frames
+}
+
+async function fetchWithSessionFallback(
+  wc: WebContents,
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  let sessionErr: unknown = null
+  if (!wc.isDestroyed()) {
+    try {
+      const resp = await wc.session.fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      })
+      if (resp.ok) {
+        const ct = (resp.headers.get('content-type') || '').toLowerCase()
+        if (ct.includes('json') || ct.includes('javascript') || !ct.includes('text/html')) {
+          return resp
+        }
+        sessionErr = new Error(`翻译接口返回非 JSON 响应 (${resp.status})`)
+      } else {
+        sessionErr = new Error(`HTTP ${resp.status}`)
+      }
+    } catch (err) {
+      sessionErr = err
+    }
+  }
+
+  try {
+    const resp = await net.fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    })
+    if (resp.ok) {
+      const ct = (resp.headers.get('content-type') || '').toLowerCase()
+      if (ct.includes('json') || ct.includes('javascript') || !ct.includes('text/html')) {
+        return resp
+      }
+      throw new Error(`翻译接口返回验证拦截页 (${resp.status})`)
+    }
+    throw new Error(`HTTP ${resp.status}`)
+  } catch (netErr) {
+    throw netErr instanceof Error ? netErr : new Error(String(sessionErr || netErr))
+  }
+}
+
+/**
+ * 方案 A/B（首选）：Chrome 官方扩展批量接口 translate_a/t?client=dict-chrome-ex
+ * POST application/x-www-form-urlencoded 传递多个 q 参数，返回与输入 1:1 严格对应的 JSON 数组，
+ * 零分隔符错位且不触发 client=gtx 的 Google Sorry 频率拦截。
+ */
+async function translateChunkViaChromeBatch(
+  wc: WebContents,
+  host: string,
+  items: string[],
+  targetLang: string,
+  out: Map<string, string>
+): Promise<number> {
+  const url = `https://${host}/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}`
+  const body = new URLSearchParams()
+  for (const item of items) {
+    body.append('q', item)
+  }
+
+  const resp = await fetchWithSessionFallback(wc, url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'User-Agent': CHROME_UA,
+      Accept: 'application/json, text/plain, */*'
+    },
+    body: body.toString()
+  })
+
+  const rawText = await resp.text()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    throw new Error(`${host} 返回非 JSON 内容`)
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`${host} 返回数据结构异常`)
+  }
+
+  // 当 items.length === 1 时，部分版本可能返回 ["译文", "en"] 或 [["译文", "en"]] 或 ["译文"]
+  if (
+    items.length === 1 &&
+    parsed.length >= 1 &&
+    typeof parsed[0] === 'string' &&
+    (parsed.length === 1 || (parsed.length === 2 && typeof parsed[1] === 'string' && parsed[1].length <= 12))
+  ) {
+    const translated = parsed[0].trim()
+    if (translated) {
+      out.set(items[0], translated)
+      cacheSet(targetLang, items[0], translated)
+      return 1
+    }
+    return 0
+  }
+
+  let matched = 0
+  for (let i = 0; i < items.length && i < parsed.length; i += 1) {
+    const entry = parsed[i]
+    let translated = ''
+    if (typeof entry === 'string') {
+      translated = entry.trim()
+    } else if (Array.isArray(entry) && typeof entry[0] === 'string') {
+      translated = entry[0].trim()
+    }
+    if (translated) {
+      out.set(items[i], translated)
+      cacheSet(targetLang, items[i], translated)
+      matched += 1
+    }
+  }
+  if (matched === 0 && items.length > 0) {
+    throw new Error(`${host} 未返回有效译文`)
+  }
+  return matched
+}
+
+/** 方案 C（兜底）：translate_a/single?client=gtx 分隔符批量接口 */
+async function translateChunkViaGtxFallback(
+  wc: WebContents,
+  items: string[],
+  targetLang: string,
+  out: Map<string, string>
+): Promise<number> {
+  const payload = items.map((s, idx) => `⟪CD${idx}⟫ ${s}`).join('\n')
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(payload)}`
+  const resp = await fetchWithSessionFallback(wc, url, {
+    method: 'GET',
+    headers: { 'User-Agent': CHROME_UA }
+  })
+
+  const rawText = await resp.text()
+  let data: unknown
+  try {
+    data = JSON.parse(rawText)
+  } catch {
+    throw new Error('gtx 接口返回验证拦截页')
+  }
+  if (!Array.isArray(data) || !Array.isArray(data[0])) {
+    throw new Error('gtx 返回结构无效')
+  }
+
+  const fullText = (data[0] as unknown[])
+    .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+    .join('')
+
+  const matches = [...fullText.matchAll(FALLBACK_DELIM_RE)]
+  if (matches.length === 0) {
+    if (items.length === 1 && fullText.trim()) {
+      const val = fullText.trim()
+      out.set(items[0], val)
+      cacheSet(targetLang, items[0], val)
+      return 1
+    }
+    throw new Error('gtx 分隔符匹配失败')
+  }
+
+  let matched = 0
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i]
+    const idx = Number(m[1])
+    const start = (m.index ?? 0) + m[0].length
+    const end = i + 1 < matches.length ? (matches[i + 1].index ?? fullText.length) : fullText.length
+    const translated = fullText.slice(start, end).trim()
+    if (Number.isInteger(idx) && idx >= 0 && idx < items.length && translated) {
+      out.set(items[idx], translated)
+      cacheSet(targetLang, items[idx], translated)
+      matched += 1
+    }
+  }
+  return matched
+}
+
 async function fetchTranslateBatch(
   wc: WebContents,
   texts: string[],
@@ -59,8 +268,9 @@ async function fetchTranslateBatch(
   const result = new Map<string, string>()
   if (texts.length === 0) return result
 
+  const uniqueTexts = [...new Set(texts)]
   const missing: string[] = []
-  for (const t of texts) {
+  for (const t of uniqueTexts) {
     const hit = cacheGet(targetLang, t)
     if (hit !== undefined) {
       result.set(t, hit)
@@ -75,7 +285,7 @@ async function fetchTranslateBatch(
   let currentLen = 0
   for (const t of missing) {
     const pieceLen = t.length + 12
-    if (current.length > 0 && (currentLen + pieceLen > 1800 || current.length >= 28)) {
+    if (current.length > 0 && (currentLen + pieceLen > 2200 || current.length >= 24)) {
       chunks.push(current)
       current = []
       currentLen = 0
@@ -85,82 +295,79 @@ async function fetchTranslateBatch(
   }
   if (current.length > 0) chunks.push(current)
 
+  let succeededChunks = 0
+  let lastError = ''
+
   const translateChunk = async (items: string[]): Promise<void> => {
-    const payload = items.map((s, idx) => `⟪CD${idx}⟫ ${s}`).join('\n')
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(payload)}`
+    const providers: Array<() => Promise<number>> = [
+      () => translateChunkViaChromeBatch(wc, 'translate.googleapis.com', items, targetLang, result),
+      () => translateChunkViaChromeBatch(wc, 'clients5.google.com', items, targetLang, result),
+      () => translateChunkViaGtxFallback(wc, items, targetLang, result)
+    ]
 
-    let resp: Response | null = null
-    try {
-      if (!wc.isDestroyed()) {
-        resp = await wc.session.fetch(url, {
-          headers: { 'User-Agent': 'Mozilla/5.0' }
-        })
-      }
-    } catch {
-      resp = null
-    }
-    if (!resp || !resp.ok) {
-      resp = await net.fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
-    }
-    if (!resp.ok) throw new Error(`翻译服务返回 HTTP ${resp.status}`)
-
-    const data = (await resp.json()) as unknown
-    if (!Array.isArray(data) || !Array.isArray(data[0])) return
-    const fullText = (data[0] as unknown[])
-      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-      .join('')
-
-    const matches = [...fullText.matchAll(DELIM_RE)]
-    if (matches.length === 0) {
-      if (items.length === 1 && fullText.trim()) {
-        const val = fullText.trim()
-        result.set(items[0], val)
-        cacheSet(targetLang, items[0], val)
-      }
-      return
-    }
-    for (let i = 0; i < matches.length; i += 1) {
-      const m = matches[i]
-      const idx = Number(m[1])
-      const start = (m.index ?? 0) + m[0].length
-      const end = i + 1 < matches.length ? (matches[i + 1].index ?? fullText.length) : fullText.length
-      const translated = fullText.slice(start, end).trim()
-      if (Number.isInteger(idx) && idx >= 0 && idx < items.length && translated) {
-        result.set(items[idx], translated)
-        cacheSet(targetLang, items[idx], translated)
+    let errMsg = ''
+    for (const run of providers) {
+      try {
+        const count = await run()
+        if (count > 0) {
+          succeededChunks += 1
+          return
+        }
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err)
       }
     }
+    lastError = errMsg || '翻译服务无响应'
+    console.warn('[clouddock:translate] 分片翻译全部节点失败:', lastError)
   }
 
   const queue = [...chunks]
-  const workers = Array.from({ length: Math.min(5, queue.length) }, async () => {
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length > 0) {
       const next = queue.shift()
       if (next) {
-        await translateChunk(next).catch((err) => {
-          console.warn('[clouddock:translate] 分片翻译失败:', err)
-        })
+        await translateChunk(next)
       }
     }
   })
   await Promise.all(workers)
+
+  if (chunks.length > 0 && succeededChunks === 0 && result.size === 0) {
+    throw new Error(lastError || '翻译服务不可达，请检查网络或代理')
+  }
   return result
 }
 
-/** 注入页内运行时（幂等）：支持 Shadow DOM 深度扫描、MutationObserver 增量监听与仿 Chrome 右上角翻译控制条 */
-async function ensurePageTranslatorRuntime(
-  wc: WebContents,
-  opts: { hostname: string; autoAlways: boolean }
+/** 注入页内运行时（幂等，零 innerHTML，100% 兼容 Trusted Types 严格 CSP 站点） */
+async function ensureFrameTranslatorRuntime(
+  frame: WebFrameMain,
+  opts: { hostname: string; autoAlways: boolean; showWidget: boolean }
 ): Promise<void> {
-  if (wc.isDestroyed()) return
+  if (frame.isDestroyed()) return
   const initJson = JSON.stringify(opts)
-  await wc.executeJavaScript(`(() => {
+  await frame.executeJavaScript(`(() => {
     const cfg = ${initJson};
     if (!window.__cdTr) {
-      const SKIP_TAGS = new Set(['SCRIPT','STYLE','NOSCRIPT','CODE','PRE','KBD','SAMP','TEXTAREA','SVG','MATH']);
+      const SKIP_TAGS = new Set([
+        'SCRIPT','STYLE','NOSCRIPT','CODE','PRE','KBD','SAMP','TEXTAREA','SVG','MATH',
+        'MAT-ICON','CFC-ICON','ACE-ICON','GOOGLE-SYMBOLS','MWC-ICON','MD-ICON'
+      ]);
+      const ICON_CLASS_RE = /(?:^|\\s)(?:notranslate|material-icons(?:-[a-z]+)?|material-symbols(?:-[a-z]+)?|google-symbols|mat-ligature-font|ace-icon|cfc-icon)(?:\\s|$)/;
       const PURE_NUM_RE = /^[\\s\\d$€£¥₹.,:+\\-−–—%()/@#*_~|•·]+$/;
+      const CURRENCY_AMT_RE = /^(?:[A-Z]{1,4}\\s*[$€£¥₹]?\\s*[+\\-−–—]?\\d[\\d,.]*|[+\\-−–—]?\\s*[$€£¥₹]?\\d[\\d,.]*\\s*[A-Z]{2,4})$/;
       const EMAIL_OR_URL_RE = /^(https?:\\/\\/|mailto:|\\S+@\\S+\\.\\S+)$/i;
+      const SLUG_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+){2,}$/;
       const HAS_FOREIGN_RE = /[A-Za-z]{2,}|[\\u3040-\\u30ff\\uac00-\\ud7af]/;
+      const HAS_CJK_RE = /[\\u4e00-\\u9fff]/;
+      const MULTI_EN_WORD_RE = /[A-Za-z]{2,}\\s+[A-Za-z]{2,}/;
+
+      const clearChildren = (el) => {
+        if (typeof el.replaceChildren === 'function') {
+          el.replaceChildren();
+        } else {
+          while (el.firstChild) el.removeChild(el.firstChild);
+        }
+      };
 
       const state = {
         mode: 'original',
@@ -168,8 +375,9 @@ async function ensurePageTranslatorRuntime(
         cmdQueue: [],
         hostname: cfg.hostname,
         autoAlways: cfg.autoAlways,
+        showWidget: Boolean(cfg.showWidget),
         textNodes: new Map(),      // TextNode -> { orig, translated }
-        attrTargets: new Map(),    // Element -> { placeholder?, title?, value? } ({ orig, translated })
+        attrTargets: new Map(),    // Element -> { placeholder?, title?, value? }
         dict: Object.create(null), // trimmedOrig -> translated
         observedRoots: new WeakSet(),
         minimized: false,
@@ -181,7 +389,13 @@ async function ensurePageTranslatorRuntime(
         const t = raw.trim();
         if (t.length < 2 || t.length > 700) return false;
         if (!HAS_FOREIGN_RE.test(t)) return false;
-        if (PURE_NUM_RE.test(t) || EMAIL_OR_URL_RE.test(t)) return false;
+        if (PURE_NUM_RE.test(t) || CURRENCY_AMT_RE.test(t) || EMAIL_OR_URL_RE.test(t) || SLUG_ID_RE.test(t)) {
+          return false;
+        }
+        // 已是中文且仅含零星英文缩写（如 "获取 API 密钥"、"GCP 结算"）的句子跳过，避免无意义重译
+        if (HAS_CJK_RE.test(t) && !MULTI_EN_WORD_RE.test(t)) {
+          return false;
+        }
         return true;
       };
 
@@ -190,9 +404,17 @@ async function ensurePageTranslatorRuntime(
         while (cur) {
           if (cur.nodeType === 1) {
             if (SKIP_TAGS.has(cur.tagName)) return true;
-            if (cur.getAttribute && (cur.getAttribute('data-cd-no-translate') === '1' || cur.getAttribute('contenteditable') === 'true' || cur.getAttribute('translate') === 'no')) {
-              return true;
+            if (cur.getAttribute) {
+              if (
+                cur.getAttribute('data-cd-no-translate') === '1' ||
+                cur.getAttribute('contenteditable') === 'true' ||
+                cur.getAttribute('translate') === 'no'
+              ) {
+                return true;
+              }
             }
+            const cls = typeof cur.className === 'string' ? cur.className : '';
+            if (cls && ICON_CLASS_RE.test(cls)) return true;
           }
           cur = cur.parentNode || (cur.host || null);
         }
@@ -346,13 +568,18 @@ async function ensurePageTranslatorRuntime(
       };
 
       const renderWidget = () => {
+        if (!state.showWidget) return;
+        const rootParent = document.documentElement || document.body;
+        if (!rootParent) return;
         let box = document.getElementById('__cd_chrome_translate_bar');
         if (!box) {
           box = document.createElement('div');
           box.id = '__cd_chrome_translate_bar';
           box.setAttribute('data-cd-no-translate', '1');
-          document.documentElement.appendChild(box);
+          rootParent.appendChild(box);
         }
+        clearChildren(box);
+
         if (state.minimized) {
           box.style.cssText = [
             'position:fixed', 'top:12px', 'right:16px', 'z-index:2147483647',
@@ -362,7 +589,6 @@ async function ensurePageTranslatorRuntime(
             'font:500 12px/1 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif',
             'box-shadow:0 6px 20px rgba(0,0,0,0.3)', 'backdrop-filter:blur(10px)'
           ].join(';');
-          box.innerHTML = '';
           const sp = document.createElement('span');
           sp.textContent = state.mode === 'translated' ? '🌐 中文（实时翻译中）' : '🌐 翻译';
           box.appendChild(sp);
@@ -375,19 +601,18 @@ async function ensurePageTranslatorRuntime(
           'position:fixed', 'top:12px', 'right:16px', 'z-index:2147483647',
           'background:rgba(24,28,38,0.95)', 'color:#f3f6fb',
           'border:1px solid rgba(99,149,255,0.42)', 'border-radius:12px',
-          'padding:10px 12px', 'width:296px',
+          'padding:10px 12px', 'width:304px',
           'box-shadow:0 12px 32px rgba(0,0,0,0.36)',
           'backdrop-filter:blur(12px)', '-webkit-backdrop-filter:blur(12px)',
           'font:400 12.5px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif',
-          'user-select:none'
+          'user-select:none', 'text-align:left'
         ].join(';');
-        box.innerHTML = '';
 
         // 顶部标题栏
         const head = document.createElement('div');
         head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;';
         const title = document.createElement('div');
-        title.style.cssText = 'display:flex;align-items:center;gap:6px;font-weight:600;font-size:12.5px;';
+        title.style.cssText = 'display:flex;align-items:center;gap:6px;font-weight:600;font-size:12.5px;color:#f3f6fb;';
         title.textContent = '🌐 网页翻译';
         const headBtns = document.createElement('div');
         headBtns.style.cssText = 'display:flex;align-items:center;gap:6px;';
@@ -460,7 +685,8 @@ async function ensurePageTranslatorRuntime(
         }
 
         const statusLine = document.createElement('div');
-        statusLine.style.cssText = 'font-size:11px;color:#93c5fd;margin-top:6px;';
+        const isErr = state.statusText.startsWith('⚠');
+        statusLine.style.cssText = 'font-size:11px;margin-top:6px;word-break:break-word;color:' + (isErr ? '#fca5a5' : '#93c5fd') + ';';
         statusLine.textContent = state.statusText || (state.mode === 'translated' ? '实时动态翻译已开启（滚动/点菜单自动译）' : '已显示原文');
 
         box.append(head, tabs, foot, statusLine);
@@ -482,6 +708,9 @@ async function ensurePageTranslatorRuntime(
             return applyTranslated();
           }
           return 0;
+        },
+        applyNow() {
+          return state.mode === 'translated' ? applyTranslated() : applyOriginal();
         },
         setMode(mode, statusText) {
           state.mode = mode;
@@ -513,30 +742,93 @@ async function ensurePageTranslatorRuntime(
     } else {
       window.__cdTr.state.hostname = cfg.hostname;
       window.__cdTr.state.autoAlways = cfg.autoAlways;
+      window.__cdTr.state.showWidget = Boolean(cfg.showWidget);
     }
   })();`)
 }
 
-async function runDeltaTranslate(wc: WebContents, targetLang = 'zh-CN'): Promise<number> {
+async function runDeltaTranslate(
+  wc: WebContents,
+  opts: { targetLang: string; hostname: string; autoAlways: boolean }
+): Promise<number> {
   if (wc.isDestroyed()) return 0
-  const missing = (await wc.executeJavaScript(
-    'window.__cdTr ? window.__cdTr.scanMissing() : []'
-  )) as string[]
+  const frames = getTranslatableFrames(wc)
+  if (frames.length === 0) return 0
 
-  if (Array.isArray(missing) && missing.length > 0) {
-    const dict = await fetchTranslateBatch(wc, missing, targetLang)
-    const obj: Record<string, string> = {}
-    for (const [k, v] of dict.entries()) obj[k] = v
-    if (Object.keys(obj).length > 0 && !wc.isDestroyed()) {
-      return (await wc.executeJavaScript(
-        `window.__cdTr ? window.__cdTr.ingestDict(${JSON.stringify(obj)}) : 0`
-      )) as number
+  const allMissing = new Set<string>()
+  const readyFrames: WebFrameMain[] = []
+
+  for (const frame of frames) {
+    if (frame.isDestroyed()) continue
+    const isMain = frame === wc.mainFrame
+    try {
+      await ensureFrameTranslatorRuntime(frame, {
+        hostname: opts.hostname,
+        autoAlways: opts.autoAlways,
+        showWidget: isMain
+      })
+      if (!isMain) {
+        await frame.executeJavaScript(`window.__cdTr && (window.__cdTr.state.mode = 'translated')`)
+      }
+      const frameMissing = (await frame.executeJavaScript(
+        'window.__cdTr ? window.__cdTr.scanMissing() : []'
+      )) as string[]
+      if (Array.isArray(frameMissing)) {
+        for (const item of frameMissing) allMissing.add(item)
+      }
+      readyFrames.push(frame)
+    } catch (err) {
+      if (isMain) throw err
+      // 忽略跨域沙箱/瞬态销毁子 iframe
     }
   }
+
+  let totalApplied = 0
+  const missingList = [...allMissing]
+  if (missingList.length > 0) {
+    const dict = await fetchTranslateBatch(wc, missingList, opts.targetLang)
+    const obj: Record<string, string> = {}
+    for (const [k, v] of dict.entries()) obj[k] = v
+    const dictJson = JSON.stringify(obj)
+    if (Object.keys(obj).length > 0 && !wc.isDestroyed()) {
+      for (const frame of readyFrames) {
+        if (frame.isDestroyed()) continue
+        try {
+          const cnt = (await frame.executeJavaScript(
+            `window.__cdTr ? window.__cdTr.ingestDict(${dictJson}) : 0`
+          )) as number
+          if (typeof cnt === 'number') totalApplied += cnt
+        } catch {
+          // ignore detached subframe
+        }
+      }
+      return totalApplied
+    }
+  }
+
   if (wc.isDestroyed()) return 0
-  return (await wc.executeJavaScript(
-    `window.__cdTr && window.__cdTr.state.mode === 'translated' ? window.__cdTr.setMode('translated') : 0`
-  )) as number
+  for (const frame of readyFrames) {
+    if (frame.isDestroyed()) continue
+    try {
+      const cnt = (await frame.executeJavaScript(
+        `window.__cdTr && window.__cdTr.state.mode === 'translated' ? window.__cdTr.applyNow() : 0`
+      )) as number
+      if (typeof cnt === 'number') totalApplied += cnt
+    } catch {
+      // ignore detached subframe
+    }
+  }
+  return totalApplied
+}
+
+async function syncSubframesMode(wc: WebContents, mode: 'translated' | 'original'): Promise<void> {
+  const frames = getTranslatableFrames(wc)
+  for (const frame of frames) {
+    if (frame === wc.mainFrame || frame.isDestroyed()) continue
+    await frame
+      .executeJavaScript(`window.__cdTr && window.__cdTr.setMode(${JSON.stringify(mode)})`)
+      .catch(() => undefined)
+  }
 }
 
 export function stopPageTranslateWatch(wc: WebContents): void {
@@ -550,26 +842,26 @@ export function isPageCurrentlyTranslated(wc: WebContents): boolean {
   return activeWatches.get(wc)?.mode === 'translated'
 }
 
-/** 整页实时翻译成简体中文（穿透 Shadow DOM + 持续监听动态 DOM 变更 + 仿 Chrome 控制条） */
+/** 整页实时翻译成简体中文（穿透 Shadow DOM 与子 iframe + 持续监听动态 DOM 变更 + 仿 Chrome 控制条） */
 export async function translatePageToChinese(
   wc: WebContents,
   deps: PageTranslateHostDeps,
   opts: { targetLang?: string; silentAuto?: boolean } = {}
-): Promise<void> {
-  if (wc.isDestroyed()) return
+): Promise<boolean> {
+  if (wc.isDestroyed()) return false
   const targetLang = opts.targetLang ?? 'zh-CN'
   const hostname = extractHostname(wc.getURL())
   const autoAlways = hostname ? deps.isAutoTranslateHost(hostname) : false
 
   try {
-    await ensurePageTranslatorRuntime(wc, { hostname, autoAlways })
-    await wc.executeJavaScript(
+    await ensureFrameTranslatorRuntime(wc.mainFrame, { hostname, autoAlways, showWidget: true })
+    await wc.mainFrame.executeJavaScript(
       `window.__cdTr && window.__cdTr.setMode('translated', '正在扫描并实时翻译当前网页（含组件与输入框提示）...')`
     )
 
-    const count = await runDeltaTranslate(wc, targetLang)
-    if (wc.isDestroyed()) return
-    await wc.executeJavaScript(
+    const count = await runDeltaTranslate(wc, { targetLang, hostname, autoAlways })
+    if (wc.isDestroyed()) return false
+    await wc.mainFrame.executeJavaScript(
       `window.__cdTr && window.__cdTr.setStatus(${JSON.stringify(
         count > 0
           ? `✅ 已翻译 ${count} 处 · 滚动/点击新内容将自动翻译`
@@ -577,7 +869,7 @@ export async function translatePageToChinese(
       )})`
     )
     if (opts.silentAuto) {
-      await wc
+      await wc.mainFrame
         .executeJavaScript(
           `if (window.__cdTr) { window.__cdTr.state.minimized = true; window.__cdTr.setStatus(window.__cdTr.state.statusText); }`
         )
@@ -600,7 +892,7 @@ export async function translatePageToChinese(
         watch.busy = true
         void (async () => {
           try {
-            const polled = (await wc.executeJavaScript(
+            const polled = (await wc.mainFrame.executeJavaScript(
               'window.__cdTr ? window.__cdTr.pollStatus() : null'
             )) as {
               dirty: boolean
@@ -619,15 +911,34 @@ export async function translatePageToChinese(
             for (const cmd of polled.cmds) {
               if (cmd.type === 'set-mode') {
                 watch.mode = cmd.mode
+                await syncSubframesMode(wc, cmd.mode)
               } else if (cmd.type === 'set-always' && cmd.host) {
                 await deps.setAutoTranslateHost(cmd.host, cmd.enabled)
               }
             }
 
-            if (polled.mode === 'translated' && polled.dirty) {
-              const total = await runDeltaTranslate(wc, watch.targetLang)
+            let anyDirty = polled.dirty
+            if (!anyDirty && polled.mode === 'translated') {
+              for (const frame of getTranslatableFrames(wc)) {
+                if (frame === wc.mainFrame || frame.isDestroyed()) continue
+                const subDirty = (await frame
+                  .executeJavaScript('window.__cdTr ? Boolean(window.__cdTr.state.dirty) : true')
+                  .catch(() => false)) as boolean
+                if (subDirty) {
+                  anyDirty = true
+                  break
+                }
+              }
+            }
+
+            if (polled.mode === 'translated' && anyDirty) {
+              const total = await runDeltaTranslate(wc, {
+                targetLang: watch.targetLang,
+                hostname: watch.hostname,
+                autoAlways: watch.hostname ? deps.isAutoTranslateHost(watch.hostname) : false
+              })
               if (!wc.isDestroyed() && total > 0) {
-                await wc
+                await wc.mainFrame
                   .executeJavaScript(
                     `window.__cdTr && window.__cdTr.setStatus(${JSON.stringify(
                       `✅ 已翻译 ${total} 处 · 滚动/点击新内容将自动翻译`
@@ -645,16 +956,21 @@ export async function translatePageToChinese(
       }, 850)
     }
     activeWatches.set(wc, watch)
+    return true
   } catch (err) {
+    console.warn('[clouddock:translate] 整页翻译失败:', err)
+    const existing = activeWatches.get(wc)
+    if (existing) existing.mode = 'original'
     if (!wc.isDestroyed()) {
-      await wc
+      await wc.mainFrame
         .executeJavaScript(
-          `window.__cdTr && window.__cdTr.setStatus(${JSON.stringify(
+          `window.__cdTr && window.__cdTr.setMode('original', ${JSON.stringify(
             `⚠ 翻译失败：${err instanceof Error ? err.message : String(err)}`
           )})`
         )
         .catch(() => undefined)
     }
+    return false
   }
 }
 
@@ -663,7 +979,7 @@ export async function restorePageOriginalText(wc: WebContents): Promise<void> {
   if (wc.isDestroyed()) return
   const watch = activeWatches.get(wc)
   if (watch) watch.mode = 'original'
-  await wc
+  await wc.mainFrame
     .executeJavaScript(
       `(() => {
         if (window.__cdTr) {
@@ -672,6 +988,7 @@ export async function restorePageOriginalText(wc: WebContents): Promise<void> {
       })();`
     )
     .catch(() => undefined)
+  await syncSubframesMode(wc, 'original')
 }
 
 /** 一键切换当前页翻译/原文状态（供工具栏按钮调用） */
@@ -683,11 +1000,11 @@ export async function togglePageTranslation(
     await restorePageOriginalText(wc)
     return 'original'
   }
-  await translatePageToChinese(wc, deps)
-  return 'translated'
+  const ok = await translatePageToChinese(wc, deps)
+  return ok ? 'translated' : 'original'
 }
 
-/** 翻译选中的文本并在页面悬浮卡片中显示译文（带一键复制） */
+/** 翻译选中的文本并在页面悬浮卡片中显示译文（带一键复制，100% 兼容 Trusted Types） */
 export async function translateSelectionToChinese(
   wc: WebContents,
   selectionText: string
@@ -695,12 +1012,21 @@ export async function translateSelectionToChinese(
   const clean = selectionText.trim().slice(0, 1500)
   if (!clean || wc.isDestroyed()) return
 
+  let translated = ''
+  let errText = ''
   try {
     const dict = await fetchTranslateBatch(wc, [clean], 'zh-CN')
-    const translated = dict.get(clean)
-    if (!translated || wc.isDestroyed()) return
-    const payload = JSON.stringify({ translated })
-    await wc.executeJavaScript(`(() => {
+    translated = dict.get(clean) || ''
+    if (!translated) errText = '未返回有效译文'
+  } catch (err) {
+    errText = err instanceof Error ? err.message : String(err)
+    console.warn('[clouddock:translate] 划词翻译失败:', err)
+  }
+
+  if (wc.isDestroyed()) return
+  const payload = JSON.stringify({ translated, errText })
+  await wc.mainFrame
+    .executeJavaScript(`(() => {
       const data = ${payload};
       const old = document.getElementById('__cd_selection_translate_card');
       if (old) old.remove();
@@ -714,40 +1040,41 @@ export async function translateSelectionToChinese(
         'padding:12px 14px', 'max-width:440px', 'min-width:240px',
         'box-shadow:0 12px 32px rgba(0,0,0,0.38)',
         'font:400 13px/1.55 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif',
-        'user-select:text'
+        'user-select:text', 'text-align:left'
       ].join(';');
 
       const head = document.createElement('div');
       head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;';
       const title = document.createElement('strong');
-      title.textContent = '🌐 选中文字译文（简体中文）';
-      title.style.cssText = 'font-size:12px;color:#93c5fd;';
+      title.textContent = data.errText ? '⚠ 划词翻译失败' : '🌐 选中文字译文（简体中文）';
+      title.style.cssText = 'font-size:12px;color:' + (data.errText ? '#fca5a5' : '#93c5fd') + ';';
       const actions = document.createElement('div');
       actions.style.cssText = 'display:flex;gap:6px;align-items:center;';
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.textContent = '复制译文';
-      copyBtn.style.cssText = 'border:1px solid rgba(147,197,253,0.45);background:rgba(59,130,246,0.2);color:#93c5fd;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer;';
-      copyBtn.onclick = () => {
-        navigator.clipboard?.writeText(data.translated).catch(() => {});
-        copyBtn.textContent = '已复制 ✓';
-      };
+      if (data.translated) {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.textContent = '复制译文';
+        copyBtn.style.cssText = 'border:1px solid rgba(147,197,253,0.45);background:rgba(59,130,246,0.2);color:#93c5fd;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer;';
+        copyBtn.onclick = () => {
+          navigator.clipboard?.writeText(data.translated).catch(() => {});
+          copyBtn.textContent = '已复制 ✓';
+        };
+        actions.append(copyBtn);
+      }
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
       closeBtn.style.cssText = 'border:none;background:transparent;color:#9aa4b2;font-size:16px;cursor:pointer;line-height:1;';
       closeBtn.onclick = () => box.remove();
-      actions.append(copyBtn, closeBtn);
+      actions.append(closeBtn);
       head.append(title, actions);
 
       const body = document.createElement('div');
-      body.textContent = data.translated;
+      body.textContent = data.errText || data.translated;
       body.style.cssText = 'white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;';
 
       box.append(head, body);
-      document.documentElement.appendChild(box);
+      (document.documentElement || document.body).appendChild(box);
     })();`)
-  } catch (err) {
-    console.warn('[clouddock:translate] 划词翻译失败:', err)
-  }
+    .catch(() => undefined)
 }
