@@ -209,13 +209,37 @@ export interface TabManager {
   /** 分界线比例（主进程钳制 0.25–0.75 后写树）；全屏期间不生效 */
   setSplitRatio: (windowId: string, nodeId: string, ratio: number) => BrowserSnapshot
   /**
-   * tab 右键菜单三项 enabled 语义（2026-12-14 交互调整，呈现单源）：锚点不存在
-   * 返回 null。语义见实现注
+   * tab 右键菜单完整呈现态（仿 Chrome 全量标签操作菜单）：锚点不存在返回 null
    */
   tabMenuState: (
     windowId: string,
     tabId: string
-  ) => { closeCurrent: boolean; closeAll: boolean; closeRight: boolean } | null
+  ) => {
+    closeCurrent: boolean
+    closeOthers: boolean
+    closeAll: boolean
+    closeRight: boolean
+    canReload: boolean
+    canDuplicate: boolean
+    canCopyUrl: boolean
+    canSplit: boolean
+    canMoveToNewWindow: boolean
+    isMuted: boolean
+    url: string
+    paneId: string
+  } | null
+  /** 刷新指定标签页（支持忽略缓存强制刷新，不依赖激活位） */
+  reloadTab: (windowId: string, tabId: string, ignoreCache?: boolean) => void
+  /** 复制指定标签页到其右侧紧邻位置 */
+  duplicateTab: (windowId: string, tabId: string) => BrowserSnapshot
+  /** 在指定标签页右侧紧邻位置新建标签页 */
+  newTabToRight: (windowId: string, tabId: string) => BrowserSnapshot
+  /** 切换指定标签页静音状态 */
+  toggleMuteTab: (windowId: string, tabId: string) => boolean
+  /** 将指定标签页拆分至右侧分栏视图 */
+  splitTabRight: (windowId: string, tabId: string) => BrowserSnapshot
+  /** 关闭同窗格除锚点外的其他全部标签 */
+  closeOtherTabs: (windowId: string, tabId: string) => BrowserSnapshot
   /** 关闭锚点标签所在窗格全部标签（右键菜单执行面）：守卫与拆除序见实现注 */
   closePaneTabs: (windowId: string, tabId: string) => BrowserSnapshot
   /** 关闭窗格创建序中锚点右侧全部标签（右键菜单执行面）：锚点保留 */
@@ -1944,19 +1968,130 @@ export function createTabManager(
    * = 守卫后仍有可关标签（多窗格恒真，主窗整窗即窗格时须 ≥2）；closeRight = 窗格
    * 创建序中锚点右侧有标签。锚点不存在（stale）返回 null
    */
-  function tabMenuState(
-    windowId: string,
-    tabId: string
-  ): { closeCurrent: boolean; closeAll: boolean; closeRight: boolean } | null {
+  function tabMenuState(windowId: string, tabId: string): {
+    closeCurrent: boolean
+    closeOthers: boolean
+    closeAll: boolean
+    closeRight: boolean
+    canReload: boolean
+    canDuplicate: boolean
+    canCopyUrl: boolean
+    canSplit: boolean
+    canMoveToNewWindow: boolean
+    isMuted: boolean
+    url: string
+    paneId: string
+  } | null {
     const anchor = tabs.get(tabId)
     if (!anchor || anchor.windowId !== windowId) return null
     const windowOrder = scopedTabIds(windowId)
     const paneOrder = paneOrderOf(windowId, anchor.paneId)
     const isMain = windowId === WINDOW_ID_MAIN
+    const wc = anchor.view.webContents
+    const wcAlive = !wc.isDestroyed()
+    const url = wcAlive ? wc.getURL() || anchor.url : anchor.url
+    const layout = layoutByWindow.get(windowId)
+    const canSplit =
+      !htmlFullscreenByWindow.has(windowId) &&
+      layout !== undefined &&
+      allowedSplitDirections(layout, anchor.paneId).includes('horizontal')
     const closeCurrent = !(isMain && windowOrder.length <= 1)
+    const closeOthers = paneOrder.length > 1
     const closeAll = paneOrder.length > (isMain && windowOrder.length === paneOrder.length ? 1 : 0)
     const closeRight = paneOrder.indexOf(tabId) < paneOrder.length - 1
-    return { closeCurrent, closeAll, closeRight }
+    return {
+      closeCurrent,
+      closeOthers,
+      closeAll,
+      closeRight,
+      canReload: wcAlive && Boolean(url && url !== BLANK_URL),
+      canDuplicate: wcAlive,
+      canCopyUrl: Boolean(url && url !== BLANK_URL),
+      canSplit,
+      canMoveToNewWindow: !htmlFullscreenByWindow.has(windowId) && windowOrder.length > 1,
+      isMuted: wcAlive ? wc.isAudioMuted() : false,
+      url,
+      paneId: anchor.paneId
+    }
+  }
+
+  function reloadTab(windowId: string, tabId: string, ignoreCache = false): void {
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return
+    const wc = anchor.view.webContents
+    if (wc.isDestroyed()) return
+    if (ignoreCache) wc.reloadIgnoringCache()
+    else wc.reload()
+  }
+
+  function insertTabRightOf(windowId: string, anchorTabId: string, newTabId: string): void {
+    const anchor = tabs.get(anchorTabId)
+    if (!anchor || anchor.windowId !== windowId) return
+    const order = scopedTabIds(windowId).filter((id) => id !== newTabId)
+    const idx = order.indexOf(anchorTabId)
+    if (idx === -1) return
+    order.splice(idx + 1, 0, newTabId)
+    applyTabOrder(order)
+    emitChange()
+  }
+
+  function duplicateTab(windowId: string, tabId: string): BrowserSnapshot {
+    if (htmlFullscreenByWindow.has(windowId)) return buildSnapshot(windowId)
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return buildSnapshot(windowId)
+    const wc = anchor.view.webContents
+    const targetUrl = !wc.isDestroyed() ? wc.getURL() || anchor.url : anchor.url
+    const snap = newTab(targetUrl && targetUrl !== BLANK_URL ? targetUrl : undefined, windowId, anchor.paneId)
+    if (snap.activeTabId && snap.activeTabId !== tabId) {
+      insertTabRightOf(windowId, tabId, snap.activeTabId)
+    }
+    return buildSnapshot(windowId)
+  }
+
+  function newTabToRight(windowId: string, tabId: string): BrowserSnapshot {
+    if (htmlFullscreenByWindow.has(windowId)) return buildSnapshot(windowId)
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return buildSnapshot(windowId)
+    const snap = newUserTab(windowId, anchor.paneId)
+    if (snap.activeTabId && snap.activeTabId !== tabId) {
+      insertTabRightOf(windowId, tabId, snap.activeTabId)
+    }
+    return buildSnapshot(windowId)
+  }
+
+  function toggleMuteTab(windowId: string, tabId: string): boolean {
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return false
+    const wc = anchor.view.webContents
+    if (wc.isDestroyed()) return false
+    const nextMuted = !wc.isAudioMuted()
+    wc.setAudioMuted(nextMuted)
+    return nextMuted
+  }
+
+  function splitTabRight(windowId: string, tabId: string): BrowserSnapshot {
+    if (htmlFullscreenByWindow.has(windowId)) return buildSnapshot(windowId)
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return buildSnapshot(windowId)
+    const layout = layoutByWindow.get(windowId)
+    if (!layout || !allowedSplitDirections(layout, anchor.paneId).includes('horizontal')) {
+      return buildSnapshot(windowId)
+    }
+    return splitTabToPane(tabId, windowId, windowId, anchor.paneId, 'right')
+  }
+
+  function closeOtherTabs(windowId: string, tabId: string): BrowserSnapshot {
+    if (htmlFullscreenByWindow.has(windowId)) return buildSnapshot(windowId)
+    const anchor = tabs.get(tabId)
+    if (!anchor || anchor.windowId !== windowId) return buildSnapshot(windowId)
+    const paneOrder = paneOrderOf(windowId, anchor.paneId)
+    const ids = paneOrder.filter((id) => id !== tabId)
+    if (ids.length === 0) return buildSnapshot(windowId)
+    teardownTabs(ids)
+    const slot = activeByPane.get(anchor.paneId) ?? null
+    if (slot === null || !tabs.has(slot)) activate(tabId, windowId)
+    emitChange()
+    return buildSnapshot(windowId)
   }
 
   /**
@@ -2198,6 +2333,12 @@ export function createTabManager(
     splitPaneAt,
     setSplitRatio,
     tabMenuState,
+    reloadTab,
+    duplicateTab,
+    newTabToRight,
+    toggleMuteTab,
+    splitTabRight,
+    closeOtherTabs,
     closePaneTabs,
     closeTabsToRight,
     getPaneRects,

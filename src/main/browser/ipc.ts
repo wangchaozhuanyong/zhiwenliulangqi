@@ -23,7 +23,7 @@ import { handleUpdateMutation } from '../updatePreparation'
 // HISTORY_CHANNELS，禁止手写字符串。
 // 入参先过运行时守卫（shared 中的 payload 类型只是编译期约定，跨 IPC 边界不可信任）。
 
-import { BrowserWindow, dialog, ipcMain, Menu, MenuItem } from 'electron'
+import { BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem } from 'electron'
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import {
   BROWSER_CHANNELS,
@@ -716,6 +716,80 @@ export function registerBrowserIpc(
     const menu = new Menu()
     menu.append(
       new MenuItem({
+        label: '在右侧新增标签页',
+        click: () => {
+          manager.newTabToRight(windowId, tabId)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: '在拆分视图中显示标签页',
+        enabled: state.canSplit,
+        click: () => {
+          manager.splitTabRight(windowId, tabId)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: '将标签页移至新窗口',
+        enabled: state.canMoveToNewWindow,
+        click: () => {
+          void manager.tearOffTab(tabId, windowId).catch((err) => {
+            console.warn('[browser] 将标签页移至新窗口失败:', err)
+          })
+        }
+      })
+    )
+    menu.append(new MenuItem({ type: 'separator' }))
+    menu.append(
+      new MenuItem({
+        label: '重新加载',
+        enabled: state.canReload,
+        click: () => {
+          manager.reloadTab(windowId, tabId, false)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: '强制刷新（忽略缓存）',
+        enabled: state.canReload,
+        click: () => {
+          manager.reloadTab(windowId, tabId, true)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: '复制标签页',
+        enabled: state.canDuplicate,
+        click: () => {
+          manager.duplicateTab(windowId, tabId)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: '复制网址',
+        enabled: state.canCopyUrl,
+        click: () => {
+          if (state.url) clipboard.writeText(state.url)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: state.isMuted ? '取消网站静音' : '将网站静音',
+        click: () => {
+          manager.toggleMuteTab(windowId, tabId)
+        }
+      })
+    )
+    menu.append(new MenuItem({ type: 'separator' }))
+    menu.append(
+      new MenuItem({
         label: t('browser.tabs.menu.close'),
         enabled: state.closeCurrent,
         click: () => {
@@ -725,10 +799,10 @@ export function registerBrowserIpc(
     )
     menu.append(
       new MenuItem({
-        label: t('browser.tabs.menu.closeAll'),
-        enabled: state.closeAll,
+        label: '关闭其他标签页',
+        enabled: state.closeOthers,
         click: () => {
-          manager.closePaneTabs(windowId, tabId)
+          manager.closeOtherTabs(windowId, tabId)
         }
       })
     )
@@ -738,6 +812,15 @@ export function registerBrowserIpc(
         enabled: state.closeRight,
         click: () => {
           manager.closeTabsToRight(windowId, tabId)
+        }
+      })
+    )
+    menu.append(
+      new MenuItem({
+        label: t('browser.tabs.menu.closeAll'),
+        enabled: state.closeAll,
+        click: () => {
+          manager.closePaneTabs(windowId, tabId)
         }
       })
     )

@@ -49,6 +49,42 @@ function safeHostname(url: string): string {
 
 export function attachBrowserContextMenuHook(deps: ContextMenuModuleDeps): () => void {
   const hooked = new WeakSet<WebContents>()
+  const shellHooked = new WeakSet<WebContents>()
+
+  const attachShellEditMenu = (wc: WebContents): void => {
+    if (wc.isDestroyed() || shellHooked.has(wc)) return
+    shellHooked.add(wc)
+    wc.on('context-menu', (_ev, params) => {
+      if (wc.isDestroyed()) return
+      const items: MenuItemConstructorOptions[] = []
+      if (params.isEditable) {
+        items.push(
+          { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
+          { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+          { type: 'separator' },
+          { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+          { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+          {
+            label: '粘贴为纯文本',
+            enabled: params.editFlags.canPaste,
+            click: () => wc.pasteAndMatchStyle()
+          },
+          { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll }
+        )
+      } else if (params.selectionText && params.selectionText.trim().length > 0) {
+        items.push({ label: '复制', role: 'copy' })
+      }
+      if (items.length === 0) return
+      const win = BrowserWindow.fromWebContents(wc) ?? deps.getHostWindow() ?? undefined
+      Menu.buildFromTemplate(items).popup({ window: win })
+    })
+  }
+
+  const existingHost = deps.getHostWindow()
+  if (existingHost && !existingHost.isDestroyed()) {
+    attachShellEditMenu(existingHost.webContents)
+  }
 
   const translateDeps: PageTranslateHostDeps = {
     isAutoTranslateHost: (hostname: string) => {
@@ -73,7 +109,12 @@ export function attachBrowserContextMenuHook(deps: ContextMenuModuleDeps): () =>
 
   const onWebContentsCreated = (_event: Electron.Event, wc: WebContents): void => {
     const storagePath = wc.session.storagePath || ''
-    if (!storagePath.includes('sess-') || hooked.has(wc)) return
+    if (!storagePath.includes('sess-')) {
+      // 宿主壳层与独立窗口的地址栏 / 输入框右键菜单（剪切/复制/粘贴/全选）
+      attachShellEditMenu(wc)
+      return
+    }
+    if (hooked.has(wc)) return
     hooked.add(wc)
 
     wc.on('destroyed', () => {

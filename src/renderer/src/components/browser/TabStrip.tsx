@@ -261,6 +261,12 @@ function TabItem({
         }
         switchTab(tab.id)
       }}
+      onAuxClick={(e) => {
+        if (e.button === 1 && !lastOne) {
+          e.preventDefault()
+          closeTab(tab.id)
+        }
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()

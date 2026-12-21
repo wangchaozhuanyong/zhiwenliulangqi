@@ -1208,12 +1208,38 @@ export function createSessionBrowserRegistry(deps: {
    * tab 右键菜单三原语路由（2026-12-14 交互调整）：呈现态与批量关闭都路由到作用域
    * manager（窗格从锚点标签派生，见 manager 实现注）
    */
-  function tabMenuState(
-    windowId: string,
-    tabId: string
-  ): { closeCurrent: boolean; closeAll: boolean; closeRight: boolean } | null {
+  function tabMenuState(windowId: string, tabId: string) {
     const manager = scopedManager(windowId)
     return manager ? manager.tabMenuState(windowId, tabId) : null
+  }
+
+  function reloadTab(windowId: string, tabId: string, ignoreCache?: boolean): void {
+    scopedManager(windowId)?.reloadTab(windowId, tabId, ignoreCache)
+  }
+
+  function duplicateTab(windowId: string, tabId: string): BrowserSnapshot {
+    const manager = scopedManager(windowId)
+    return manager ? manager.duplicateTab(windowId, tabId) : emptySnapshot()
+  }
+
+  function newTabToRight(windowId: string, tabId: string): BrowserSnapshot {
+    const manager = scopedManager(windowId)
+    return manager ? manager.newTabToRight(windowId, tabId) : emptySnapshot()
+  }
+
+  function toggleMuteTab(windowId: string, tabId: string): boolean {
+    const manager = scopedManager(windowId)
+    return manager ? manager.toggleMuteTab(windowId, tabId) : false
+  }
+
+  function splitTabRight(windowId: string, tabId: string): BrowserSnapshot {
+    const manager = scopedManager(windowId)
+    return manager ? manager.splitTabRight(windowId, tabId) : emptySnapshot()
+  }
+
+  function closeOtherTabs(windowId: string, tabId: string): BrowserSnapshot {
+    const manager = scopedManager(windowId)
+    return manager ? manager.closeOtherTabs(windowId, tabId) : emptySnapshot()
   }
 
   function closePaneTabs(windowId: string, tabId: string): BrowserSnapshot {
@@ -1514,6 +1540,12 @@ export function createSessionBrowserRegistry(deps: {
     splitPaneAt,
     setSplitRatio,
     tabMenuState,
+    reloadTab,
+    duplicateTab,
+    newTabToRight,
+    toggleMuteTab,
+    splitTabRight,
+    closeOtherTabs,
     closePaneTabs,
     closeTabsToRight,
     toggleDevTools,
