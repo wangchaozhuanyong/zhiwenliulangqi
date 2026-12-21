@@ -1,0 +1,931 @@
+// 模块 7：全自动低并发错峰定时账单采集调度引擎
+// 安全与省流特性：
+// 1. 复用已登录账号的持久化分区 + 严格走本地代理转发桥与硬熔断（离线/未绑代理 0 字节跳过）；
+// 2. 并发控制 (1~5，推荐 2~3) + 随机错峰等待 (15~45s)，采完立刻销毁隐藏采集窗释放内存；
+// 3. 后台按 webContentsId 精准拦截图片/字体/媒体/埋点脚本，节省 60%~70% 住宅/移动代理流量且不影响前台显示；
+// 4. 遇登录态失效/验证挑战自动停手标黄、绝不死循环重试；本轮结束后汇总推送本地通知与 Webhook 告警。
+
+import { BrowserWindow, Notification, ipcMain, powerMonitor, session } from 'electron'
+import { randomBytes } from 'node:crypto'
+import {
+  COLLECTOR_CHANNELS,
+  DEFAULT_COLLECTOR_CONFIG,
+  convertToUsd,
+  formatCurrencyAmount,
+  resolveAisCurrency,
+  resolveGcpCurrency,
+  type CollectorConfig,
+  type CollectorFlaggedItem,
+  type CollectorLogEntry,
+  type CollectorRunState,
+  type CollectorStartPayload,
+  type CollectorWebhookTestResult
+} from '../../../shared/modules'
+import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../shared/sessions'
+import { partitionFor } from '../../browser/registry'
+import { loadSnapshot } from '../../store'
+import type { CloudDockStorage } from '../storage'
+import type { ProxyPoolModule } from '../proxy-pool'
+import type { ProxyBridgeService } from '../proxy-bridge'
+import type { AntiLeakModule } from '../anti-leak'
+import type { BillingLedgerModule } from '../billing'
+import { aiStudioBillingProvider, gcpVtBillingProvider } from './providers'
+import {
+  extractCreditsFromWebContents,
+  inspectBillingPageState
+} from './providers/gcp-vt.provider'
+
+const MAX_LOG_ENTRIES = 150
+const PAGE_LOAD_TIMEOUT_MS = 30_000
+const SPA_SETTLE_MS = 4_000
+const HEARTBEAT_INTERVAL_MS = 15_000
+
+const TRACKER_DOMAINS = [
+  'google-analytics.com',
+  'googletagmanager.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+  'fonts.googleapis.com',
+  'fonts.gstatic.com'
+]
+
+function normalizeCollectorConfig(raw: Partial<CollectorConfig>): CollectorConfig {
+  const base = { ...DEFAULT_COLLECTOR_CONFIG, ...raw }
+  base.intervalMinutes = Math.max(15, Math.min(10080, Math.round(base.intervalMinutes || 240)))
+  base.concurrency = Math.max(1, Math.min(5, Math.round(base.concurrency || 2)))
+  base.jitterMinSec = Math.max(0, Math.min(300, Math.round(base.jitterMinSec ?? 15)))
+  base.jitterMaxSec = Math.max(base.jitterMinSec, Math.min(600, Math.round(base.jitterMaxSec ?? 45)))
+  base.lowBalanceAlertThreshold = Math.max(0, Math.min(100000, Number(base.lowBalanceAlertThreshold) || 0))
+  base.webhookUrl = typeof base.webhookUrl === 'string' ? base.webhookUrl.trim().slice(0, 500) : ''
+  base.lastCompletedRunAt =
+    typeof base.lastCompletedRunAt === 'number' && Number.isFinite(base.lastCompletedRunAt)
+      ? base.lastCompletedRunAt
+      : null
+  return base
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function loadUrlAndWait(
+  win: BrowserWindow,
+  url: string,
+  signal: AbortSignal
+): Promise<boolean> {
+  if (win.isDestroyed() || signal.aborted) return false
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (!win.isDestroyed()) {
+        win.webContents.removeListener('did-finish-load', onFinish)
+        win.webContents.removeListener('did-fail-load', onFail)
+      }
+      resolve(ok)
+    }
+    const timer = setTimeout(() => finish(true), PAGE_LOAD_TIMEOUT_MS)
+    const onAbort = (): void => finish(false)
+    const onFinish = (): void => finish(true)
+    const onFail = (_e: Electron.Event, errorCode: number): void => {
+      // -3 = ERR_ABORTED（重定向常见，非致命错误）
+      if (errorCode === -3) return
+      finish(false)
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    win.webContents.on('did-finish-load', onFinish)
+    win.webContents.on('did-fail-load', onFail)
+    void win.loadURL(url).catch(() => finish(false))
+  })
+}
+
+export interface CollectorModule {
+  getConfig(): Promise<CollectorConfig>
+  updateConfig(patch: Partial<CollectorConfig>): Promise<CollectorConfig>
+  getState(): CollectorRunState
+  startNow(payload?: CollectorStartPayload): Promise<CollectorRunState>
+  stop(): CollectorRunState
+  clearLogs(): CollectorRunState
+  testWebhook(urlOverride?: string): Promise<CollectorWebhookTestResult>
+  initScheduler(): Promise<void>
+  registerIpc(): void
+  dispose(): void
+}
+
+export function createCollectorModule(deps: {
+  storage: CloudDockStorage
+  proxyPool: ProxyPoolModule
+  proxyBridge: ProxyBridgeService
+  antiLeak: AntiLeakModule
+  billing: BillingLedgerModule
+  getMainWindow: () => BrowserWindow | null
+}): CollectorModule {
+  let state: CollectorRunState = {
+    running: false,
+    startedAt: null,
+    finishedAt: null,
+    nextScheduledAt: null,
+    totalCount: 0,
+    processedCount: 0,
+    okCount: 0,
+    needLoginCount: 0,
+    skippedProxyCount: 0,
+    failedCount: 0,
+    activeAccountNames: [],
+    recentLogs: [
+      {
+        id: 'boot-1',
+        ts: Date.now(),
+        level: 'info',
+        text: '定时采集调度引擎已就绪 · 支持 GCP/VT（负=余/正=欠）与 AI Studio（正=余/负=欠）双平台自动采集'
+      }
+    ],
+    flaggedAccounts: []
+  }
+
+  let abortController: AbortController | null = null
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  let powerResumeListener: (() => void) | null = null
+  const activeHiddenWindows = new Set<BrowserWindow>()
+  // 记录每个分区当前正在采集的隐藏 webContentsId，按 ID 精准拦截省流量（绝不影响前台浏览）
+  const bandwidthSaverWebContentsIds = new Set<number>()
+  const hookedSessions = new WeakSet<Electron.Session>()
+
+  function ensureBandwidthHook(targetSession: Electron.Session): void {
+    if (hookedSessions.has(targetSession)) return
+    hookedSessions.add(targetSession)
+    targetSession.webRequest.onBeforeRequest((details, callback) => {
+      if (
+        details.webContentsId !== undefined &&
+        bandwidthSaverWebContentsIds.has(details.webContentsId)
+      ) {
+        if (
+          details.resourceType === 'image' ||
+          details.resourceType === 'font' ||
+          details.resourceType === 'media'
+        ) {
+          callback({ cancel: true })
+          return
+        }
+        const lowerUrl = details.url.toLowerCase()
+        if (TRACKER_DOMAINS.some((d) => lowerUrl.includes(d))) {
+          callback({ cancel: true })
+          return
+        }
+      }
+      callback({})
+    })
+  }
+
+  function broadcastState(): void {
+    const win = deps.getMainWindow()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(COLLECTOR_CHANNELS.stateChanged, {
+        ...state,
+        activeAccountNames: [...state.activeAccountNames],
+        recentLogs: [...state.recentLogs],
+        flaggedAccounts: [...state.flaggedAccounts]
+      })
+    }
+  }
+
+  function broadcastConfig(cfg: CollectorConfig): void {
+    const win = deps.getMainWindow()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(COLLECTOR_CHANNELS.configChanged, { ...cfg })
+    }
+  }
+
+  function appendLog(
+    level: CollectorLogEntry['level'],
+    text: string,
+    extra?: { sessionId?: string; accountName?: string }
+  ): void {
+    const entry: CollectorLogEntry = {
+      id: `log-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`,
+      ts: Date.now(),
+      level,
+      sessionId: extra?.sessionId,
+      accountName: extra?.accountName,
+      text
+    }
+    state.recentLogs = [...state.recentLogs.slice(-(MAX_LOG_ENTRIES - 1)), entry]
+    broadcastState()
+  }
+
+  function pushFlagged(item: CollectorFlaggedItem): void {
+    const filtered = state.flaggedAccounts.filter((x) => x.sessionId !== item.sessionId)
+    state.flaggedAccounts = [item, ...filtered].slice(0, 200)
+  }
+
+  function checkAndTriggerDueSchedule(reason: 'heartbeat' | 'resume'): void {
+    const cfg = normalizeCollectorConfig(deps.storage.getCached().collectorConfig)
+    if (!cfg.enabled) {
+      if (state.nextScheduledAt !== null) {
+        state.nextScheduledAt = null
+        broadcastState()
+      }
+      return
+    }
+    if (state.running || state.nextScheduledAt === null) return
+    if (Date.now() >= state.nextScheduledAt) {
+      const prefix = reason === 'resume' ? '系统休眠唤醒检测到已过采集点' : '定时周期已到'
+      appendLog('info', `${prefix}（每 ${cfg.intervalMinutes} 分钟），自动启动新一轮采集队列`)
+      // 先清空下次时间，待本轮结束后按墙钟精准顺延下一个周期
+      state.nextScheduledAt = null
+      broadcastState()
+      void startNow()
+    }
+  }
+
+  function ensureWallClockWatchers(): void {
+    if (!heartbeatTimer) {
+      heartbeatTimer = setInterval(() => {
+        checkAndTriggerDueSchedule('heartbeat')
+      }, HEARTBEAT_INTERVAL_MS)
+      heartbeatTimer.unref?.()
+    }
+    if (!powerResumeListener) {
+      powerResumeListener = () => {
+        setTimeout(() => checkAndTriggerDueSchedule('resume'), 1500)
+      }
+      try {
+        powerMonitor.on('resume', powerResumeListener)
+        powerMonitor.on('unlock-screen', powerResumeListener)
+      } catch {
+        // ignore if powerMonitor unavailable in headless tests
+      }
+    }
+  }
+
+  /**
+   * 基于墙钟精确重算下次触发时间：
+   * - fromStartup=true 时参考持久化的 lastCompletedRunAt：若已逾期则在 30 秒后自动补采，否则只等剩余时间；
+   * - 普通场景（本轮刚跑完或用户开启/更改周期）：按当前时间 + intervalMinutes 精确顺延。
+   */
+  function rescheduleTimer(opts?: { fromStartup?: boolean }): void {
+    const cfg = normalizeCollectorConfig(deps.storage.getCached().collectorConfig)
+    if (!cfg.enabled) {
+      state.nextScheduledAt = null
+      broadcastState()
+      return
+    }
+
+    ensureWallClockWatchers()
+    const intervalMs = cfg.intervalMinutes * 60_000
+    const now = Date.now()
+    if (opts?.fromStartup && cfg.lastCompletedRunAt && cfg.lastCompletedRunAt > 0) {
+      const dueAt = cfg.lastCompletedRunAt + intervalMs
+      state.nextScheduledAt = dueAt <= now ? now + 30_000 : dueAt
+    } else {
+      state.nextScheduledAt = now + intervalMs
+    }
+    broadcastState()
+  }
+
+  async function postWebhook(
+    url: string,
+    bodyObj: Record<string, unknown>
+  ): Promise<CollectorWebhookTestResult> {
+    if (!url) return { ok: false, error: '未配置 Webhook 地址' }
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj)
+      })
+      if (!resp.ok) {
+        return { ok: false, statusCode: resp.status, error: `HTTP ${resp.status}` }
+      }
+      return { ok: true, statusCode: resp.status }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  async function collectSingleAccount(
+    sessionId: string,
+    accountName: string,
+    cfg: CollectorConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (signal.aborted) return
+
+    // 1. 检查代理与硬熔断（离线/未绑代理直接跳过，绝不走本机 IP）
+    const { proxy, killSwitchEnabled } = deps.proxyPool.resolveSessionUpstream(sessionId)
+    if (killSwitchEnabled && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
+      state.skippedProxyCount += 1
+      const detail = !proxy ? '未绑定代理 IP' : `代理 ${proxy.host} 已离线或禁用`
+      pushFlagged({
+        sessionId,
+        name: accountName,
+        reason: 'proxy_offline',
+        detail,
+        ts: Date.now()
+      })
+      appendLog('err', `[跳过·熔断] ${accountName} — ${detail}，已阻断直连`, {
+        sessionId,
+        accountName
+      })
+      return
+    }
+
+    // 2. 应用代理桥 + WebRTC/语言防泄漏
+    await deps.proxyBridge.applyForSession(sessionId)
+    deps.antiLeak.applyForSession(sessionId)
+
+    const partition = partitionFor(sessionId)
+    const targetSession = session.fromPartition(partition)
+    if (cfg.saveBandwidth) {
+      ensureBandwidthHook(targetSession)
+    }
+
+    const hiddenWin = new BrowserWindow({
+      show: false,
+      width: 1280,
+      height: 840,
+      webPreferences: {
+        partition,
+        sandbox: true,
+        contextIsolation: true,
+        backgroundThrottling: false
+      }
+    })
+    activeHiddenWindows.add(hiddenWin)
+    const wcId = hiddenWin.webContents.id
+    if (cfg.saveBandwidth) {
+      bandwidthSaverWebContentsIds.add(wcId)
+    }
+
+    let gotSuccess = false
+    let gotAiStudioFromPayment = false
+    let hitNeedLogin = false
+
+    try {
+      // 3A. 采集谷歌云 (GCP / VT 结算 + 内嵌 AI Studio Cloud Prepay 预付费 + 赠金明细)
+      if ((cfg.collectGcpVt || cfg.collectAiStudio) && !signal.aborted) {
+        const loaded = await loadUrlAndWait(hiddenWin, gcpVtBillingProvider.defaultUrl, signal)
+        if (!signal.aborted && loaded && !hiddenWin.isDestroyed()) {
+          // 智能轮询等待 GCP Angular SPA 重定向至 /billing/<ID> 或出现结算账号列表（最多 14 秒，命中即刻放行）
+          let discovery = await inspectBillingPageState(hiddenWin.webContents)
+          const waitStart = Date.now()
+          while (
+            !signal.aborted &&
+            !hiddenWin.isDestroyed() &&
+            !discovery.needLogin &&
+            !discovery.billingAccountId &&
+            !discovery.noBillingAccount &&
+            Date.now() - waitStart < 14_000
+          ) {
+            await abortableSleep(650, signal)
+            if (signal.aborted || hiddenWin.isDestroyed()) break
+            discovery = await inspectBillingPageState(hiddenWin.webContents)
+          }
+
+          if (discovery.needLogin) {
+            hitNeedLogin = true
+            state.needLoginCount += 1
+            await deps.billing.recordProviderResult(
+              sessionId,
+              {
+                ok: false,
+                platform: 'gcp_vt',
+                pageUrl: discovery.href,
+                currency: 'USD',
+                rawText: null,
+                rawAmount: null,
+                needLogin: true,
+                error: '检测到 Google 登录页面，请先在此窗口完成登录'
+              },
+              'scheduled'
+            )
+            pushFlagged({
+              sessionId,
+              name: accountName,
+              reason: 'need_login',
+              detail: 'GCP 登录态过期或未登录，已停手等待人工确认',
+              ts: Date.now()
+            })
+            appendLog('warn', `[停手·待人工] ${accountName} — GCP 未登录或登录态过期`, {
+              sessionId,
+              accountName
+            })
+          } else if (discovery.billingAccountId && !signal.aborted && !hiddenWin.isDestroyed()) {
+            const billingId = discovery.billingAccountId
+
+            // (1) 直达 /billing/<ID>/payment 读取真实的「后付费 GCP 余额」与「预付费 AI Studio (Cloud Prepay) 余额」
+            const payUrl = `https://console.cloud.google.com/billing/${billingId}/payment?hl=zh-CN`
+            const payLoaded = await loadUrlAndWait(hiddenWin, payUrl, signal)
+            if (payLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+              const payWaitStart = Date.now()
+              let payState = await inspectBillingPageState(hiddenWin.webContents)
+              while (
+                !signal.aborted &&
+                !hiddenWin.isDestroyed() &&
+                !payState.needLogin &&
+                !payState.hasPaymentIframeReady &&
+                Date.now() - payWaitStart < 16_000
+              ) {
+                await abortableSleep(700, signal)
+                if (signal.aborted || hiddenWin.isDestroyed()) break
+                payState = await inspectBillingPageState(hiddenWin.webContents)
+              }
+              // 等第二个 embedded_landing_page iframe（如有 AI Studio 预付款）也落稳 900ms
+              if (!signal.aborted && !hiddenWin.isDestroyed()) {
+                await abortableSleep(900, signal)
+              }
+
+              const payRes = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+
+              // (2) 顺手直达 /billing/<ID>/credits 读取免费试用 / 促销赠金剩余金额与天数
+              let creditsInfo: Awaited<ReturnType<typeof extractCreditsFromWebContents>> | null = null
+              if (cfg.collectGcpVt && !signal.aborted && !hiddenWin.isDestroyed()) {
+                const creditsUrl = `https://console.cloud.google.com/billing/${billingId}/credits?hl=zh-CN`
+                const credLoaded = await loadUrlAndWait(hiddenWin, creditsUrl, signal)
+                if (credLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+                  await abortableSleep(3200, signal)
+                  if (!signal.aborted && !hiddenWin.isDestroyed()) {
+                    creditsInfo = await extractCreditsFromWebContents(hiddenWin.webContents)
+                  }
+                }
+              }
+
+              if (cfg.collectGcpVt) {
+                const mergedGcpRes = {
+                  ...payRes,
+                  trialRemaining:
+                    creditsInfo?.found && creditsInfo.trialRemaining !== null
+                      ? creditsInfo.trialRemaining
+                      : (payRes.trialRemaining ?? null),
+                  trialDaysLeft: creditsInfo?.trialDaysLeft ?? payRes.trialDaysLeft ?? null
+                }
+                const savedGcp = await deps.billing.recordProviderResult(
+                  sessionId,
+                  mergedGcpRes,
+                  'scheduled'
+                )
+                if (mergedGcpRes.ok) {
+                  gotSuccess = true
+                  if (mergedGcpRes.billingStatus === 'Suspended') {
+                    pushFlagged({
+                      sessionId,
+                      name: accountName,
+                      reason: 'suspended',
+                      detail: '检测到谷歌云结算账户已被暂停 (Suspended)',
+                      ts: Date.now()
+                    })
+                  }
+                  const gCur = resolveGcpCurrency(savedGcp)
+                  const balText =
+                    savedGcp.gcpBalance !== null
+                      ? savedGcp.gcpBalance < 0
+                        ? `欠${formatCurrencyAmount(Math.abs(savedGcp.gcpBalance), gCur, { compact: true })}`
+                        : `余${formatCurrencyAmount(savedGcp.gcpBalance, gCur, { compact: true })}`
+                      : '无余额字段'
+                  const trialText =
+                    savedGcp.gcpTrialRemaining !== null
+                      ? ` | 赠金余${formatCurrencyAmount(savedGcp.gcpTrialRemaining, gCur, { compact: true })}${savedGcp.gcpTrialDaysLeft !== null ? `(${savedGcp.gcpTrialDaysLeft}天)` : ''}`
+                      : ''
+                  appendLog(
+                    'ok',
+                    `[GCP成功] ${accountName} [${gCur}] | 原值 ${mergedGcpRes.rawText ?? '—'} → ${balText}${trialText}`,
+                    { sessionId, accountName }
+                  )
+                } else {
+                  appendLog(
+                    'warn',
+                    `[GCP未读到] ${accountName} — ${mergedGcpRes.error || '付款页未识别余额'}`,
+                    { sessionId, accountName }
+                  )
+                }
+              }
+
+              // 若在 /payment 页直接抓到了同页嵌套的「预付款 - AI Studio (Cloud Prepay)」，立刻落库！
+              if (cfg.collectAiStudio && payRes.companionAiStudio?.ok) {
+                const savedAis = await deps.billing.recordProviderResult(
+                  sessionId,
+                  payRes.companionAiStudio,
+                  'scheduled'
+                )
+                gotSuccess = true
+                gotAiStudioFromPayment = true
+                const aCur = resolveAisCurrency(savedAis)
+                const balText =
+                  savedAis.aisBalance !== null
+                    ? savedAis.aisBalance < 0
+                      ? `欠${formatCurrencyAmount(Math.abs(savedAis.aisBalance), aCur, { compact: true })}`
+                      : `余${formatCurrencyAmount(savedAis.aisBalance, aCur, { compact: true })}`
+                    : '无余额字段'
+                appendLog(
+                  'ok',
+                  `[AI Studio预付成功] ${accountName} [${aCur}] | 原值 ${payRes.companionAiStudio.rawText ?? '—'} → ${balText}`,
+                  { sessionId, accountName }
+                )
+              }
+            }
+          } else if (cfg.collectGcpVt && !signal.aborted && !hiddenWin.isDestroyed()) {
+            // 未找到 18 位结算账号 ID（例如尚未开通结算账号或新号条款页）
+            const res = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+            await deps.billing.recordProviderResult(sessionId, res, 'scheduled')
+            appendLog(
+              'warn',
+              `[GCP跳过] ${accountName} — ${res.error || '未找到已开通的 GCP 结算账号'}`,
+              { sessionId, accountName }
+            )
+          }
+        }
+      }
+
+      // 若已掉登录且启用了遇验证自动停手，则跳过 AI Studio 避免重复触发风控
+      if (hitNeedLogin && cfg.stopOnAuthChallenge) {
+        return
+      }
+
+      // 3B. 若 /payment 页未包含 Cloud Prepay 预付费子帧，再尝试访问 AI Studio 消费页兜底
+      if (cfg.collectAiStudio && !gotAiStudioFromPayment && !signal.aborted) {
+        const loaded = await loadUrlAndWait(hiddenWin, aiStudioBillingProvider.defaultUrl, signal)
+        if (!signal.aborted && loaded && !hiddenWin.isDestroyed()) {
+          await abortableSleep(SPA_SETTLE_MS, signal)
+          if (!signal.aborted && !hiddenWin.isDestroyed()) {
+            const res = await aiStudioBillingProvider.extractFromWebContents(hiddenWin.webContents)
+            const saved = await deps.billing.recordProviderResult(sessionId, res, 'scheduled', {
+              // 若该账号 GCP 已采集成功，纯 GCP 号没有独立 AI Studio 预付余额属于正常，不覆盖成功态为报错
+              silentError: gotSuccess && !res.needLogin
+            })
+            if (res.needLogin) {
+              if (!hitNeedLogin) {
+                hitNeedLogin = true
+                state.needLoginCount += 1
+              }
+              pushFlagged({
+                sessionId,
+                name: accountName,
+                reason: 'need_login',
+                detail: res.error || 'AI Studio 登录态失效，已自动停手',
+                ts: Date.now()
+              })
+              appendLog('warn', `[停手·待人工] ${accountName} — AI Studio 需人工登录`, {
+                sessionId,
+                accountName
+              })
+            } else if (res.ok) {
+              gotSuccess = true
+              const aCur = resolveAisCurrency(saved)
+              const balText =
+                saved.aisBalance !== null
+                  ? saved.aisBalance < 0
+                    ? `欠${formatCurrencyAmount(Math.abs(saved.aisBalance), aCur, { compact: true })}`
+                    : `余${formatCurrencyAmount(saved.aisBalance, aCur, { compact: true })}`
+                  : '无余额字段'
+              appendLog(
+                'ok',
+                `[AI Studio成功] ${accountName} [${aCur}] | 原值 ${res.rawText ?? '—'} → ${balText}`,
+                { sessionId, accountName }
+              )
+            } else if (!gotSuccess) {
+              appendLog(
+                'warn',
+                `[AI Studio未读到] ${accountName} — ${res.error || '未识别余额'}`,
+                { sessionId, accountName }
+              )
+            } else {
+              appendLog(
+                'info',
+                `[AI Studio无独立预付余额] ${accountName} — 该账号当前仅使用 GCP 后付费，未开通 AI Studio 预付钱包`,
+                { sessionId, accountName }
+              )
+            }
+          }
+        }
+      }
+
+      if (gotSuccess) {
+        state.okCount += 1
+      } else if (!hitNeedLogin && !signal.aborted) {
+        state.failedCount += 1
+        pushFlagged({
+          sessionId,
+          name: accountName,
+          reason: 'error',
+          detail: '未能读取到 GCP 或 AI Studio 有效账单金额，建议人工打开检查页面',
+          ts: Date.now()
+        })
+      }
+    } finally {
+      bandwidthSaverWebContentsIds.delete(wcId)
+      activeHiddenWindows.delete(hiddenWin)
+      if (!hiddenWin.isDestroyed()) {
+        hiddenWin.destroy()
+      }
+    }
+  }
+
+  async function notifyRoundSummary(cfg: CollectorConfig): Promise<void> {
+    const db = deps.storage.getCached()
+    const rates = db.exchangeRates?.rates
+    const alerts: string[] = []
+    for (const [sid, snap] of Object.entries(db.billingLatest)) {
+      const gCur = resolveGcpCurrency(snap)
+      const aCur = resolveAisCurrency(snap)
+      const gUsd = snap.gcpBalance !== null ? convertToUsd(snap.gcpBalance, gCur, rates) : 0
+      const aUsd = snap.aisBalance !== null ? convertToUsd(snap.aisBalance, aCur, rates) : 0
+      const trialUsd =
+        snap.gcpTrialRemaining !== null ? convertToUsd(snap.gcpTrialRemaining, gCur, rates) : 0
+      const hasDebt =
+        (snap.gcpBalance !== null && snap.gcpBalance < 0) ||
+        (snap.aisBalance !== null && snap.aisBalance < 0)
+      const totalAvailUsd = gUsd + aUsd + trialUsd
+      if (hasDebt) {
+        const gStr =
+          snap.gcpBalance !== null ? formatCurrencyAmount(snap.gcpBalance, gCur, { signed: true }) : '—'
+        const aStr =
+          snap.aisBalance !== null ? formatCurrencyAmount(snap.aisBalance, aCur, { signed: true }) : '—'
+        alerts.push(`欠款账号 ${sid}: GCP=${gStr}, AIS=${aStr}`)
+      } else if (
+        cfg.lowBalanceAlertThreshold > 0 &&
+        (snap.gcpBalance !== null || snap.aisBalance !== null) &&
+        totalAvailUsd < cfg.lowBalanceAlertThreshold
+      ) {
+        alerts.push(`低余额账号 ${sid}: 折算综合余 $${totalAvailUsd.toFixed(2)} USD`)
+      }
+    }
+
+    const summaryText = `${db.settings.appName} 本轮采集完成：共 ${state.totalCount} 账号，成功 ${state.okCount}，待人工 ${state.needLoginCount}，代理离线跳过 ${state.skippedProxyCount}，未读到 ${state.failedCount}。预警项：${alerts.length} 条`
+
+    try {
+      if (Notification.isSupported()) {
+        new Notification({
+          title: `${db.settings.appName} 定时账单采集完成`,
+          body: summaryText
+        }).show()
+      }
+    } catch {
+      // ignore desktop notification failure
+    }
+
+    if (cfg.webhookUrl) {
+      const res = await postWebhook(cfg.webhookUrl, {
+        msg_type: 'text',
+        content: { text: summaryText },
+        text: `${summaryText}${alerts.length > 0 ? `\n${alerts.slice(0, 15).join('\n')}` : ''}`,
+        summary: {
+          appName: db.settings.appName,
+          total: state.totalCount,
+          ok: state.okCount,
+          needLogin: state.needLoginCount,
+          skippedProxy: state.skippedProxyCount,
+          failed: state.failedCount,
+          alerts: alerts.slice(0, 20)
+        }
+      })
+      if (res.ok) {
+        appendLog('info', `已推送本轮账单汇总至 Webhook (HTTP ${res.statusCode})`)
+      } else {
+        appendLog('warn', `Webhook 告警推送失败：${res.error || '未知错误'}`)
+      }
+    }
+  }
+
+  async function startNow(payload?: CollectorStartPayload): Promise<CollectorRunState> {
+    if (state.running) return getState()
+    const db = await deps.storage.load()
+    const cfg = normalizeCollectorConfig(db.collectorConfig)
+    if (!cfg.collectGcpVt && !cfg.collectAiStudio) {
+      appendLog('warn', '未勾选任何采集平台（GCP/VT 或 AI Studio），已取消启动')
+      return getState()
+    }
+
+    const sessionsSnap = await loadSnapshot()
+    let targets = sessionsSnap.sessions
+    if (Array.isArray(payload?.sessionIds) && payload.sessionIds.length > 0) {
+      const set = new Set(payload.sessionIds)
+      targets = targets.filter((s) => set.has(s.id))
+    } else if (payload?.workspaceId && payload.workspaceId !== WORKSPACE_VIEW_ALL) {
+      targets =
+        payload.workspaceId === WORKSPACE_VIEW_UNGROUPED
+          ? targets.filter((s) => s.workspaceId === null)
+          : targets.filter((s) => s.workspaceId === payload.workspaceId)
+    }
+
+    if (targets.length === 0) {
+      appendLog('warn', '当前选定范围内没有谷歌账号窗口，跳过采集')
+      return getState()
+    }
+
+    abortController = new AbortController()
+    const signal = abortController.signal
+
+    state = {
+      ...state,
+      running: true,
+      startedAt: Date.now(),
+      finishedAt: null,
+      totalCount: targets.length,
+      processedCount: 0,
+      okCount: 0,
+      needLoginCount: 0,
+      skippedProxyCount: 0,
+      failedCount: 0,
+      activeAccountNames: [],
+      flaggedAccounts: []
+    }
+    appendLog(
+      'info',
+      `开始新一轮错峰采集：共 ${targets.length} 个账号 | 并发=${cfg.concurrency} | 间隔=${cfg.jitterMinSec}~${cfg.jitterMaxSec}s | 省流拦截=${cfg.saveBandwidth ? '开' : '关'}`
+    )
+
+    const queue = targets.map((s) => ({ id: s.id, name: s.name }))
+    const workerCount = Math.min(cfg.concurrency, queue.length)
+
+    void (async () => {
+      try {
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (queue.length > 0 && !signal.aborted) {
+            const job = queue.shift()
+            if (!job) break
+            state.activeAccountNames = [...state.activeAccountNames, job.name]
+            broadcastState()
+            try {
+              await collectSingleAccount(job.id, job.name, cfg, signal)
+            } catch (error) {
+              state.failedCount += 1
+              appendLog(
+                'err',
+                `[异常] ${job.name} — ${error instanceof Error ? error.message : String(error)}`,
+                { sessionId: job.id, accountName: job.name }
+              )
+            } finally {
+              state.activeAccountNames = state.activeAccountNames.filter((n) => n !== job.name)
+              state.processedCount += 1
+              broadcastState()
+            }
+
+            // 账号间随机错峰等待
+            if (queue.length > 0 && !signal.aborted && cfg.jitterMaxSec > 0) {
+              const span = Math.max(0, cfg.jitterMaxSec - cfg.jitterMinSec)
+              const waitSec = cfg.jitterMinSec + Math.floor(Math.random() * (span + 1))
+              if (waitSec > 0) {
+                await abortableSleep(waitSec * 1000, signal)
+              }
+            }
+          }
+        })
+
+        await Promise.all(workers)
+      } finally {
+        const wasAborted = signal.aborted
+        state.running = false
+        state.finishedAt = Date.now()
+        state.activeAccountNames = []
+        abortController = null
+        appendLog(
+          'info',
+          wasAborted
+            ? `采集队列已手动中止（已处理 ${state.processedCount}/${state.totalCount}）`
+            : `本轮采集完成：成功 ${state.okCount} · 停手待人工 ${state.needLoginCount} · 代理离线跳过 ${state.skippedProxyCount} · 未读到 ${state.failedCount}`
+        )
+        if (!wasAborted) {
+          const completedAt = Date.now()
+          await deps.storage.mutate((db) => {
+            db.collectorConfig = normalizeCollectorConfig({
+              ...db.collectorConfig,
+              lastCompletedRunAt: completedAt
+            })
+          })
+          await notifyRoundSummary(cfg)
+        }
+        rescheduleTimer()
+      }
+    })()
+
+    return getState()
+  }
+
+  function stop(): CollectorRunState {
+    if (abortController) {
+      abortController.abort()
+    }
+    for (const win of [...activeHiddenWindows]) {
+      if (!win.isDestroyed()) win.destroy()
+    }
+    activeHiddenWindows.clear()
+    bandwidthSaverWebContentsIds.clear()
+    broadcastState()
+    return getState()
+  }
+
+  function clearLogs(): CollectorRunState {
+    state.recentLogs = []
+    broadcastState()
+    return getState()
+  }
+
+  async function getConfig(): Promise<CollectorConfig> {
+    const db = await deps.storage.load()
+    return normalizeCollectorConfig(db.collectorConfig)
+  }
+
+  async function updateConfig(patch: Partial<CollectorConfig>): Promise<CollectorConfig> {
+    const prev = normalizeCollectorConfig(deps.storage.getCached().collectorConfig)
+    const updated = await deps.storage.mutate((db) => {
+      db.collectorConfig = normalizeCollectorConfig({ ...db.collectorConfig, ...patch })
+      return { ...db.collectorConfig }
+    })
+    broadcastConfig(updated)
+    // 仅当开关或定时周期真正变化时才重算下次触发时间，改 Webhook/并发/阈值绝不重置倒计时
+    if (prev.enabled !== updated.enabled || prev.intervalMinutes !== updated.intervalMinutes) {
+      rescheduleTimer()
+    }
+    return updated
+  }
+
+  function getState(): CollectorRunState {
+    return {
+      ...state,
+      activeAccountNames: [...state.activeAccountNames],
+      recentLogs: [...state.recentLogs],
+      flaggedAccounts: [...state.flaggedAccounts]
+    }
+  }
+
+  async function testWebhook(urlOverride?: string): Promise<CollectorWebhookTestResult> {
+    const db = await deps.storage.load()
+    const targetUrl = (urlOverride ?? db.collectorConfig.webhookUrl).trim()
+    const msg = `[${db.settings.appName}] Webhook 告警通道测试成功（${new Date().toLocaleString()}）`
+    return postWebhook(targetUrl, {
+      msg_type: 'text',
+      content: { text: msg },
+      text: msg
+    })
+  }
+
+  async function initScheduler(): Promise<void> {
+    // 必须先等待持久化库落盘加载完毕，再恢复定时守护（修复重启后读到默认 enabled=false 的 Bug）
+    await deps.storage.load()
+    rescheduleTimer({ fromStartup: true })
+  }
+
+  function registerIpc(): void {
+    ipcMain.handle(COLLECTOR_CHANNELS.getConfig, () => getConfig())
+    ipcMain.handle(COLLECTOR_CHANNELS.updateConfig, (_e, patch: Partial<CollectorConfig>) =>
+      updateConfig(patch)
+    )
+    ipcMain.handle(COLLECTOR_CHANNELS.getState, () => getState())
+    ipcMain.handle(COLLECTOR_CHANNELS.startNow, (_e, payload?: CollectorStartPayload) =>
+      startNow(payload)
+    )
+    ipcMain.handle(COLLECTOR_CHANNELS.stop, () => stop())
+    ipcMain.handle(COLLECTOR_CHANNELS.clearLogs, () => clearLogs())
+    ipcMain.handle(COLLECTOR_CHANNELS.testWebhook, (_e, urlOverride?: string) =>
+      testWebhook(urlOverride)
+    )
+  }
+
+  function dispose(): void {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+    }
+    if (powerResumeListener) {
+      try {
+        powerMonitor.removeListener('resume', powerResumeListener)
+        powerMonitor.removeListener('unlock-screen', powerResumeListener)
+      } catch {
+        // ignore
+      }
+      powerResumeListener = null
+    }
+    stop()
+  }
+
+  return {
+    getConfig,
+    updateConfig,
+    getState,
+    startNow,
+    stop,
+    clearLogs,
+    testWebhook,
+    initScheduler,
+    registerIpc,
+    dispose
+  }
+}

@@ -1,0 +1,374 @@
+// CloudDock 渲染进程独立状态模块（与上游 browser/sessions store 解耦，通过 IPC 订阅主进程权威快照）
+import { create } from 'zustand'
+import {
+  DEFAULT_CLOUDDOCK_SETTINGS,
+  DEFAULT_COLLECTOR_CONFIG,
+  DEFAULT_EXCHANGE_RATES_SNAPSHOT,
+  type AccountMeta,
+  type AutoMatchProxiesPayload,
+  type AutoMatchProxiesResult,
+  type BatchImportAccountsPayload,
+  type BatchImportAccountsResult,
+  type BatchImportProxiesPayload,
+  type BatchImportProxiesResult,
+  type BillingHistoryEntry,
+  type BillingSnapshot,
+  type BindProxyPayload,
+  type BindProxyResult,
+  type CloudDockSettings,
+  type CloudDockViewId,
+  type CollectorConfig,
+  type CollectorRunState,
+  type CollectorStartPayload,
+  type CollectorWebhookTestResult,
+  type ExchangeRatesSnapshot,
+  type ExportBillingCsvResult,
+  type ExternalKernelCheckResult,
+  type ImportRawCookiesPayload,
+  type ImportRawCookiesResult,
+  type LaunchExternalBrowserPayload,
+  type LaunchExternalBrowserResult,
+  type LruLifecycleSnapshot,
+  type ManualUpsertBillingPayload,
+  type ProxyHealthStatus,
+  type ProxyPoolItem,
+  type ProxyProbeResult,
+  type ReadActivePageBillingResult,
+  type RefreshExchangeRatesResult,
+  type SessionEnvProfile,
+  type SyncExternalCookiesResult,
+  type UpdateAccountMetaPayload,
+  type UpdateProxyPayload
+} from '../../../shared/modules'
+
+interface CloudDockState {
+  initialized: boolean
+  activeView: CloudDockViewId
+  /** 当工作台打开渲染层弹窗时临时收起原生 WebContentsView 防止遮挡 */
+  overlayModalOpen: boolean
+  /** 全局智能代理选择弹窗当前绑定的目标窗口 sessionId（非空即弹出） */
+  proxyPickerSessionId: string | null
+  settings: CloudDockSettings
+  accountMeta: Record<string, AccountMeta>
+  proxies: ProxyPoolItem[]
+  lru: LruLifecycleSnapshot
+  billing: Record<string, BillingSnapshot>
+  exchangeRates: ExchangeRatesSnapshot
+  collectorConfig: CollectorConfig
+  collectorState: CollectorRunState
+  init: () => Promise<void>
+  setActiveView: (view: CloudDockViewId) => void
+  setOverlayModalOpen: (open: boolean) => void
+  openProxyPicker: (sessionId: string) => void
+  closeProxyPicker: () => void
+  updateSettings: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
+  updateAccountMeta: (payload: UpdateAccountMetaPayload) => Promise<AccountMeta>
+  togglePin: (sessionId: string) => Promise<AccountMeta>
+  batchImportAccounts: (payload: BatchImportAccountsPayload) => Promise<BatchImportAccountsResult>
+  sleepInactive: () => Promise<number>
+  sleepSession: (sessionId: string) => Promise<boolean>
+  // Phase 2 Proxy Pool Actions
+  refreshProxies: () => Promise<ProxyPoolItem[]>
+  batchImportProxies: (payload: BatchImportProxiesPayload) => Promise<BatchImportProxiesResult>
+  updateProxy: (payload: UpdateProxyPayload) => Promise<ProxyPoolItem>
+  deleteProxy: (proxyId: string) => Promise<void>
+  batchDeleteProxies: (proxyIds: string[]) => Promise<number>
+  bindProxyToSession: (payload: BindProxyPayload) => Promise<BindProxyResult>
+  autoMatchProxies: (payload?: AutoMatchProxiesPayload) => Promise<AutoMatchProxiesResult>
+  testProxyOne: (proxyId: string) => Promise<ProxyProbeResult>
+  testProxyAll: () => Promise<ProxyProbeResult[]>
+  simulateProxyStatus: (proxyId: string, status: ProxyHealthStatus) => Promise<ProxyPoolItem>
+  // Phase 3 Anti-Leak & External Chrome/Fingerprint Kernel Actions
+  getSessionEnv: (sessionId: string) => Promise<SessionEnvProfile>
+  inspectExternalKernel: (customPath?: string) => Promise<ExternalKernelCheckResult>
+  launchExternalBrowser: (
+    payload: LaunchExternalBrowserPayload
+  ) => Promise<LaunchExternalBrowserResult>
+  syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
+  importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
+  // Phase 4 Billing Actions
+  readActivePageBilling: (sessionId: string) => Promise<ReadActivePageBillingResult>
+  manualUpsertBilling: (payload: ManualUpsertBillingPayload) => Promise<BillingSnapshot>
+  exportBillingCsv: () => Promise<ExportBillingCsvResult>
+  listBillingHistory: (sessionId?: string) => Promise<BillingHistoryEntry[]>
+  refreshExchangeRates: () => Promise<RefreshExchangeRatesResult>
+  updateExchangeRates: (patch: Record<string, number>) => Promise<ExchangeRatesSnapshot>
+  // Phase 5 Scheduled Collector Actions
+  updateCollectorConfig: (patch: Partial<CollectorConfig>) => Promise<CollectorConfig>
+  startCollectorNow: (payload?: CollectorStartPayload) => Promise<CollectorRunState>
+  stopCollector: () => Promise<CollectorRunState>
+  clearCollectorLogs: () => Promise<CollectorRunState>
+  testCollectorWebhook: (urlOverride?: string) => Promise<CollectorWebhookTestResult>
+}
+
+let inited = false
+let unsubSettings: (() => void) | null = null
+let unsubMeta: (() => void) | null = null
+let unsubLru: (() => void) | null = null
+let unsubProxies: (() => void) | null = null
+let unsubBilling: (() => void) | null = null
+let unsubRates: (() => void) | null = null
+let unsubCollectorState: (() => void) | null = null
+let unsubCollectorConfig: (() => void) | null = null
+
+export const useCloudDockStore = create<CloudDockState>((set) => ({
+  initialized: false,
+  activeView: 'workbench',
+  overlayModalOpen: false,
+  proxyPickerSessionId: null,
+  settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
+  accountMeta: {},
+  proxies: [],
+  lru: {
+    liveSessionIds: [],
+    activeSessionId: null,
+    maxActive: DEFAULT_CLOUDDOCK_SETTINGS.lruMaxActive,
+    estimatedMemoryMb: 140
+  },
+  billing: {},
+  exchangeRates: { ...DEFAULT_EXCHANGE_RATES_SNAPSHOT, rates: { ...DEFAULT_EXCHANGE_RATES_SNAPSHOT.rates } },
+  collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
+  collectorState: {
+    running: false,
+    startedAt: null,
+    finishedAt: null,
+    nextScheduledAt: null,
+    totalCount: 0,
+    processedCount: 0,
+    okCount: 0,
+    needLoginCount: 0,
+    skippedProxyCount: 0,
+    failedCount: 0,
+    activeAccountNames: [],
+    recentLogs: [],
+    flaggedAccounts: []
+  },
+
+  init: async () => {
+    if (inited) return
+    inited = true
+    try {
+      unsubSettings = window.api.cloudDock.settings.onChanged((settings) => {
+        set({ settings })
+      })
+      unsubMeta = window.api.cloudDock.accounts.onMetaChanged((accountMeta) => {
+        set({ accountMeta })
+      })
+      unsubLru = window.api.cloudDock.lru.onChanged((lru) => {
+        set({ lru })
+      })
+      unsubProxies = window.api.cloudDock.proxyPool.onChanged((proxies) => {
+        set({ proxies })
+      })
+      unsubBilling = window.api.cloudDock.billing.onChanged((billing) => {
+        set({ billing })
+      })
+      unsubRates = window.api.cloudDock.billing.onExchangeRatesChanged((exchangeRates) => {
+        set({ exchangeRates })
+      })
+      unsubCollectorState = window.api.cloudDock.collector.onStateChanged((collectorState) => {
+        set({ collectorState })
+      })
+      unsubCollectorConfig = window.api.cloudDock.collector.onConfigChanged((collectorConfig) => {
+        set({ collectorConfig })
+      })
+      const boot = await window.api.cloudDock.bootstrap()
+      set({
+        initialized: true,
+        settings: boot.settings,
+        accountMeta: boot.accountMeta,
+        proxies: boot.proxies,
+        lru: boot.lru,
+        billing: boot.billing,
+        exchangeRates: boot.exchangeRates ?? DEFAULT_EXCHANGE_RATES_SNAPSHOT,
+        collectorConfig: boot.collectorConfig,
+        collectorState: boot.collectorState
+      })
+    } catch (error) {
+      inited = false
+      unsubSettings?.()
+      unsubMeta?.()
+      unsubLru?.()
+      unsubProxies?.()
+      unsubBilling?.()
+      unsubRates?.()
+      unsubCollectorState?.()
+      unsubCollectorConfig?.()
+      console.error('[clouddock] 初始化失败:', error)
+    }
+  },
+
+  setActiveView: (view) => set({ activeView: view }),
+
+  setOverlayModalOpen: (open) => set({ overlayModalOpen: open }),
+
+  openProxyPicker: (sessionId) => set({ proxyPickerSessionId: sessionId }),
+
+  closeProxyPicker: () => set({ proxyPickerSessionId: null }),
+
+  updateSettings: async (patch) => {
+    const next = await window.api.cloudDock.settings.update(patch)
+    set({ settings: next })
+    return next
+  },
+
+  updateAccountMeta: async (payload) => {
+    const item = await window.api.cloudDock.accounts.updateMeta(payload)
+    set((state) => ({
+      accountMeta: { ...state.accountMeta, [item.sessionId]: item }
+    }))
+    return item
+  },
+
+  togglePin: async (sessionId) => {
+    const item = await window.api.cloudDock.accounts.togglePin(sessionId)
+    set((state) => ({
+      accountMeta: { ...state.accountMeta, [item.sessionId]: item }
+    }))
+    return item
+  },
+
+  batchImportAccounts: async (payload) => {
+    return window.api.cloudDock.accounts.batchImport(payload)
+  },
+
+  sleepInactive: async () => {
+    return window.api.cloudDock.lru.sleepInactive()
+  },
+
+  sleepSession: async (sessionId) => {
+    return window.api.cloudDock.lru.sleepSession(sessionId)
+  },
+
+  refreshProxies: async () => {
+    const proxies = await window.api.cloudDock.proxyPool.list()
+    set({ proxies })
+    return proxies
+  },
+
+  batchImportProxies: async (payload) => {
+    return window.api.cloudDock.proxyPool.batchImport(payload)
+  },
+
+  updateProxy: async (payload) => {
+    return window.api.cloudDock.proxyPool.update(payload)
+  },
+
+  deleteProxy: async (proxyId) => {
+    return window.api.cloudDock.proxyPool.delete(proxyId)
+  },
+
+  batchDeleteProxies: async (proxyIds) => {
+    return window.api.cloudDock.proxyPool.batchDelete(proxyIds)
+  },
+
+  bindProxyToSession: async (payload) => {
+    return window.api.cloudDock.proxyPool.bindSession(payload)
+  },
+
+  autoMatchProxies: async (payload) => {
+    return window.api.cloudDock.proxyPool.autoMatch(payload)
+  },
+
+  testProxyOne: async (proxyId) => {
+    return window.api.cloudDock.proxyPool.testOne(proxyId)
+  },
+
+  testProxyAll: async () => {
+    return window.api.cloudDock.proxyPool.testAll()
+  },
+
+  simulateProxyStatus: async (proxyId, status) => {
+    return window.api.cloudDock.proxyPool.simulateStatus(proxyId, status)
+  },
+
+  getSessionEnv: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.getSessionEnv(sessionId)
+  },
+
+  inspectExternalKernel: async (customPath) => {
+    return window.api.cloudDock.antiLeak.inspectKernel(customPath)
+  },
+
+  launchExternalBrowser: async (payload) => {
+    return window.api.cloudDock.antiLeak.launchExternal(payload)
+  },
+
+  syncExternalCookies: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.syncExternalCookies(sessionId)
+  },
+
+  importRawCookies: async (payload) => {
+    return window.api.cloudDock.antiLeak.importRawCookies(payload)
+  },
+
+  readActivePageBilling: async (sessionId) => {
+    return window.api.cloudDock.billing.readActivePage(sessionId)
+  },
+
+  manualUpsertBilling: async (payload) => {
+    return window.api.cloudDock.billing.manualUpsert(payload)
+  },
+
+  exportBillingCsv: async () => {
+    return window.api.cloudDock.billing.exportCsv()
+  },
+
+  listBillingHistory: async (sessionId) => {
+    return window.api.cloudDock.billing.listHistory(sessionId)
+  },
+
+  refreshExchangeRates: async () => {
+    const res = await window.api.cloudDock.billing.refreshExchangeRates()
+    if (res.snapshot) set({ exchangeRates: res.snapshot })
+    return res
+  },
+
+  updateExchangeRates: async (patch) => {
+    const snap = await window.api.cloudDock.billing.updateExchangeRates(patch)
+    set({ exchangeRates: snap })
+    return snap
+  },
+
+  updateCollectorConfig: async (patch) => {
+    const collectorConfig = await window.api.cloudDock.collector.updateConfig(patch)
+    set({ collectorConfig })
+    return collectorConfig
+  },
+
+  startCollectorNow: async (payload) => {
+    const collectorState = await window.api.cloudDock.collector.startNow(payload)
+    set({ collectorState })
+    return collectorState
+  },
+
+  stopCollector: async () => {
+    const collectorState = await window.api.cloudDock.collector.stop()
+    set({ collectorState })
+    return collectorState
+  },
+
+  clearCollectorLogs: async () => {
+    const collectorState = await window.api.cloudDock.collector.clearLogs()
+    set({ collectorState })
+    return collectorState
+  },
+
+  testCollectorWebhook: async (urlOverride) => {
+    return window.api.cloudDock.collector.testWebhook(urlOverride)
+  }
+}))
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    unsubSettings?.()
+    unsubMeta?.()
+    unsubLru?.()
+    unsubProxies?.()
+    unsubBilling?.()
+    unsubRates?.()
+    unsubCollectorState?.()
+    unsubCollectorConfig?.()
+    inited = false
+  })
+}

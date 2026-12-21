@@ -14,6 +14,7 @@ import { useBrowserStore, windowIdentity } from './stores/browser'
 import { bootstrapLanguage, useI18nStore } from './stores/i18n'
 import { useSessionsStore } from './stores/sessions'
 import { useSettingsStore } from './stores/settings'
+import { useCloudDockStore } from './modules/store'
 import { bootstrapThemeTokens } from './theme'
 import { SETTINGS_WINDOW_ROLE } from '../../shared/settings'
 import { WORKSPACE_PICKER_WINDOW_ROLE } from '../../shared/dialog'
@@ -206,6 +207,7 @@ if (role === SETTINGS_WINDOW_ROLE) {
     // 守卫以 sessions 的 activeId 为准，而 browser:get-state（主进程同步 handler）几乎必然
     // 先于 sessions:list（异步读盘）resolve；并发触发会把启动期合法快照误判过期丢弃，
     // 右侧卡死在零会话空态（波次 4 检查点实测并修复的竞态）
+    void useCloudDockStore.getState().init()
     void useSessionsStore
       .getState()
       .init()

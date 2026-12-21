@@ -1,4 +1,5 @@
 import { UPDATE_CHANNELS, type UpdateSnapshot } from '../shared/updates'
+import { createCloudDockPreloadApi } from './modules/clouddock'
 import { webUtils, contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { BROWSER_CHANNELS } from '../shared/browser'
@@ -146,6 +147,7 @@ import type {
 
 // Custom APIs for renderer
 const api = {
+  cloudDock: createCloudDockPreloadApi(),
   updates: {
     getState: () => ipcRenderer.invoke(UPDATE_CHANNELS.state),
     showDetails: () => ipcRenderer.invoke(UPDATE_CHANNELS.details),

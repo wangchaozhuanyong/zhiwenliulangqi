@@ -296,6 +296,8 @@ export function createSessionBrowserRegistry(deps: {
    * 分区串仍由本文件的 partitionFor 单源（引擎侧经其 deps 注入同一实现）
    */
   proxy: SessionProxyEngine
+  /** CloudDock 模块化代理桥接管口（返回 true 表示已由本地转发桥/硬熔断接管，跳过原单会话代理） */
+  applyCustomProxy?: (sessionId: string) => Promise<boolean>
   /** 录制中锚定窗现取（录屏线 F''）：ensureManager 透传 createTabManager——弹层收起按录制态分派应用矩形 */
   getRecordingWindowId?: () => string | null
 }): SessionBrowserRegistry {
@@ -558,7 +560,10 @@ export function createSessionBrowserRegistry(deps: {
     // 避免逐会话整文件读；缺省自读（单点调用语义不变）
     const item = await findStoredSessionForProxy(id, snapshot)
     if (!item) return false
-    await proxy.applySessionProxy(id, item.proxy)
+    const handled = await deps.applyCustomProxy?.(id)
+    if (!handled) {
+      await proxy.applySessionProxy(id, item.proxy)
+    }
     return true
   }
 

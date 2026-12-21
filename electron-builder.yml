@@ -2,7 +2,7 @@ appId: com.pzrvm.multisessionbrowser
 # OS 展示名兜底（无匹配系统语言的场景）：短名契约单源 src/shared/appDisplay.ts，
 # 三语言本地化名由 electron-release-kit 的打包钩子注入 .lproj/InfoPlist.strings
 #（取值在 release-kit.config.json 的 sparkle.localizedDisplayNames，改名三处同步）
-productName: 多会话浏览器
+productName: 模钥指纹浏览器
 directories:
   buildResources: build
 files:
@@ -17,10 +17,14 @@ asarUnpack:
   - resources/**
 win:
   executableName: multi-session-browser
+  # macOS 无 Wine 环境下跨平台直出 Windows 正式安装程序
+  signAndEditExecutable: false
   # Windows 使用去底透明版；保留原图与 macOS 的 build/icon.icns
   icon: build/icon-win.ico
+  target:
+    - nsis
 nsis:
-  artifactName: ${name}-${version}-win-${arch}-setup.${ext}
+  artifactName: ${productName}-${version}-win-${arch}-setup.${ext}
   shortcutName: ${productName}
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
@@ -29,8 +33,7 @@ mac:
   hardenedRuntime: false
   target:
     - dmg
-    - zip
-  artifactName: ${name}-${version}-mac-${arch}.${ext}
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
@@ -40,7 +43,7 @@ mac:
     NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
   notarize: false
 dmg:
-  artifactName: ${name}-${version}-mac-${arch}.${ext}
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
 linux:
   target:
     - AppImage
@@ -55,5 +58,3 @@ publish:
   provider: github
   owner: PZRvm
   repo: multi-session-browser
-electronDownload:
-  mirror: https://npmmirror.com/mirrors/electron/

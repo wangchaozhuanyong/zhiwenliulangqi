@@ -18,9 +18,15 @@ export function buildBrowserCorners() {
   if (process.platform !== 'darwin') return
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   const source = join(root, 'native/browser-corners/bridge.m')
-  const include = resolve(dirname(process.execPath), '../include/node')
-  if (!existsSync(join(include, 'node_api.h'))) {
-    throw new Error('缺少 Node-API 头文件，请使用包含 include/node 的完整 Node.js 发行包')
+  const candidateIncludes = [
+    resolve(dirname(process.execPath), '../include/node'),
+    '/opt/homebrew/include/node',
+    '/usr/local/include/node'
+  ]
+  const include = candidateIncludes.find((dir) => existsSync(join(dir, 'node_api.h')))
+  if (!include) {
+    console.warn('[build-browser-corners] 未找到 Node-API 头文件，跳过可选的 macOS 底部圆角插件编译')
+    return
   }
   const directory = join(root, 'resources/native')
   const output = join(directory, 'browser-corners.node')

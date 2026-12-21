@@ -1,0 +1,1519 @@
+// 模块 5：防关联防泄漏加固 + Electron Google 登录头修复 + 正版 Chrome 隔离安全登录 & Cookie 同步引擎
+// 设计原则：
+// 1. 内嵌浏览器通过 Chromium 原生网络 API（setWebRTCIPHandlingPolicy + setUserAgent/Accept-Language +
+//    Sec-CH-UA Google Chrome 品牌头补齐），不注入破坏原型链的劣质 JS Hook；
+// 2. 针对 Google accounts.google.com 严格拦截内嵌 WebView（"此浏览器或应用可能不安全"），
+//    提供「正版签名 Chrome 隔离安全登录 + 自动解密同步 Cookie 回工作台」以及「JSON/Netscape Cookie 直接导入」，
+//    登录环节走 100% 正版 Chrome + 该账号专属住宅代理桥，登录态回写至左侧对应隔离分区后免登直达 GCP / AI Studio。
+
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  session,
+  webContents,
+  type CookiesSetDetails,
+  type WebContents
+} from 'electron'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  ANTI_LEAK_CHANNELS,
+  GOOGLE_QUICK_URLS,
+  type ExternalKernelCheckResult,
+  type ImportRawCookiesPayload,
+  type ImportRawCookiesResult,
+  type LaunchExternalBrowserPayload,
+  type LaunchExternalBrowserResult,
+  type SessionEnvProfile,
+  type SyncExternalCookiesResult
+} from '../../../shared/modules'
+import { partitionFor } from '../../browser/registry'
+import type { CloudDockStorage } from '../storage'
+import type { ProxyBridgeService } from '../proxy-bridge'
+import type { ProxyPoolModule } from '../proxy-pool'
+
+interface GeoDefaults {
+  locale: string
+  acceptLanguage: string
+  timezone: string
+}
+
+const COUNTRY_GEO_MAP: Record<string, GeoDefaults> = {
+  US: { locale: 'en-US', acceptLanguage: 'en-US,en;q=0.9', timezone: 'America/Los_Angeles' },
+  CA: { locale: 'en-CA', acceptLanguage: 'en-CA,en;q=0.9', timezone: 'America/Toronto' },
+  UK: { locale: 'en-GB', acceptLanguage: 'en-GB,en;q=0.9', timezone: 'Europe/London' },
+  GB: { locale: 'en-GB', acceptLanguage: 'en-GB,en;q=0.9', timezone: 'Europe/London' },
+  JP: { locale: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7', timezone: 'Asia/Tokyo' },
+  SG: { locale: 'en-SG', acceptLanguage: 'en-SG,en;q=0.9,zh-SG;q=0.8', timezone: 'Asia/Singapore' },
+  HK: { locale: 'zh-HK', acceptLanguage: 'zh-HK,zh;q=0.9,en;q=0.8', timezone: 'Asia/Hong_Kong' },
+  TW: { locale: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9,en;q=0.8', timezone: 'Asia/Taipei' },
+  KR: { locale: 'ko-KR', acceptLanguage: 'ko-KR,ko;q=0.9,en;q=0.8', timezone: 'Asia/Seoul' },
+  DE: { locale: 'de-DE', acceptLanguage: 'de-DE,de;q=0.9,en;q=0.8', timezone: 'Europe/Berlin' },
+  FR: { locale: 'fr-FR', acceptLanguage: 'fr-FR,fr;q=0.9,en;q=0.8', timezone: 'Europe/Paris' },
+  NL: { locale: 'nl-NL', acceptLanguage: 'nl-NL,nl;q=0.9,en;q=0.8', timezone: 'Europe/Amsterdam' },
+  AU: { locale: 'en-AU', acceptLanguage: 'en-AU,en;q=0.9', timezone: 'Australia/Sydney' }
+}
+
+const CHROME_VERSION = process.versions.chrome || '134.0.0.0'
+const CHROME_MAJOR = Number(CHROME_VERSION.split('.')[0]) || 134
+const CHROME_PLATFORM_HINT =
+  process.platform === 'darwin'
+    ? '"macOS"'
+    : process.platform === 'win32'
+      ? '"Windows"'
+      : '"Linux"'
+
+const PBKDF2_SALT = 'saltysalt'
+const PBKDF2_ITERATIONS = 1003
+const AES_KEY_LEN = 16
+const V10_IV = Buffer.alloc(16, 0x20)
+const WEBKIT_EPOCH_OFFSET_SEC = 11_644_473_600
+
+/** 将十六进制 fingerprintSeed 稳定映射为 32 位无符号正整数（供 fingerprint-chromium --fingerprint= 使用） */
+export function seedToUint32(seed: string): number {
+  let hash = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0) || 100001
+}
+
+function isExecutableFile(filePath: string): boolean {
+  if (!filePath || !existsSync(filePath)) return false
+  try {
+    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function detectGenuineChromePaths(): string[] {
+  if (process.platform === 'darwin') {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      join(app.getPath('home'), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+      '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+    ]
+  }
+  if (process.platform === 'win32') {
+    return [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      join(app.getPath('home'), 'AppData\\Local\\Google\\Chrome\\Application\\chrome.exe')
+    ]
+  }
+  return ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
+}
+
+function detectCandidateKernelPaths(): string[] {
+  if (process.platform === 'darwin') {
+    return [
+      '/Applications/FingerprintChromium.app/Contents/MacOS/Chromium',
+      '/Applications/Ungoogled Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      join(app.getPath('home'), 'Applications/FingerprintChromium.app/Contents/MacOS/Chromium'),
+      join(app.getPath('home'), 'Applications/Chromium.app/Contents/MacOS/Chromium'),
+      ...detectGenuineChromePaths()
+    ]
+  }
+  if (process.platform === 'win32') {
+    return [
+      'C:\\Program Files\\FingerprintChromium\\chrome.exe',
+      'C:\\Program Files\\Chromium\\Application\\chrome.exe',
+      join(app.getPath('home'), 'AppData\\Local\\Chromium\\Application\\chrome.exe'),
+      ...detectGenuineChromePaths()
+    ]
+  }
+  return [
+    '/usr/local/bin/fingerprint-chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    ...detectGenuineChromePaths()
+  ]
+}
+
+function isFingerprintChromiumBinary(binaryPath: string): boolean {
+  const lower = binaryPath.toLowerCase()
+  return lower.includes('fingerprint') || lower.includes('ungoogled')
+}
+
+function queryMacKeychainPassword(account: string, service: string): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'security',
+      ['find-generic-password', '-w', '-a', account, '-s', service],
+      { timeout: 25_000, encoding: 'buffer' },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve(null)
+          return
+        }
+        let buf = Buffer.from(stdout)
+        while (buf.length > 0 && (buf[buf.length - 1] === 0x0a || buf[buf.length - 1] === 0x0d)) {
+          buf = buf.subarray(0, -1)
+        }
+        resolve(buf.length > 0 ? buf : null)
+      }
+    )
+  })
+}
+
+function decryptMacCookieBytes(encrypted: Buffer, hostKey: string, keys: Buffer[]): string | null {
+  if (encrypted.length < 19) return null
+  const prefix = encrypted.subarray(0, 3).toString('ascii')
+  if (prefix !== 'v10' && prefix !== 'v11') return null
+  const cipherBody = encrypted.subarray(3)
+  const expectedHash = createHash('sha256').update(hostKey, 'utf8').digest()
+
+  for (const key of keys) {
+    try {
+      const decipher = createDecipheriv('aes-128-cbc', key, V10_IV)
+      const plain = Buffer.concat([decipher.update(cipherBody), decipher.final()])
+      // Chrome 130+ (meta.version=24) 明文前缀为 32 字节 SHA-256(host_key)
+      if (plain.length >= 32 && plain.subarray(0, 32).equals(expectedHash)) {
+        return plain.subarray(32).toString('utf8')
+      }
+      // 兼容旧版无 32B 哈希头的纯 UTF-8 密文
+      const text = plain.toString('utf8')
+      if (!/[\x00-\x08\x0e-\x1f]/.test(text)) {
+        return text
+      }
+    } catch {
+      // try next key
+    }
+  }
+  return null
+}
+
+const GOOGLE_AUTH_COOKIE_NAMES = new Set([
+  'SID',
+  'HSID',
+  'SSID',
+  'APISID',
+  'SAPISID',
+  '__Secure-1PSID',
+  '__Secure-3PSID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  '__Secure-1PSIDTS',
+  '__Secure-3PSIDTS',
+  'OSID',
+  '__Secure-OSID',
+  'LSID',
+  '__Host-1PLSID',
+  '__Host-3PLSID'
+])
+
+interface NormalizedTransferCookie {
+  name: string
+  value: string
+  domain: string
+  path: string
+  secure: boolean
+  httpOnly: boolean
+  sameSite: CookiesSetDetails['sameSite']
+  expirationDate?: number
+}
+
+interface CdpRawCookie {
+  name?: string
+  value?: string
+  domain?: string
+  path?: string
+  expires?: number
+  httpOnly?: boolean
+  secure?: boolean
+  session?: boolean
+  sameSite?: string
+}
+
+interface ActiveExternalInstance {
+  sessionId: string
+  mode: 'google_login' | 'external_kernel'
+  engineName: string
+  binaryPath: string
+  profileDir: string
+  cdpPort: number
+  child: ChildProcess
+  pollTimer: ReturnType<typeof setInterval> | null
+  lastSnapshot: NormalizedTransferCookie[]
+  lastSnapshotAt: number
+}
+
+function isGoogleDomain(host: string): boolean {
+  const h = host.toLowerCase()
+  return (
+    h.includes('google.com') ||
+    h.includes('googleapis.com') ||
+    h.includes('googleusercontent.com')
+  )
+}
+
+function countGoogleAuthCookies(list: NormalizedTransferCookie[]): number {
+  let count = 0
+  for (const c of list) {
+    if (isGoogleDomain(c.domain) && GOOGLE_AUTH_COOKIE_NAMES.has(c.name) && c.value.length > 0) {
+      count += 1
+    }
+  }
+  return count
+}
+
+function findFreeLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close(() => {
+        if (port > 0) resolve(port)
+        else reject(new Error('无法分配本地空闲端口'))
+      })
+    })
+  })
+}
+
+function normalizeCdpCookies(rawList: CdpRawCookie[]): NormalizedTransferCookie[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const out: NormalizedTransferCookie[] = []
+  for (const c of rawList) {
+    if (!c || !c.name || !c.domain) continue
+    const isSession = Boolean(c.session) || typeof c.expires !== 'number' || c.expires <= 0
+    let expirationDate: number | undefined
+    if (!isSession && typeof c.expires === 'number' && Number.isFinite(c.expires)) {
+      if (c.expires <= nowSec) continue
+      expirationDate = Math.floor(c.expires)
+    }
+    const sameSite = mapChromeSameSite(c.sameSite)
+    const isHostPrefix = c.name.startsWith('__Host-')
+    const isSecurePrefix = c.name.startsWith('__Secure-')
+    const secure =
+      isHostPrefix || isSecurePrefix || sameSite === 'no_restriction' ? true : Boolean(c.secure)
+    out.push({
+      name: c.name,
+      value: typeof c.value === 'string' ? c.value : String(c.value ?? ''),
+      domain: c.domain,
+      path: isHostPrefix ? '/' : c.path || '/',
+      secure,
+      httpOnly: Boolean(c.httpOnly),
+      sameSite,
+      expirationDate
+    })
+  }
+  return out
+}
+
+/**
+ * 仅连接浏览器级 CDP 端口（ver.webSocketDebuggerUrl）调用 Storage.getCookies：
+ * - 绝不附加任何页面 Target 或 V8 Runtime 域（对 Google 网页 100% 隐形）；
+ * - 直接从 Chromium CookieMonster 拿到完整明文 Cookie（含 HttpOnly / __Secure / __Host），
+ *   彻底绕过 macOS 钥匙串弹窗与 Windows Chrome v20 App-Bound 加密难题。
+ */
+async function fetchCookiesViaBrowserCdp(
+  port: number,
+  timeoutMs = 3500
+): Promise<NormalizedTransferCookie[] | null> {
+  try {
+    const controller = new AbortController()
+    const fetchTimer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 2000))
+    let wsUrl = ''
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: controller.signal
+      })
+      if (!resp.ok) return null
+      const info = (await resp.json()) as { webSocketDebuggerUrl?: string }
+      wsUrl = info.webSocketDebuggerUrl || ''
+    } finally {
+      clearTimeout(fetchTimer)
+    }
+    if (!wsUrl) return null
+
+    return await new Promise<NormalizedTransferCookie[] | null>((resolve) => {
+      let settled = false
+      const ws = new WebSocket(wsUrl)
+      const done = (result: NormalizedTransferCookie[] | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        resolve(result)
+      }
+      const timer = setTimeout(() => done(null), timeoutMs)
+
+      ws.addEventListener('open', () => {
+        try {
+          ws.send(JSON.stringify({ id: 1, method: 'Storage.getCookies', params: {} }))
+        } catch {
+          done(null)
+        }
+      })
+      ws.addEventListener('message', (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            id?: number
+            result?: { cookies?: CdpRawCookie[] }
+          }
+          if (msg.id === 1) {
+            const raw = Array.isArray(msg.result?.cookies) ? msg.result.cookies : []
+            done(normalizeCdpCookies(raw))
+          }
+        } catch {
+          done(null)
+        }
+      })
+      ws.addEventListener('error', () => done(null))
+      ws.addEventListener('close', () => done(null))
+    })
+  } catch {
+    return null
+  }
+}
+
+async function copyLightweightProfileForDecrypt(
+  srcProfileDir: string,
+  dstProfileDir: string
+): Promise<void> {
+  mkdirSync(join(dstProfileDir, 'Default', 'Network'), { recursive: true })
+  const rootFiles = ['Local State', 'First Run']
+  for (const name of rootFiles) {
+    const src = join(srcProfileDir, name)
+    if (existsSync(src)) {
+      await copyFile(src, join(dstProfileDir, name)).catch(() => undefined)
+    }
+  }
+  const defaultRelFiles = [
+    'Cookies',
+    'Cookies-wal',
+    'Cookies-shm',
+    'Cookies-journal',
+    'Preferences',
+    'Secure Preferences',
+    join('Network', 'Cookies'),
+    join('Network', 'Cookies-wal'),
+    join('Network', 'Cookies-shm'),
+    join('Network', 'Cookies-journal')
+  ]
+  for (const rel of defaultRelFiles) {
+    const src = join(srcProfileDir, 'Default', rel)
+    if (existsSync(src)) {
+      await copyFile(src, join(dstProfileDir, 'Default', rel)).catch(() => undefined)
+    }
+  }
+}
+
+function readProfileEngineMeta(profileDir: string): { binaryPath?: string; engineName?: string } | null {
+  const metaPath = join(profileDir, '.clouddock-engine.json')
+  if (!existsSync(metaPath)) return null
+  try {
+    return JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      binaryPath?: string
+      engineName?: string
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeProfileEngineMeta(
+  profileDir: string,
+  meta: { binaryPath: string; engineName: string; mode: string }
+): void {
+  try {
+    writeFileSync(
+      join(profileDir, '.clouddock-engine.json'),
+      JSON.stringify({ ...meta, updatedAt: Date.now() }, null, 2),
+      'utf8'
+    )
+  } catch {
+    // ignore non-critical metadata write failure
+  }
+}
+
+function buildCookieUrl(hostKey: string, path: string, _secure: boolean): string {
+  const cleanHost = hostKey.replace(/^\.+/, '')
+  const cleanPath = path.startsWith('/') ? path : `/${path || ''}`
+  return `https://${cleanHost}${cleanPath}`
+}
+
+function mapChromeSameSite(val: unknown): CookiesSetDetails['sameSite'] {
+  if (typeof val === 'bigint') {
+    val = Number(val)
+  }
+  if (typeof val === 'number') {
+    if (val === 0) return 'no_restriction'
+    if (val === 1) return 'lax'
+    if (val === 2) return 'strict'
+    return 'unspecified'
+  }
+  const s = String(val || '').toLowerCase()
+  if (s === 'no_restriction' || s === 'none') return 'no_restriction'
+  if (s === 'lax') return 'lax'
+  if (s === 'strict') return 'strict'
+  return 'unspecified'
+}
+
+export interface AntiLeakModule {
+  attachGlobalWebContentsHook(): () => void
+  getSessionEnv(sessionId: string): SessionEnvProfile
+  applyForSession(sessionId: string): void
+  applyAllLiveSessions(sessionIds: string[]): void
+  inspectKernel(customPath?: string): ExternalKernelCheckResult
+  launchExternal(payload: LaunchExternalBrowserPayload): Promise<LaunchExternalBrowserResult>
+  syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult>
+  importRawCookies(payload: ImportRawCookiesPayload): Promise<ImportRawCookiesResult>
+  registerIpc(): void
+}
+
+export function createAntiLeakModule(deps: {
+  storage: CloudDockStorage
+  proxyPool: ProxyPoolModule
+  proxyBridge: ProxyBridgeService
+  getMainWindow?: () => BrowserWindow | null
+}): AntiLeakModule {
+  const baseUserAgent = app.userAgentFallback || ''
+  const sessionIdByElectronSession = new WeakMap<Electron.Session, string>()
+  const headerHookedSessions = new WeakSet<Electron.Session>()
+  const activeExternalInstances = new Map<string, ActiveExternalInstance[]>()
+  const lastExternalCookieCache = new Map<
+    string,
+    { cookies: NormalizedTransferCookie[]; capturedAt: number; engineName: string }
+  >()
+  let cachedMacAesKeys: Buffer[] | null = null
+
+  function getExternalProfileDir(sessionId: string, kind: 'legacy' | 'chrome' | 'fp' = 'legacy'): string {
+    const base = join(app.getPath('userData'), 'ExternalProfiles')
+    if (kind === 'fp') return join(base, `${sessionId}-fp`)
+    if (kind === 'chrome') return join(base, `${sessionId}-chrome`)
+    return join(base, sessionId)
+  }
+
+  function findCookieDbInProfile(profileDir: string): string | null {
+    const candidates = [
+      join(profileDir, 'Default', 'Network', 'Cookies'),
+      join(profileDir, 'Default', 'Cookies')
+    ]
+    let best: { path: string; mtime: number } | null = null
+    for (const p of candidates) {
+      if (!existsSync(p)) continue
+      try {
+        const st = statSync(p)
+        if (!best || st.mtimeMs > best.mtime) {
+          best = { path: p, mtime: st.mtimeMs }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return best?.path ?? null
+  }
+
+  function listProfileCandidatesForSession(sessionId: string): Array<{
+    profileDir: string
+    cookieDbPath: string
+    mtimeMs: number
+  }> {
+    const dirs = [
+      getExternalProfileDir(sessionId, 'fp'),
+      getExternalProfileDir(sessionId, 'chrome'),
+      getExternalProfileDir(sessionId, 'legacy')
+    ]
+    const found: Array<{ profileDir: string; cookieDbPath: string; mtimeMs: number }> = []
+    for (const dir of dirs) {
+      const dbPath = findCookieDbInProfile(dir)
+      if (!dbPath) continue
+      try {
+        const st = statSync(dbPath)
+        found.push({ profileDir: dir, cookieDbPath: dbPath, mtimeMs: st.mtimeMs })
+      } catch {
+        // ignore
+      }
+    }
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    return found
+  }
+
+  /**
+   * 为隔离分区应用双模式请求头加固：
+   * 1. 对 accounts.google.com / accounts.youtube.com 登录域使用与 Biscuit/Ferdium 同款的
+   *    精简 Chrome UA + 剥离 Sec-CH-UA 策略，实测在 Electron 45 内嵌窗口直达密码页，
+   *    彻底消除「此浏览器或应用可能不安全」(v3/signin/rejected)；
+   * 2. 对 GCP / Vertex AI / AI Studio / Gmail 等所有业务域保留完整现代 Chrome UA 并补齐
+   *    "Google Chrome" Client Hints 品牌头，确保控制台 UI 与安全策略全功能正常。
+   */
+  function ensureChromeHeaderHook(targetSession: Electron.Session): void {
+    if (headerHookedSessions.has(targetSession)) return
+    headerHookedSessions.add(targetSession)
+
+    const chromeBrandHeader = `"Google Chrome";v="${CHROME_MAJOR}", "Chromium";v="${CHROME_MAJOR}", "Not_A Brand";v="24"`
+    const chromeFullListHeader = `"Google Chrome";v="${CHROME_VERSION}", "Chromium";v="${CHROME_VERSION}", "Not_A Brand";v="24.0.0.0"`
+
+    targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = { ...details.requestHeaders }
+      let isGoogleAuth = false
+      try {
+        const host = new URL(details.url).hostname.toLowerCase()
+        isGoogleAuth =
+          host === 'accounts.google.com' ||
+          host === 'accounts.youtube.com' ||
+          host.endsWith('.accounts.google.com')
+      } catch {
+        // ignore invalid url
+      }
+
+      if (isGoogleAuth) {
+        let hadUaKey = false
+        for (const k of Object.keys(headers)) {
+          const lower = k.toLowerCase()
+          if (lower.startsWith('sec-ch-ua')) {
+            delete headers[k]
+          } else if (lower === 'user-agent') {
+            headers[k] = 'Chrome'
+            hadUaKey = true
+          }
+        }
+        if (!hadUaKey) headers['User-Agent'] = 'Chrome'
+        callback({ requestHeaders: headers })
+        return
+      }
+
+      for (const k of Object.keys(headers)) {
+        const lower = k.toLowerCase()
+        if (lower === 'sec-ch-ua') {
+          headers[k] = chromeBrandHeader
+        } else if (lower === 'sec-ch-ua-full-version-list') {
+          headers[k] = chromeFullListHeader
+        } else if (lower === 'sec-ch-ua-platform') {
+          headers[k] = CHROME_PLATFORM_HINT
+        } else if (lower === 'sec-ch-ua-mobile') {
+          headers[k] = '?0'
+        } else if (lower === 'user-agent' && typeof headers[k] === 'string') {
+          headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
+        }
+      }
+      callback({ requestHeaders: headers })
+    })
+  }
+
+  function getSessionEnv(sessionId: string): SessionEnvProfile {
+    const db = deps.storage.getCached()
+    const meta = db.accountMeta[sessionId]
+    const proxy = meta?.proxyId ? db.proxies.find((p) => p.id === meta.proxyId) : undefined
+    const country = (proxy?.country || meta?.preferredCountry || 'US').toUpperCase()
+    const geo = COUNTRY_GEO_MAP[country] ?? COUNTRY_GEO_MAP.US
+    const timezone = proxy?.timezone || geo.timezone
+    const seed = meta?.fingerprintSeed || sessionId
+    const langMode = db.settings.browserLanguage ?? 'zh-CN'
+
+    let locale = 'zh-CN'
+    let acceptLanguage = 'zh-CN,zh;q=0.9,en;q=0.8'
+    if (langMode === 'auto_proxy') {
+      locale = geo.locale
+      acceptLanguage = geo.acceptLanguage
+    } else if (langMode === 'en-US') {
+      locale = 'en-US'
+      acceptLanguage = 'en-US,en;q=0.9'
+    }
+
+    return {
+      sessionId,
+      country,
+      locale,
+      acceptLanguage,
+      timezone,
+      webrtcBlocked: db.settings.blockWebRtcLeak,
+      geoSynced: langMode === 'auto_proxy',
+      fingerprintSeed: seed,
+      fingerprintSeedInt: seedToUint32(seed)
+    }
+  }
+
+  function applyWebRtcToWebContents(wc: WebContents): void {
+    if (wc.isDestroyed()) return
+    const db = deps.storage.getCached()
+    try {
+      wc.setWebRTCIPHandlingPolicy(
+        db.settings.blockWebRtcLeak ? 'disable_non_proxied_udp' : 'default'
+      )
+    } catch (error) {
+      console.warn('[clouddock:anti-leak] 设置 WebRTC 策略失败:', error)
+    }
+  }
+
+  function applyForSession(sessionId: string): void {
+    try {
+      const targetSession = session.fromPartition(partitionFor(sessionId))
+      sessionIdByElectronSession.set(targetSession, sessionId)
+      const env = getSessionEnv(sessionId)
+
+      // 1. 原生 HTTP Accept-Language & User-Agent 对齐（默认简体中文 zh-CN，可选跟随代理国家）
+      targetSession.setUserAgent(baseUserAgent, env.acceptLanguage)
+      ensureChromeHeaderHook(targetSession)
+
+      // 2. 对该分区当前已存活的所有 WebContents 应用 WebRTC 禁泄策略
+      for (const wc of webContents.getAllWebContents()) {
+        if (!wc.isDestroyed() && wc.session === targetSession) {
+          applyWebRtcToWebContents(wc)
+        }
+      }
+    } catch (error) {
+      console.warn(`[clouddock:anti-leak] 会话 ${sessionId} 防泄漏应用失败:`, error)
+    }
+  }
+
+  function applyAllLiveSessions(sessionIds: string[]): void {
+    for (const id of sessionIds) {
+      applyForSession(id)
+    }
+  }
+
+  function attachGlobalWebContentsHook(): () => void {
+    const listener = (_event: Electron.Event, wc: WebContents): void => {
+      const storagePath = wc.session.storagePath || ''
+      if (sessionIdByElectronSession.has(wc.session) || storagePath.includes('sess-')) {
+        applyWebRtcToWebContents(wc)
+        ensureChromeHeaderHook(wc.session)
+        if (!sessionIdByElectronSession.has(wc.session)) {
+          const langMode = deps.storage.getCached().settings.browserLanguage ?? 'zh-CN'
+          const defaultAccept =
+            langMode === 'en-US' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8'
+          wc.session.setUserAgent(baseUserAgent, defaultAccept)
+        }
+      }
+    }
+    app.on('web-contents-created', listener)
+    return () => {
+      app.removeListener('web-contents-created', listener)
+    }
+  }
+
+  function inspectKernel(customPath?: string): ExternalKernelCheckResult {
+    const configured = (customPath ?? deps.storage.getCached().settings.externalKernelPath ?? '').trim()
+    if (configured && isExecutableFile(configured)) {
+      return {
+        exists: true,
+        executable: true,
+        checkedPath: configured,
+        detectedPath: configured,
+        hint: '已就绪：可一键通过外置浏览器内核启动高危账号'
+      }
+    }
+
+    const candidates = detectCandidateKernelPaths()
+    const autoFound = candidates.find((p) => isExecutableFile(p)) ?? null
+    if (autoFound) {
+      const isChrome = autoFound.toLowerCase().includes('google chrome')
+      return {
+        exists: existsSync(configured),
+        executable: false,
+        checkedPath: configured,
+        detectedPath: autoFound,
+        hint: isChrome
+          ? `已自动探测到本机正版 Google Chrome：${autoFound}（可直接用于防风控登录与隔离浏览）`
+          : `已在本机自动探测到可用内核：${autoFound}`
+      }
+    }
+
+    return {
+      exists: configured ? existsSync(configured) : false,
+      executable: false,
+      checkedPath: configured,
+      detectedPath: null,
+      hint: '未检测到本地 Google Chrome 或 fingerprint-chromium 内核，请安装 Google Chrome 或在设置页指定路径'
+    }
+  }
+
+  async function resolveMacAesKeys(): Promise<Buffer[]> {
+    if (cachedMacAesKeys && cachedMacAesKeys.length > 0) {
+      return cachedMacAesKeys
+    }
+    const keys: Buffer[] = []
+    if (process.platform === 'darwin') {
+      const chromePw = await queryMacKeychainPassword('Chrome', 'Chrome Safe Storage')
+      if (chromePw) {
+        keys.push(pbkdf2Sync(chromePw, PBKDF2_SALT, PBKDF2_ITERATIONS, AES_KEY_LEN, 'sha1'))
+      }
+      const chromiumPw = await queryMacKeychainPassword('Chromium', 'Chromium Safe Storage')
+      if (chromiumPw) {
+        keys.push(pbkdf2Sync(chromiumPw, PBKDF2_SALT, PBKDF2_ITERATIONS, AES_KEY_LEN, 'sha1'))
+      }
+    }
+    keys.push(pbkdf2Sync('peanuts', PBKDF2_SALT, PBKDF2_ITERATIONS, AES_KEY_LEN, 'sha1'))
+    if (keys.length > 1) {
+      cachedMacAesKeys = keys
+    }
+    return keys
+  }
+
+  /**
+   * 离线自解密兜底：将目标 Profile 的轻量 Cookie 文件复制到临时目录，
+   * 用对应浏览器内核以 --headless=new about:blank 短启动 1 秒，通过浏览器级 CDP 拿到 100% 明文 Cookie 后立刻退出。
+   * 优势：零 macOS 钥匙串密码弹窗、原生支持 Chrome 148/159 v10/v11 与 Windows v20 App-Bound 加密、不发送任何外部网络请求。
+   */
+  async function extractCookiesViaHeadlessBrowser(
+    profileDir: string,
+    candidateBinaries: string[]
+  ): Promise<NormalizedTransferCookie[] | null> {
+    const uniqueBins = Array.from(new Set(candidateBinaries.filter((b) => isExecutableFile(b))))
+    if (uniqueBins.length === 0) return null
+
+    let bestCookies: NormalizedTransferCookie[] | null = null
+    let bestAuthCount = -1
+
+    for (const bin of uniqueBins) {
+      const tempProfile = await mkdtemp(join(tmpdir(), 'clouddock-cdp-sync-'))
+      let child: ChildProcess | null = null
+      try {
+        await copyLightweightProfileForDecrypt(profileDir, tempProfile)
+        const port = await findFreeLocalPort()
+        child = spawn(
+          bin,
+          [
+            `--user-data-dir=${tempProfile}`,
+            `--remote-debugging-port=${port}`,
+            '--remote-allow-origins=*',
+            '--headless=new',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-gpu',
+            '--disable-extensions',
+            'about:blank'
+          ],
+          { stdio: 'ignore' }
+        )
+
+        let ready = false
+        for (let i = 0; i < 24; i += 1) {
+          if (child.exitCode !== null) break
+          await new Promise((r) => setTimeout(r, 180))
+          try {
+            const resp = await fetch(`http://127.0.0.1:${port}/json/version`)
+            if (resp.ok) {
+              ready = true
+              break
+            }
+          } catch {
+            // retry until CDP binds
+          }
+        }
+
+        if (ready) {
+          // 给 Chromium NetworkService 留出 450ms 加载 SQLite CookieMonster
+          await new Promise((r) => setTimeout(r, 450))
+          const cookies = await fetchCookiesViaBrowserCdp(port, 3500)
+          if (cookies && cookies.length > 0) {
+            const authCnt = countGoogleAuthCookies(cookies)
+            if (authCnt > bestAuthCount || (authCnt === bestAuthCount && cookies.length > (bestCookies?.length ?? 0))) {
+              bestCookies = cookies
+              bestAuthCount = authCnt
+            }
+            // 一旦已解出 Google 核心登录态 Cookie，立即命中返回，无需试下一个内核
+            if (authCnt > 0) {
+              return cookies
+            }
+          }
+        }
+      } catch {
+        // try next binary
+      } finally {
+        if (child && child.exitCode === null) {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            // ignore
+          }
+          await new Promise((r) => setTimeout(r, 250))
+          if (child.exitCode === null) {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+          }
+        }
+        await rm(tempProfile, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+
+    return bestCookies
+  }
+
+  /** 修复版离线 SQLite 解密兜底（启用 readBigInts: true 彻底杜绝 expires_utc 64位时间戳 ERR_OUT_OF_RANGE 崩溃） */
+  async function extractCookiesViaSqliteFallback(
+    sourceDbPath: string
+  ): Promise<NormalizedTransferCookie[]> {
+    const tempDir = await mkdtemp(join(tmpdir(), 'clouddock-sync-ck-'))
+    const tempDbPath = join(tempDir, 'Cookies')
+    try {
+      await copyFile(sourceDbPath, tempDbPath)
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        const srcSide = `${sourceDbPath}${suffix}`
+        if (existsSync(srcSide)) {
+          await copyFile(srcSide, `${tempDbPath}${suffix}`).catch(() => undefined)
+        }
+      }
+
+      const db = new DatabaseSync(tempDbPath, { readOnly: true, readBigInts: true })
+      const rows = db
+        .prepare(
+          `SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, has_expires, samesite
+           FROM cookies`
+        )
+        .all() as Array<{
+        host_key: string
+        name: string
+        value: string
+        encrypted_value: Uint8Array | null
+        path: string
+        expires_utc: bigint | number
+        is_secure: bigint | number
+        is_httponly: bigint | number
+        has_expires: bigint | number
+        samesite: bigint | number
+      }>
+      db.close()
+
+      if (rows.length === 0) return []
+
+      const aesKeys = await resolveMacAesKeys()
+      const nowSec = Math.floor(Date.now() / 1000)
+      const out: NormalizedTransferCookie[] = []
+
+      for (const row of rows) {
+        if (!row.host_key || !row.name) continue
+        let val = row.value || ''
+        if (!val && row.encrypted_value && row.encrypted_value.length > 0) {
+          const decrypted = decryptMacCookieBytes(
+            Buffer.from(row.encrypted_value),
+            row.host_key,
+            aesKeys
+          )
+          if (decrypted === null) continue
+          val = decrypted
+        }
+
+        const hasExpires = Boolean(Number(row.has_expires))
+        let expirationDate: number | undefined
+        if (hasExpires && row.expires_utc) {
+          const unixSec = Number(BigInt(row.expires_utc) / 1_000_000n) - WEBKIT_EPOCH_OFFSET_SEC
+          if (unixSec <= nowSec) continue
+          expirationDate = unixSec
+        }
+
+        const sameSite = mapChromeSameSite(Number(row.samesite))
+        const isHostPrefix = row.name.startsWith('__Host-')
+        const isSecurePrefix = row.name.startsWith('__Secure-')
+        const secure =
+          isHostPrefix || isSecurePrefix || sameSite === 'no_restriction'
+            ? true
+            : Boolean(Number(row.is_secure))
+
+        out.push({
+          name: row.name,
+          value: val,
+          domain: row.host_key,
+          path: isHostPrefix ? '/' : row.path || '/',
+          secure,
+          httpOnly: Boolean(Number(row.is_httponly)),
+          sameSite,
+          expirationDate
+        })
+      }
+
+      return out
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
+  /** 将标准化后的明文 Cookie 写入目标账号的 Electron 隔离分区并立即落盘 */
+  async function writeCookiesToSessionPartition(
+    sessionId: string,
+    cookies: NormalizedTransferCookie[]
+  ): Promise<{ importedCount: number; googleCookieCount: number; googleAuthCount: number; skippedCount: number }> {
+    const targetSession = session.fromPartition(partitionFor(sessionId))
+    let importedCount = 0
+    let googleCookieCount = 0
+    let googleAuthCount = 0
+    let skippedCount = 0
+
+    for (const c of cookies) {
+      if (!c.name || !c.domain) {
+        skippedCount += 1
+        continue
+      }
+      const isHostPrefix = c.name.startsWith('__Host-')
+      const isSecurePrefix = c.name.startsWith('__Secure-')
+      const secure =
+        isHostPrefix || isSecurePrefix || c.sameSite === 'no_restriction' ? true : c.secure
+      const path = isHostPrefix ? '/' : c.path || '/'
+      const details: CookiesSetDetails = {
+        url: buildCookieUrl(c.domain, path, secure),
+        name: c.name,
+        value: c.value,
+        path,
+        secure,
+        httpOnly: c.httpOnly,
+        sameSite: c.sameSite
+      }
+      // 仅对以 '.' 开头的域名 Cookie 传 domain；Host-only 与 __Host-* 必须省略 domain
+      if (c.domain.startsWith('.') && !isHostPrefix) {
+        details.domain = c.domain
+      }
+      if (c.expirationDate !== undefined) {
+        details.expirationDate = c.expirationDate
+      }
+
+      try {
+        await targetSession.cookies.set(details)
+        importedCount += 1
+        if (isGoogleDomain(c.domain)) {
+          googleCookieCount += 1
+          if (GOOGLE_AUTH_COOKIE_NAMES.has(c.name) && c.value.length > 0) {
+            googleAuthCount += 1
+          }
+        }
+      } catch {
+        skippedCount += 1
+      }
+    }
+
+    await targetSession.cookies.flushStore()
+    return { importedCount, googleCookieCount, googleAuthCount, skippedCount }
+  }
+
+  /**
+   * 将外置「C++ 指纹内核」或「正版 Chrome」中的 Google 登录态同步回左侧对应隔离分区：
+   * 1. 优先通过正在运行的外部浏览器 CDP 实时无弹窗拉取（不用关闭外置窗口也能秒同步）；
+   * 2. 其次读取刚关闭窗口前的最新内存明文快照；
+   * 3. 离线兜底：扫描该账号全部外置目录（-fp / -chrome / 老目录），先用对应内核无头自解密（0 弹窗，通杀 v10/v11/v20），
+   *    再兜底使用已修好 readBigInts 的 SQLite 解密。
+   */
+  async function syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult> {
+    try {
+      let extracted: NormalizedTransferCookie[] | null = null
+      let sourceLabel = ''
+
+      // 策略 1：优先从当前仍在运行的外部浏览器通过浏览器级 CDP 实时拉取（无需关窗）
+      const runningList = activeExternalInstances.get(sessionId) ?? []
+      for (let i = runningList.length - 1; i >= 0; i -= 1) {
+        const inst = runningList[i]
+        const liveCookies = await fetchCookiesViaBrowserCdp(inst.cdpPort, 3000)
+        if (liveCookies && liveCookies.length > 0) {
+          inst.lastSnapshot = liveCookies
+          inst.lastSnapshotAt = Date.now()
+          lastExternalCookieCache.set(sessionId, {
+            cookies: liveCookies,
+            capturedAt: inst.lastSnapshotAt,
+            engineName: inst.engineName
+          })
+          if (!extracted || countGoogleAuthCookies(liveCookies) > countGoogleAuthCookies(extracted)) {
+            extracted = liveCookies
+            sourceLabel = `${inst.engineName}（实时同步）`
+          }
+          if (countGoogleAuthCookies(liveCookies) > 0) break
+        }
+      }
+
+      // 策略 2：若无运行中窗口，检查刚关闭前捕获的最新明文快照
+      const cached = lastExternalCookieCache.get(sessionId)
+      const diskCandidates = listProfileCandidatesForSession(sessionId)
+      const newestDiskMtime = diskCandidates[0]?.mtimeMs ?? 0
+
+      if (
+        (!extracted || countGoogleAuthCookies(extracted) === 0) &&
+        cached &&
+        cached.cookies.length > 0 &&
+        (countGoogleAuthCookies(cached.cookies) > 0 || newestDiskMtime <= cached.capturedAt + 2000)
+      ) {
+        if (!extracted || countGoogleAuthCookies(cached.cookies) >= countGoogleAuthCookies(extracted)) {
+          extracted = cached.cookies
+          sourceLabel = `${cached.engineName}（退出前快照）`
+        }
+      }
+
+      // 策略 3：离线目录扫描（兼容已关闭的外置窗口、旧目录与重启软件后的历史登录态）
+      if (!extracted || countGoogleAuthCookies(extracted) === 0) {
+        if (diskCandidates.length === 0 && !extracted) {
+          return {
+            ok: false,
+            sessionId,
+            importedCount: 0,
+            googleCookieCount: 0,
+            skippedCount: 0,
+            error:
+              '未找到该账号的外置浏览器 Cookie 记录，请先点击「🔑 正版Chrome登录」或「🧬 C++指纹内核」并完成谷歌登录后再点同步'
+          }
+        }
+
+        const configuredKernel = (deps.storage.getCached().settings.externalKernelPath || '').trim()
+        const allAvailableBins = [
+          configuredKernel,
+          ...detectCandidateKernelPaths(),
+          ...detectGenuineChromePaths()
+        ].filter((p) => isExecutableFile(p))
+
+        for (const cand of diskCandidates) {
+          const meta = readProfileEngineMeta(cand.profileDir)
+          const orderedBins = [
+            ...(meta?.binaryPath ? [meta.binaryPath] : []),
+            ...(cand.profileDir.endsWith('-chrome')
+              ? [...detectGenuineChromePaths(), ...allAvailableBins]
+              : allAvailableBins)
+          ]
+
+          // 3A：优先用对应内核无头自解密（0 钥匙串弹窗，通杀 macOS v10/v11 与 Windows v20）
+          const cdpCookies = await extractCookiesViaHeadlessBrowser(cand.profileDir, orderedBins)
+          if (cdpCookies && cdpCookies.length > 0) {
+            if (!extracted || countGoogleAuthCookies(cdpCookies) > countGoogleAuthCookies(extracted)) {
+              extracted = cdpCookies
+              sourceLabel = meta?.engineName ? `${meta.engineName}（离线自解密）` : '外置内核（离线自解密）'
+            }
+            if (countGoogleAuthCookies(cdpCookies) > 0) break
+          }
+
+          // 3B：兜底使用已修复 64 位时间戳的 SQLite 离线解密
+          const sqlCookies = await extractCookiesViaSqliteFallback(cand.cookieDbPath).catch(
+            () => [] as NormalizedTransferCookie[]
+          )
+          if (sqlCookies.length > 0) {
+            if (!extracted || countGoogleAuthCookies(sqlCookies) > countGoogleAuthCookies(extracted)) {
+              extracted = sqlCookies
+              sourceLabel = '外置内核（SQLite 解密）'
+            }
+            if (countGoogleAuthCookies(sqlCookies) > 0) break
+          }
+        }
+      }
+
+      if (!extracted || extracted.length === 0) {
+        return {
+          ok: false,
+          sessionId,
+          importedCount: 0,
+          googleCookieCount: 0,
+          skippedCount: 0,
+          error:
+            '未能在外置浏览器中读取到有效 Cookie（请确认已在弹出的 Chrome 或 C++ 指纹内核里完成登录；也可先保持外置窗口打开状态下再点一次「🔄 同步登录态」）'
+        }
+      }
+
+      const { importedCount, googleCookieCount, googleAuthCount, skippedCount } =
+        await writeCookiesToSessionPartition(sessionId, extracted)
+
+      if (importedCount === 0) {
+        return {
+          ok: false,
+          sessionId,
+          importedCount: 0,
+          googleCookieCount: 0,
+          skippedCount,
+          error: 'Cookie 写入工作台分区失败，请重试或改用「🍪 导入Cookie」'
+        }
+      }
+
+      return {
+        ok: true,
+        sessionId,
+        importedCount,
+        googleCookieCount,
+        skippedCount,
+        hint:
+          googleAuthCount > 0
+            ? `同步成功 [${sourceLabel}]：写入 ${importedCount} 条 Cookie（含 ${googleAuthCount} 条 Google 核心登录态），正在自动进入免登页面`
+            : googleCookieCount > 0
+              ? `已同步 ${importedCount} 条 Cookie（含 ${googleCookieCount} 条 Google 站点记录，但未检测到已登录凭证 SID/SAPISID，请确认外置浏览器中已完成密码登录）`
+              : `已同步 ${importedCount} 条 Cookie，但尚未检测到 Google 登录态，请确认已在外置浏览器中完成登录`
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        sessionId,
+        importedCount: 0,
+        googleCookieCount: 0,
+        skippedCount: 0,
+        error: `同步登录态异常：${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+  }
+
+  /** 支持直接粘贴 JSON Cookie 数组（Cookie-Editor / EditThisCookie / AdsPower 导出）或 Netscape cookies.txt */
+  async function importRawCookies(
+    payload: ImportRawCookiesPayload
+  ): Promise<ImportRawCookiesResult> {
+    const sessionId = payload?.sessionId
+    const rawText = (payload?.rawText || '').trim()
+    if (!sessionId || !rawText) {
+      return { ok: false, sessionId: sessionId || '', importedCount: 0, failedCount: 0, error: '粘贴内容为空' }
+    }
+
+    const parsedList: Array<{
+      name: string
+      value: string
+      domain: string
+      path: string
+      secure: boolean
+      httpOnly: boolean
+      sameSite?: unknown
+      expirationDate?: number
+    }> = []
+
+    if (rawText.startsWith('[') || rawText.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown
+        const arr = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).cookies)
+            ? ((parsed as Record<string, unknown>).cookies as unknown[])
+            : [parsed]
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+          const value = typeof rec.value === 'string' ? rec.value : String(rec.value ?? '')
+          const domain = typeof rec.domain === 'string' && rec.domain.trim() ? rec.domain.trim() : '.google.com'
+          if (!name) continue
+          const expRaw = rec.expirationDate ?? rec.expires ?? rec.expiry
+          const expNum = typeof expRaw === 'number' && Number.isFinite(expRaw) && expRaw > 0 ? expRaw : undefined
+          parsedList.push({
+            name,
+            value,
+            domain,
+            path: typeof rec.path === 'string' && rec.path ? rec.path : '/',
+            secure: Boolean(rec.secure ?? true),
+            httpOnly: Boolean(rec.httpOnly ?? false),
+            sameSite: rec.sameSite,
+            expirationDate: expNum && expNum > 1e12 ? Math.floor(expNum / 1000) : expNum
+          })
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          sessionId,
+          importedCount: 0,
+          failedCount: 0,
+          error: `JSON 格式解析失败：${err instanceof Error ? err.message : String(err)}`
+        }
+      }
+    } else if (rawText.includes('\t')) {
+      // Netscape cookies.txt 格式
+      for (const rawLine of rawText.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (!line || line.startsWith('#')) continue
+        const cols = line.split('\t')
+        if (cols.length < 7) continue
+        const [domain, , path, secureStr, expStr, name, ...restVal] = cols
+        const expNum = Number(expStr)
+        parsedList.push({
+          name: name.trim(),
+          value: restVal.join('\t'),
+          domain: domain.trim(),
+          path: path.trim() || '/',
+          secure: secureStr.toUpperCase() === 'TRUE',
+          httpOnly: false,
+          expirationDate: Number.isFinite(expNum) && expNum > 0 ? expNum : undefined
+        })
+      }
+    } else {
+      // Raw Cookie header: SID=...; HSID=...
+      const cleaned = rawText.replace(/^cookie:\s*/i, '')
+      for (const part of cleaned.split(';')) {
+        const eq = part.indexOf('=')
+        if (eq <= 0) continue
+        const name = part.slice(0, eq).trim()
+        const value = part.slice(eq + 1).trim()
+        if (!name) continue
+        parsedList.push({
+          name,
+          value,
+          domain: '.google.com',
+          path: '/',
+          secure: true,
+          httpOnly: false
+        })
+      }
+    }
+
+    if (parsedList.length === 0) {
+      return {
+        ok: false,
+        sessionId,
+        importedCount: 0,
+        failedCount: 0,
+        error: '未识别到有效 Cookie 条目，支持 Cookie-Editor JSON 数组、Netscape txt 或 Cookie 请求头'
+      }
+    }
+
+    const targetSession = session.fromPartition(partitionFor(sessionId))
+    let importedCount = 0
+    let failedCount = 0
+
+    for (const c of parsedList) {
+      const sameSite = mapChromeSameSite(c.sameSite)
+      const secure = sameSite === 'no_restriction' || c.name.startsWith('__Secure-') || c.name.startsWith('__Host-') ? true : c.secure
+      const details: CookiesSetDetails = {
+        url: buildCookieUrl(c.domain, c.path, secure),
+        name: c.name,
+        value: c.value,
+        path: c.path,
+        secure,
+        httpOnly: c.httpOnly,
+        sameSite
+      }
+      if (c.domain.startsWith('.') && !c.name.startsWith('__Host-')) {
+        details.domain = c.domain
+      }
+      if (c.expirationDate !== undefined) {
+        details.expirationDate = c.expirationDate
+      }
+      try {
+        await targetSession.cookies.set(details)
+        importedCount += 1
+      } catch {
+        failedCount += 1
+      }
+    }
+
+    await targetSession.cookies.flushStore()
+    return {
+      ok: importedCount > 0,
+      sessionId,
+      importedCount,
+      failedCount,
+      error: importedCount === 0 ? '全部 Cookie 写入失败，请检查域名和格式' : undefined
+    }
+  }
+
+  async function launchExternal(
+    payload: LaunchExternalBrowserPayload
+  ): Promise<LaunchExternalBrowserResult> {
+    const sessionId = payload?.sessionId
+    if (!sessionId) {
+      return { ok: false, error: '缺少目标账号 sessionId' }
+    }
+
+    const mode = payload.mode ?? 'auto'
+
+    // 1. 检查硬熔断：严禁外置内核在开启硬熔断且未绑在线代理时裸奔直连
+    const { proxy, killSwitchEnabled } = deps.proxyPool.resolveSessionUpstream(sessionId)
+    if (killSwitchEnabled && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
+      return {
+        ok: false,
+        error: '硬熔断保护：该账号尚未绑定在线代理 IP，已阻止启动外置浏览器（请先点击自动匹配或绑定一条代理 IP）'
+      }
+    }
+
+    // 2. 选择浏览器内核：google_login 模式优先使用本机正版签名 Google Chrome（100% 通过 Google 风控）
+    let binaryPath: string | null = null
+    if (mode === 'google_login') {
+      binaryPath = detectGenuineChromePaths().find((p) => isExecutableFile(p)) ?? null
+    }
+    if (!binaryPath) {
+      const check = inspectKernel()
+      binaryPath = check.executable ? check.checkedPath : check.detectedPath
+      if (!binaryPath) {
+        return {
+          ok: false,
+          needKernelSetup: true,
+          error: check.hint
+        }
+      }
+    }
+
+    const isFpKernel = isFingerprintChromiumBinary(binaryPath)
+    const engineName = isFpKernel
+      ? 'FingerprintChromium'
+      : binaryPath.toLowerCase().includes('google chrome')
+        ? '正版 Google Chrome'
+        : '外置 Chromium'
+
+    // 3. 按内核分目录隔离（避免 Chrome 与 FingerprintChromium 的 Keychain 密钥和 SingletonLock 冲突）
+    const profileKind: 'fp' | 'chrome' = isFpKernel ? 'fp' : 'chrome'
+    const profileDir = getExternalProfileDir(sessionId, profileKind)
+    mkdirSync(profileDir, { recursive: true })
+    writeProfileEngineMeta(profileDir, { binaryPath, engineName, mode })
+
+    // 分配本地回环 CDP 端口，供工作台无弹窗实时拉取 Cookie（不附加网页 Runtime，对站点 100% 隐形）
+    const cdpPort = await findFreeLocalPort()
+
+    const env = getSessionEnv(sessionId)
+    const args: string[] = [
+      `--user-data-dir=${profileDir}`,
+      `--remote-debugging-port=${cdpPort}`,
+      '--remote-allow-origins=*',
+      `--lang=${env.locale}`,
+      '--no-first-run',
+      '--no-default-browser-check'
+    ]
+
+    // 仅在 fingerprint-chromium 上附加完整 C++ 硬件指纹参数，正版 Chrome 保持 100% 原生纯净无异常标志
+    if (isFpKernel) {
+      args.push(
+        `--fingerprint=${env.fingerprintSeedInt}`,
+        `--fingerprint-platform=${process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux'}`,
+        '--fingerprint-brand=Chrome',
+        `--accept-lang=${env.acceptLanguage.split(',')[0] || env.locale}`,
+        `--timezone=${env.timezone}`
+      )
+    }
+
+    if (env.webrtcBlocked) {
+      if (isFpKernel) args.push('--disable-non-proxied-udp')
+      args.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+    }
+
+    let localProxyPort: number | undefined
+    if (proxy || killSwitchEnabled) {
+      localProxyPort = await deps.proxyBridge.ensureLocalPort(sessionId)
+      args.push(`--proxy-server=http://127.0.0.1:${localProxyPort}`)
+    }
+
+    const defaultUrls =
+      mode === 'google_login'
+        ? [
+            'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fbilling'
+          ]
+        : [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
+    const urls = Array.isArray(payload.urls) && payload.urls.length > 0 ? payload.urls : defaultUrls
+    args.push(...urls)
+
+    try {
+      // C++ 指纹内核与正版 Chrome 均支持运行期实时同步 + 关闭窗口自动同步回工作台
+      const autoSyncOnExit = true
+      const child = spawn(binaryPath, args, {
+        detached: false,
+        stdio: 'ignore'
+      })
+
+      const launchedAt = Date.now()
+      const inst: ActiveExternalInstance = {
+        sessionId,
+        mode: isFpKernel ? 'external_kernel' : 'google_login',
+        engineName,
+        binaryPath,
+        profileDir,
+        cdpPort,
+        child,
+        pollTimer: null,
+        lastSnapshot: [],
+        lastSnapshotAt: 0
+      }
+
+      // 每 3.5 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS）
+      inst.pollTimer = setInterval(() => {
+        void fetchCookiesViaBrowserCdp(cdpPort, 2000).then((cookies) => {
+          if (cookies && cookies.length > 0) {
+            inst.lastSnapshot = cookies
+            inst.lastSnapshotAt = Date.now()
+            const prev = lastExternalCookieCache.get(sessionId)
+            if (
+              !prev ||
+              countGoogleAuthCookies(cookies) >= countGoogleAuthCookies(prev.cookies) ||
+              cookies.length >= prev.cookies.length
+            ) {
+              lastExternalCookieCache.set(sessionId, {
+                cookies,
+                capturedAt: inst.lastSnapshotAt,
+                engineName
+              })
+            }
+          }
+        })
+      }, 3500)
+      inst.pollTimer.unref?.()
+
+      const existingList = activeExternalInstances.get(sessionId) ?? []
+      activeExternalInstances.set(sessionId, [...existingList, inst])
+
+      child.once('exit', () => {
+        if (inst.pollTimer) {
+          clearInterval(inst.pollTimer)
+          inst.pollTimer = null
+        }
+        const curList = (activeExternalInstances.get(sessionId) ?? []).filter((x) => x !== inst)
+        if (curList.length > 0) activeExternalInstances.set(sessionId, curList)
+        else activeExternalInstances.delete(sessionId)
+
+        // 若同一目录已有正在运行的主实例（此次启动仅是拉起新标签后瞬间退出），不重复触发关闭同步
+        const livedMs = Date.now() - launchedAt
+        const sameProfileStillAlive = curList.some((x) => x.profileDir === profileDir)
+        if (livedMs < 2000 && sameProfileStillAlive) {
+          return
+        }
+
+        // 外置窗口关闭后自动将登录态同步回左侧对应隔离分区并通知界面刷新
+        setTimeout(() => {
+          void syncExternalCookies(sessionId).then((res) => {
+            const win = deps.getMainWindow?.()
+            if (win && !win.isDestroyed()) {
+              win.webContents.send(ANTI_LEAK_CHANNELS.cookiesSynced, res)
+            }
+          })
+        }, 450)
+      })
+
+      return {
+        ok: true,
+        pid: child.pid,
+        localProxyPort,
+        profileDir,
+        fingerprintSeedInt: env.fingerprintSeedInt,
+        engineName,
+        autoSyncOnExit
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: `启动 ${engineName} 失败：${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+  }
+
+  function registerIpc(): void {
+    ipcMain.handle(ANTI_LEAK_CHANNELS.getSessionEnv, (_e, sessionId: string) =>
+      getSessionEnv(sessionId)
+    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.inspectKernel, (_e, customPath?: string) =>
+      inspectKernel(customPath)
+    )
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.launchExternal,
+      (_e, payload: LaunchExternalBrowserPayload) => launchExternal(payload)
+    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.syncExternalCookies, (_e, sessionId: string) =>
+      syncExternalCookies(sessionId)
+    )
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.importRawCookies,
+      (_e, payload: ImportRawCookiesPayload) => importRawCookies(payload)
+    )
+  }
+
+  return {
+    attachGlobalWebContentsHook,
+    getSessionEnv,
+    applyForSession,
+    applyAllLiveSessions,
+    inspectKernel,
+    launchExternal,
+    syncExternalCookies,
+    importRawCookies,
+    registerIpc
+  }
+}

@@ -1,5 +1,6 @@
 import { app } from 'electron'
 import type { BrowserWindow, Rectangle } from 'electron'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
@@ -41,9 +42,9 @@ function hasRoundedRect(state: CornerState): boolean {
 }
 
 function paint(window: BrowserWindow, state: CornerState): void {
-  bridge ??= createRequire(__filename)(
-    join(app.getAppPath(), 'resources/native/browser-corners.node')
-  ) as CornerBridge
+  const addonPath = join(app.getAppPath(), 'resources/native/browser-corners.node')
+  if (!bridge && !existsSync(addonPath)) return
+  bridge ??= createRequire(__filename)(addonPath) as CornerBridge
   const rectsFlat: number[] = []
   let roundedCount = 0
   for (const rect of state.rects) {

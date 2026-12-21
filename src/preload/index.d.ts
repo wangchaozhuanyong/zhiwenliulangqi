@@ -1,4 +1,5 @@
 import type { UpdatesApi } from '../shared/updates'
+import type { CloudDockPreloadApi } from './modules/clouddock'
 import type { ToolbarTooltipPayload } from '../shared/toolbarTooltip'
 import type { NativeEditCommand } from '../shared/nativeEditing'
 import type {
@@ -338,6 +339,7 @@ declare global {
         workspacePickerClose(): Promise<OkResult>
         onChromeImportProgress(callback: (progress: ChromeImportProgress) => void): () => void
       }
+      cloudDock: CloudDockPreloadApi
     }
   }
 }

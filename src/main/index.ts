@@ -78,6 +78,10 @@ import { BROWSER_CHANNELS, WINDOW_ID_MAIN, browserViewFallbackBackground } from 
 import { chromeOverlaySymbol, themeSolidShell, THEME_TOKENS } from '../shared/themeSystems'
 import type { TFunc } from '../shared/i18n'
 import { NATIVE_EDITING_CHANNELS, type NativeEditCommand } from '../shared/nativeEditing'
+import {
+  registerCloudDockModules,
+  type CloudDockMainRuntime
+} from './modules/registry'
 
 // 测试隔离（必须在 app ready 前执行）：设置 MSB_USER_DATA 环境变量时，应用的
 // userData（sessions.json、Partitions 分区数据）整体指向该目录，开发期验证/冒烟
@@ -119,9 +123,14 @@ if (isolatedUserData) {
     throw error
   }
   app.setPath('userData', override)
+} else {
+  // 固定 userData 目录名，确保开发启动与正式打包安装版（修改品牌名后）无损继承同一份账号/代理/登录态数据
+  app.setPath('userData', join(app.getPath('appData'), 'multi-session-browser'))
 }
 
 // 在任何 Session/窗口创建前固定网络 UA；app.setName 仍只负责产品展示名。
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
+app.commandLine.appendSwitch('lang', 'zh-CN')
 app.userAgentFallback = buildDefaultUserAgent(app.userAgentFallback, process.versions.chrome)
 
 // Agent 无焦点调试通道（2026-11-12）：`npm run dev:agent` 经 electron-vite 的 `--`
@@ -145,6 +154,7 @@ installWarningChannelFilter()
 // 模块级持有：createWindow 在窗口（重）建时需调用 attachToWindow 重挂当前激活会话的 view，
 // 启动恢复亦经此引用（registry 在 app ready 内创建，此前为 null）
 let registry: SessionBrowserRegistry | null = null
+let cloudDockRuntime: CloudDockMainRuntime | null = null
 /** 宿主窗口解析单源（原为四份逐字重复的 getWindow lambda，C 组扫描项）：'main' 走
  * 主窗显式引用、独立窗走登记表现取，一律不缓存（macOS 关窗重建场景） */
 function resolveHostWindow(windowId: string): BrowserWindow | null {
@@ -359,7 +369,8 @@ function createWindow(): void {
   // 取短名，契约见 shared/appDisplay.ts；Windows 任务栏 hover 显示的即窗口标题）。
   // 拦截 page-title-updated 防 index.html <title>（应用内产品名）覆写——设置窗同款
   //（settingsWindow.ts），独立窗口标题=会话名不受影响（PRD 验收 13）
-  const displayTitle = getAppDisplayNameForOS(app.getLocale())
+  const displayTitle =
+    cloudDockRuntime?.getAppDisplayName() || getAppDisplayNameForOS(app.getLocale())
   // Create the browser window.
   // macOS 窗体 chrome（2026-09-20 用户二次裁决：去原生标题条与页内标题，但窗口控制
   // 调用 mac 原生三灯——自绘圆点方案废弃）：darwin 用 titleBarStyle hidden 去标题条，
@@ -706,6 +717,8 @@ app.whenReady().then(async () => {
     // 解析主题现取（错误卡配色派生，2026-10-20 交互修复专项；设置窗/截图编辑窗同款注入先例）
     getResolvedTheme: () => appearanceController.getSnapshot().resolvedTheme,
     proxy: engine,
+    applyCustomProxy: (sessionId) =>
+      cloudDockRuntime ? cloudDockRuntime.applyCustomProxy(sessionId) : Promise.resolve(false),
     getRecordingWindowId: () => recordedWindowIdHolder.get()
   })
   registry = created
@@ -850,6 +863,7 @@ app.whenReady().then(async () => {
         console.warn(`[main] 删除后级联切换到 ${nextActiveId} 失败:`, error)
       }
       await destroyDeletedSession(id)
+      cloudDockRuntime?.onSessionsDeleted([id])
     },
     // rename 落盘成功后同步该会话全部独立窗口标题（窗口标题与会话名严格同源；
     // clamp 后的实际落盘名由 sessions.ts 传入，无 renderer 侧乐观标题）
@@ -874,6 +888,7 @@ app.whenReady().then(async () => {
         console.warn(`[main] 批量删除后级联切换到 ${nextActiveId} 失败:`, error)
       }
       const results = await Promise.allSettled(ids.map(destroyDeletedSession))
+      cloudDockRuntime?.onSessionsDeleted(ids)
       const failure = results.find((r) => r.status === 'rejected')
       if (failure?.status === 'rejected') throw failure.reason
     },
@@ -957,6 +972,11 @@ app.whenReady().then(async () => {
   registerWorkspacePickerIpc({
     getMainWindow: () => mainWindow,
     getResolvedTheme: () => appearanceController.getSnapshot().resolvedTheme
+  })
+
+  cloudDockRuntime = await registerCloudDockModules({
+    registry: created,
+    getMainWindow: () => mainWindow
   })
 
   if (process.env['MSB_EXTENSIONS_SELFTEST'] !== '1') createWindow()
@@ -1180,6 +1200,7 @@ app.whenReady().then(async () => {
         // 窗口时同样触达，此处先行一步——编辑态不持久化（用户裁决关窗即弃），无需等
         // 待，只求退出路径不留孤儿窗
         captureEditorWindowController?.dispose()
+        cloudDockRuntime?.dispose()
         app.quit()
       })
   }

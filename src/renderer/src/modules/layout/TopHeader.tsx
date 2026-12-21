@@ -1,0 +1,122 @@
+import { useEffect, useMemo, useState } from 'react'
+import { App as AntdApp } from 'antd'
+import { computeProxyPoolStats } from '../../../../shared/modules'
+import brandLogoUrl from '../../../../../resources/logo-transparent-256.png'
+import { useAppearanceStore } from '../../stores/appearance'
+import { windowTrafficControls } from '../../stores/browser'
+import { useCloudDockStore } from '../store'
+
+export default function TopHeader(): React.JSX.Element {
+  const { message } = AntdApp.useApp()
+  const settings = useCloudDockStore((s) => s.settings)
+  const lru = useCloudDockStore((s) => s.lru)
+  const proxies = useCloudDockStore((s) => s.proxies)
+  const sleepInactive = useCloudDockStore((s) => s.sleepInactive)
+  const setActiveView = useCloudDockStore((s) => s.setActiveView)
+  const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
+  const setMode = useAppearanceStore((s) => s.setMode)
+  const [isOsFullscreen, setIsOsFullscreen] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void window.api.cloudDock
+      .getWindowFullscreen()
+      .then((full) => {
+        if (active) setIsOsFullscreen(full)
+      })
+      .catch(() => undefined)
+    const unsub = window.api.cloudDock.onWindowFullscreenChanged((full) => {
+      setIsOsFullscreen(full)
+    })
+    return () => {
+      active = false
+      unsub()
+    }
+  }, [])
+
+  // 与代理池页严格同源的口径 A：仅统计「实测在线」代理的剩余空位，分母固定为全池总容量
+  const proxyStats = useMemo(() => computeProxyPoolStats(proxies), [proxies])
+  const slotDotClass =
+    proxyStats.onlineFreeSlots > 0
+      ? 'cd-dot-green'
+      : proxyStats.uncheckedFreeSlots > 0
+        ? 'cd-dot-amber'
+        : proxyStats.allTotalSlots > 0
+          ? 'cd-dot-red'
+          : 'cd-dot-gray'
+  const slotTooltip = `代理池共 ${proxyStats.totalProxies} 条（实测在线 ${proxyStats.onlineCount} / 待测活 ${proxyStats.uncheckedCount} / 离线 ${proxyStats.offlineCount}${proxyStats.disabledCount > 0 ? ` / 禁用 ${proxyStats.disabledCount}` : ''}）\n实测在线空位：${proxyStats.onlineFreeSlots} 位 | 待测活潜力空位：${proxyStats.uncheckedFreeSlots} 位 | 已绑窗口：${proxyStats.usedSlots} / 全池总容量 ${proxyStats.allTotalSlots} 位`
+
+  const handleSleepInactive = async (): Promise<void> => {
+    const count = await sleepInactive()
+    if (count > 0) {
+      message.success(`已休眠 ${count} 个非当前活跃窗口释放内存，Cookie 已完整保留`)
+    } else {
+      message.info('当前仅保留正在查看及已 Pin 常驻的窗口')
+    }
+  }
+
+  const handleToggleTheme = (): void => {
+    void setMode(resolvedTheme === 'dark' ? 'light' : 'dark')
+  }
+
+  return (
+    <header className="cd-header">
+      <div className="cd-header-left">
+        {windowTrafficControls && !isOsFullscreen && (
+          <span className="cd-traffic-pad" aria-hidden="true" />
+        )}
+        <span className="cd-brand-logo" aria-hidden="true">
+          <img src={brandLogoUrl} alt="" draggable={false} />
+        </span>
+        <span className="cd-brand-name" title="可在设置页自由修改软件名称">
+          {settings.appName}
+        </span>
+        <span className="cd-brand-pill">v1.0 · 全模块就绪</span>
+      </div>
+
+      <div className="cd-header-right">
+        <button
+          type="button"
+          className="cd-pill-btn cd-num"
+          onClick={() => void handleSleepInactive()}
+          title="点击一键释放所有非当前/非 Pin 窗口内存（磁盘 Cookie 完整保留）"
+        >
+          <span className="cd-dot cd-dot-green" />
+          <span>
+            LRU 活跃 {lru.liveSessionIds.length}/{lru.maxActive} · ~{lru.estimatedMemoryMb} MB
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="cd-pill-btn cd-num"
+          onClick={() => setActiveView('proxies')}
+          title={slotTooltip}
+        >
+          <span className={`cd-dot ${slotDotClass}`} />
+          <span>
+            在线空位 {proxyStats.onlineFreeSlots} / 总 {proxyStats.allTotalSlots}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="cd-pill-btn"
+          onClick={() => setActiveView('settings')}
+          title="自定义软件名称、LRU 上限与防关联设置"
+        >
+          <span>改名 / 设置</span>
+        </button>
+
+        <button
+          type="button"
+          className="cd-pill-btn"
+          onClick={handleToggleTheme}
+          title="切换浅色 / 暗黑主题"
+        >
+          <span>{resolvedTheme === 'dark' ? '☀️ 浅色' : '🌙 暗黑'}</span>
+        </button>
+      </div>
+    </header>
+  )
+}

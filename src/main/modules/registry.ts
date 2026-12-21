@@ -1,0 +1,162 @@
+// CloudDock 主进程模块总装配中心（唯一与上游 main/index.ts 对接的极薄入口）
+import { BrowserWindow, ipcMain } from 'electron'
+import { CLOUDDOCK_CHANNELS, type CloudDockBootstrapSnapshot } from '../../shared/modules'
+import type { SessionBrowserRegistry } from '../browser/registry'
+import { createCloudDockStorage } from './storage'
+import { createCloudDockSettingsModule } from './settings'
+import { createCloudDockAccountsModule } from './accounts'
+import { createCloudDockLruModule } from './lru-lifecycle'
+import { createProxyPoolModule } from './proxy-pool'
+import { createProxyBridgeService, type ProxyBridgeService } from './proxy-bridge'
+import { createAntiLeakModule } from './anti-leak'
+import { createBillingLedgerModule } from './billing'
+import { createCollectorModule } from './collector'
+import { attachBrowserContextMenuHook } from './context-menu'
+
+export interface CloudDockMainRuntime {
+  getAppDisplayName(): string
+  applyCustomProxy(sessionId: string): Promise<boolean>
+  onSessionsDeleted(ids: string[]): void
+  dispose(): void
+}
+
+export async function registerCloudDockModules(deps: {
+  registry: SessionBrowserRegistry
+  getMainWindow: () => BrowserWindow | null
+}): Promise<CloudDockMainRuntime> {
+  const storage = createCloudDockStorage()
+  await storage.load()
+
+  let lruRef: ReturnType<typeof createCloudDockLruModule> | null = null
+  let bridgeRef: ProxyBridgeService | null = null
+
+  const proxyPool = createProxyPoolModule({
+    storage,
+    getBridge: () => bridgeRef,
+    getMainWindow: deps.getMainWindow
+  })
+
+  let antiLeakRef: ReturnType<typeof createAntiLeakModule> | null = null
+
+  const proxyBridge = createProxyBridgeService({
+    resolveUpstream: (sessionId) => proxyPool.resolveSessionUpstream(sessionId),
+    onSessionApplied: (sessionId) => {
+      antiLeakRef?.applyForSession(sessionId)
+    }
+  })
+  bridgeRef = proxyBridge
+
+  const antiLeak = createAntiLeakModule({
+    storage,
+    proxyPool,
+    proxyBridge,
+    getMainWindow: deps.getMainWindow
+  })
+  antiLeakRef = antiLeak
+
+  const accounts = createCloudDockAccountsModule({
+    storage,
+    getMainWindow: deps.getMainWindow,
+    onPinChanged: () => {
+      void lruRef?.enforceLimit()
+    }
+  })
+
+  const settings = createCloudDockSettingsModule({
+    storage,
+    getMainWindow: deps.getMainWindow,
+    onLruMaxChanged: () => {
+      void lruRef?.enforceLimit()
+    },
+    onKillSwitchChanged: () => {
+      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      if (liveIds.length > 0) {
+        void proxyBridge.refreshSessions(liveIds)
+      }
+    },
+    onAntiLeakChanged: () => {
+      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      antiLeak.applyAllLiveSessions(liveIds)
+    }
+  })
+
+  const lru = createCloudDockLruModule({
+    registry: deps.registry,
+    storage,
+    getMainWindow: deps.getMainWindow,
+    isPinned: (id) => accounts.isPinned(id)
+  })
+  lruRef = lru
+
+  const billing = createBillingLedgerModule({
+    storage,
+    registry: deps.registry,
+    getMainWindow: deps.getMainWindow
+  })
+
+  const collector = createCollectorModule({
+    storage,
+    proxyPool,
+    proxyBridge,
+    antiLeak,
+    billing,
+    getMainWindow: deps.getMainWindow
+  })
+
+  settings.registerIpc()
+  accounts.registerIpc()
+  lru.registerIpc()
+  proxyPool.registerIpc()
+  antiLeak.registerIpc()
+  billing.registerIpc()
+  collector.registerIpc()
+  await collector.initScheduler()
+
+  ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (): Promise<CloudDockBootstrapSnapshot> => {
+    const db = await storage.load()
+    const proxies = await proxyPool.list()
+    return {
+      settings: { ...db.settings },
+      accountMeta: { ...db.accountMeta },
+      proxies,
+      lru: lru.getSnapshot(),
+      billing: { ...db.billingLatest },
+      exchangeRates: { ...db.exchangeRates, rates: { ...db.exchangeRates.rates } },
+      collectorConfig: { ...db.collectorConfig },
+      collectorState: collector.getState()
+    }
+  })
+
+  const detachLru = lru.attach()
+  const detachAntiLeak = antiLeak.attachGlobalWebContentsHook()
+  const detachContextMenu = attachBrowserContextMenuHook({
+    storage,
+    settings,
+    openInNewTab: (url) => {
+      deps.registry.newTab(url)
+    },
+    getActiveWebContents: () => deps.registry.getActiveWebContents(),
+    getHostWindow: deps.getMainWindow
+  })
+
+  return {
+    getAppDisplayName: () => storage.getCached().settings.appName,
+    applyCustomProxy: async (sessionId: string) => {
+      // 激活或换绑代理时同步执行防泄漏（WebRTC + 代理归属地语言对齐）
+      antiLeak.applyForSession(sessionId)
+      return proxyBridge.applyForSession(sessionId)
+    },
+    onSessionsDeleted: (ids: string[]) => {
+      for (const id of ids) proxyBridge.disposeSession(id)
+      // 删除账号窗口后立即释放其代理占用并向顶栏与代理池广播最新空位计数
+      void accounts.removeMeta(ids).then(() => proxyPool.refreshAndBroadcast())
+    },
+    dispose: () => {
+      collector.dispose()
+      detachContextMenu()
+      detachLru()
+      detachAntiLeak()
+      proxyBridge.disposeAll()
+    }
+  }
+}
