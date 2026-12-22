@@ -68,6 +68,7 @@ export const BROWSER_CHANNELS = {
   back: 'browser:back',
   forward: 'browser:forward',
   reload: 'browser:reload',
+  zoom: 'browser:zoom',
   stop: 'browser:stop',
   setBounds: 'browser:set-bounds',
   toggleDevTools: 'browser:toggle-devtools',
@@ -148,6 +149,16 @@ export interface BrowserSnapshot {
 
 export interface NewTabPayload {
   url?: string
+}
+
+export interface ReloadPayload {
+  ignoreCache?: boolean
+}
+
+export type BrowserZoomAction = 'in' | 'out' | 'reset'
+
+export interface ZoomPayload {
+  action: BrowserZoomAction
 }
 
 export interface CloseTabPayload {

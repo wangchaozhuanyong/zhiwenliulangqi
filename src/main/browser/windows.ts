@@ -79,6 +79,8 @@ export function createIndependentWindows(deps: {
   onWindowReady: (sessionId: string, windowId: string) => void
   /** 窗口已销毁：registry 经此销毁该窗口作用域全部 Tab（含 webContents）并清槽位 */
   onWindowClosed: (sessionId: string, windowId: string) => void
+  /** macOS 触控板滑动 / Windows 鼠标侧键触发独立窗前进后退 */
+  onNavigateHistory?: (windowId: string, direction: 'back' | 'forward') => void
 }): IndependentWindows {
   const windowsById = new Map<string, IndependentWindowEntry>()
   // 最近聚焦序表：windowId → 最近一次获焦的全局序号（单调递增）。只由 focus 事件
@@ -183,6 +185,14 @@ export function createIndependentWindows(deps: {
     // renderer 加载 index.html 时会把标题刷成产品名，重命名同步（setTitleForSession）
     // 也会被下一次页面标题更新冲掉，preventDefault 后标题只归本登记表管理
     win.on('page-title-updated', (event) => event.preventDefault())
+    win.on('swipe', (_event, direction) => {
+      if (direction === 'left') deps.onNavigateHistory?.(windowId, 'back')
+      else if (direction === 'right') deps.onNavigateHistory?.(windowId, 'forward')
+    })
+    win.on('app-command', (_event, cmd) => {
+      if (cmd === 'browser-backward') deps.onNavigateHistory?.(windowId, 'back')
+      else if (cmd === 'browser-forward') deps.onNavigateHistory?.(windowId, 'forward')
+    })
 
     // 防白屏时点：renderer 首帧就绪才显示，view 也在此刻经回调挂入（此前 view 摘离
     // 保活、窗口隐藏，建窗到首 Tab 挂入之间的空窗瞬态用户无感）。就绪前窗口被关

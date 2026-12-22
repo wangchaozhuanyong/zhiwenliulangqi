@@ -18,6 +18,7 @@ import type {
   NewTabPayload,
   OkResult as BrowserOkResult,
   PanesBoundsPayload,
+  ReloadPayload,
   ReorderTabsPayload,
   SetSplitRatioPayload,
   SplitPaneCommandPayload,
@@ -27,7 +28,8 @@ import type {
   TabDragInsertPayload,
   TabDragOutcome,
   TabDragStartPayload,
-  TabstripRectPayload
+  TabstripRectPayload,
+  ZoomPayload
 } from '../shared/browser'
 import { HISTORY_CHANNELS } from '../shared/history'
 import type { HistoryChangedPayload, HistoryEntry } from '../shared/history'
@@ -302,7 +304,10 @@ const api = {
       ipcRenderer.invoke(BROWSER_CHANNELS.navigate, payload),
     back: (): Promise<BrowserSnapshot> => ipcRenderer.invoke(BROWSER_CHANNELS.back),
     forward: (): Promise<BrowserSnapshot> => ipcRenderer.invoke(BROWSER_CHANNELS.forward),
-    reload: (): Promise<BrowserSnapshot> => ipcRenderer.invoke(BROWSER_CHANNELS.reload),
+    reload: (payload?: ReloadPayload): Promise<BrowserSnapshot> =>
+      ipcRenderer.invoke(BROWSER_CHANNELS.reload, payload),
+    zoom: (payload: ZoomPayload): Promise<BrowserOkResult> =>
+      ipcRenderer.invoke(BROWSER_CHANNELS.zoom, payload),
     stop: (): Promise<BrowserSnapshot> => ipcRenderer.invoke(BROWSER_CHANNELS.stop),
     // 分栏布局矩形上报（2026-12-11）：container + 窗格矩形列表，未列出的窗格按收起处理
     setBounds: (payload: PanesBoundsPayload): Promise<BrowserOkResult> =>

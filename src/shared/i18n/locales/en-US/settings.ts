@@ -64,6 +64,12 @@ export const settings: Dictionary['settings'] = {
 
   shortcutActions: {
     reload: 'Reload',
+    hardReload: 'Hard Reload (Bypass Cache)',
+    goBack: 'Back',
+    goForward: 'Forward',
+    zoomIn: 'Zoom In',
+    zoomOut: 'Zoom Out',
+    zoomReset: 'Reset Zoom',
     newTab: 'New Tab',
     closeTab: 'Close Tab',
     focusAddress: 'Focus Address Bar',

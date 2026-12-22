@@ -436,6 +436,25 @@ function createWindow(): void {
     }
   })
   win.on('page-title-updated', (event) => event.preventDefault())
+  // macOS 触控板左右滑手势 & Windows 鼠标侧键：对齐原生浏览器后退/前进体验
+  win.on('swipe', (_event, direction) => {
+    const wc = registry?.getActiveWebContents(WINDOW_ID_MAIN)
+    if (!wc || wc.isDestroyed()) return
+    if (direction === 'left' && wc.navigationHistory.canGoBack()) {
+      wc.navigationHistory.goBack()
+    } else if (direction === 'right' && wc.navigationHistory.canGoForward()) {
+      wc.navigationHistory.goForward()
+    }
+  })
+  win.on('app-command', (_event, cmd) => {
+    const wc = registry?.getActiveWebContents(WINDOW_ID_MAIN)
+    if (!wc || wc.isDestroyed()) return
+    if (cmd === 'browser-backward' && wc.navigationHistory.canGoBack()) {
+      wc.navigationHistory.goBack()
+    } else if (cmd === 'browser-forward' && wc.navigationHistory.canGoForward()) {
+      wc.navigationHistory.goForward()
+    }
+  })
   // 回填主窗口显式引用（多窗口后此引用是 'main' 作用域的唯一身份判据）
   mainWindow = win
 
@@ -604,6 +623,15 @@ app.whenReady().then(async () => {
       // 但占内存，随窗口级联清空
       tabDragController?.clearTabstripRectsForWindow(windowId)
       registry?.onIndependentWindowClosed(sessionId, windowId)
+    },
+    onNavigateHistory: (windowId: string, direction: 'back' | 'forward'): void => {
+      const wc = registry?.getActiveWebContents(windowId)
+      if (!wc || wc.isDestroyed()) return
+      if (direction === 'back' && wc.navigationHistory.canGoBack()) {
+        wc.navigationHistory.goBack()
+      } else if (direction === 'forward' && wc.navigationHistory.canGoForward()) {
+        wc.navigationHistory.goForward()
+      }
     }
   })
   independentWindowsForAppearance = independentWindows
@@ -721,7 +749,10 @@ app.whenReady().then(async () => {
     proxy: engine,
     applyCustomProxy: (sessionId) =>
       cloudDockRuntime ? cloudDockRuntime.applyCustomProxy(sessionId) : Promise.resolve(false),
-    getRecordingWindowId: () => recordedWindowIdHolder.get()
+    getRecordingWindowId: () => recordedWindowIdHolder.get(),
+    onPageFocus: (windowId) => {
+      suggestWindows?.hide(windowId)
+    }
   })
   registry = created
 

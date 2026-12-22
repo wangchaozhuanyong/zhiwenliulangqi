@@ -386,6 +386,9 @@ function Toolbar({
   const normalizedQuery = useMemo(() => (draft === null ? '' : normalizeForMatch(draft)), [draft])
   const [suggestIndex, setSuggestIndex] = useState(-1)
   const [suggestDismissed, setSuggestDismissed] = useState(false)
+  // 仅当用户在地址栏主动键入/修改内容后才展开历史建议子窗，避免单点聚焦或切回应用时
+  // 无故弹出覆盖在网页顶栏（如 Azure/GCP 顶部导航与搜索栏）上方
+  const [suggestArmed, setSuggestArmed] = useState(false)
 
   // 作用域漂移即拍清零（渲染期状态调整，无 effect 二段帧——旧值不会有一帧落入新
   // 会话/Tab 的提交）：draft/pending/无效提示/建议高亮与抑制都随新作用域归零，输入
@@ -403,13 +406,15 @@ function Toolbar({
     setPending(null)
     setSuggestIndex(-1)
     setSuggestDismissed(false)
+    setSuggestArmed(false)
     setInvalid(false)
   }
 
   // 建议集缩短后的高亮位钳制（渲染期派生而非 effect 内 setState——防级联渲染）：
   // 越界（输入变化/镜像更新条数变少）视为无高亮
   const activeSuggestIndex = suggestIndex < suggestions.length ? suggestIndex : -1
-  const panelOpen = focused && draft !== null && !suggestDismissed && suggestions.length > 0
+  const panelOpen =
+    focused && suggestArmed && draft !== null && !suggestDismissed && suggestions.length > 0
   // 子窗展示条目（结构化窄类型）：随 suggestions 记忆化，避免无关渲染触发重发
   const items = useMemo(
     () =>
@@ -437,6 +442,20 @@ function Toolbar({
     input.focus()
     input.select()
   }, [focusTick, paneId])
+
+  // 壳层失焦（用户点进右侧网页 WebContentsView 或 Cmd+Tab 切走应用）时主动令地址栏 blur：
+  // 否则壳层 document.activeElement 会一直停留在 input.chrome-omnibox，切回窗口时重新触发
+  // onFocus，导致地址栏抢焦或建议子窗反复复活盖住网页顶栏
+  useEffect(() => {
+    const onWindowBlur = (): void => {
+      const input = inputRef.current
+      if (input && document.activeElement === input) {
+        input.blur()
+      }
+    }
+    window.addEventListener('blur', onWindowBlur)
+    return () => window.removeEventListener('blur', onWindowBlur)
+  }, [])
 
   // 卸载时清理无效提示的自动消失定时器
   useEffect(
@@ -480,7 +499,9 @@ function Toolbar({
     if (ok) {
       clearEditing()
       setDraft(null)
+      setSuggestArmed(false)
       setPending({ scope: originScope, baselineUrl, locked: url })
+      inputRef.current?.blur()
     } else {
       showInvalid()
     }
@@ -727,7 +748,12 @@ function Toolbar({
               <Glyph paths={ICON_PATHS.stop} strokeWidth={2} />
             </button>
           ) : (
-            <button type="button" aria-label={reloadLabel} disabled={!activeTab} onClick={reload}>
+            <button
+              type="button"
+              aria-label={reloadLabel}
+              disabled={!activeTab}
+              onClick={() => void reload()}
+            >
               <Glyph paths={ICON_PATHS.reload} strokeWidth={2} />
             </button>
           )}
@@ -778,6 +804,7 @@ function Toolbar({
             beforeEdit.current = null
             setDraft(e.currentTarget.value)
             setCompletion(null)
+            setSuggestArmed(true)
           }}
           onChange={(e) => {
             const input = e.currentTarget
@@ -805,6 +832,7 @@ function Toolbar({
             setCompletion(canComplete ? inlineCompletion(suggest(history, value), value) : null)
             setSuggestIndex(-1)
             setSuggestDismissed(false)
+            setSuggestArmed(true)
             clearInvalid()
           }}
           onSelect={(e) => {
@@ -825,9 +853,11 @@ function Toolbar({
             setFocused(true)
             setDraft((current) => current ?? pendingShown ?? mainUrl)
             setSuggestDismissed(false)
+            setSuggestArmed(false)
           }}
           onBlur={() => {
             setFocused(false)
+            setSuggestArmed(false)
             // 没有改动的 URL 不作为草稿锁住，后续网页导航仍可回填真实地址。
             if (!searchMode && !acceptedTarget && draft === (pendingShown ?? mainUrl))
               setDraft(null)

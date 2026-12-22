@@ -98,7 +98,8 @@ interface BrowserState {
   navigate: (url: string) => Promise<boolean>
   goBack: () => Promise<void>
   goForward: () => Promise<void>
-  reload: () => Promise<void>
+  reload: (ignoreCache?: boolean) => Promise<void>
+  zoom: (action: 'in' | 'out' | 'reset') => Promise<void>
   stop: () => Promise<void>
   toggleDevTools: () => Promise<void>
   closeDevTools: () => Promise<void>
@@ -759,11 +760,23 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     }
   },
 
-  reload: async () => {
+  reload: async (ignoreCache = false) => {
     try {
-      applySnapshot(set, get, await window.api.browser.reload())
+      applySnapshot(
+        set,
+        get,
+        await window.api.browser.reload(ignoreCache ? { ignoreCache: true } : undefined)
+      )
     } catch (error) {
       console.error('刷新失败', error)
+    }
+  },
+
+  zoom: async (action) => {
+    try {
+      await window.api.browser.zoom({ action })
+    } catch (error) {
+      console.error('缩放页面失败', error)
     }
   },
 

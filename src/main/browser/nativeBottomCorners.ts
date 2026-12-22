@@ -144,9 +144,23 @@ function ensureState(window: BrowserWindow): CornerState {
   return state
 }
 
+let addonMissingChecked = false
+let addonAvailable = false
+
+function isNativeCornerAddonAvailable(): boolean {
+  if (bridge) return true
+  if (!addonMissingChecked) {
+    addonMissingChecked = true
+    addonAvailable = existsSync(join(app.getAppPath(), 'resources/native/browser-corners.node'))
+  }
+  return addonAvailable
+}
+
 /** 多矩形入口：一次写入全部窗格矩形并应用底角；半径 0 的矩形只参与布局，不裁切。 */
 export function applyNativeBottomCornersList(window: BrowserWindow, rects: CornerRect[]): void {
   if (process.platform !== 'darwin' || window.isDestroyed()) return
+  // 若原生底角桥接模块不存在，立即短路，避免每次 resize / 切标签都白做 2x capturePage GPU 回读
+  if (!isNativeCornerAddonAvailable()) return
   const state = ensureState(window)
   state.rects = rects.map((rect) => ({ ...rect }))
   state.revision++

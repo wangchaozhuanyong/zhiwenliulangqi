@@ -178,6 +178,16 @@ export function createCaptureFeedbackWindows(deps: {
     if (!entry.view.webContents.isDestroyed()) {
       entry.view.setVisible(false)
     }
+    // 隐藏时同步从宿主 contentView 摘除（与 dropHighlight 同口径），防止 macOS 上不可见子视图
+    // 停留在网页顶栏（搜索框正上方）影响鼠标命中测试；下次 show 会自动 addChildView 重挂保顶
+    const owner = deps.getWindow(windowId)
+    if (owner && !owner.isDestroyed()) {
+      try {
+        owner.contentView.removeChildView(entry.view)
+      } catch {
+        // 已摘除时忽略
+      }
+    }
   }
 
   function resolveOwnerOf(sender: WebContents): string | null {

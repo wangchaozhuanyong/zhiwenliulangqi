@@ -1814,6 +1814,12 @@ select.picker-input {
   -webkit-app-region: drag;
 }
 
+/* 主窗口顶部已有 .cd-header 承担 40px 原生拖拽带；主窗口内的标签栏取消重复 app-region: drag，
+   避免标签间隙与工具栏上方产生多余的系统拖拽热区（独立窗口仍保持顶栏拖拽） */
+.cd-root .chrome-tabs {
+  -webkit-app-region: no-drag;
+}
+
 /* 独立窗 macOS：原生三灯占左端（trafficLightPosition {x:14,y:14}），预留整组宽度 */
 .independent-traffic > .canvas-panel {
   margin-top: 0;

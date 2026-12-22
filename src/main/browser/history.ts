@@ -259,6 +259,8 @@ export function createBrowserHistory(deps: { historyDir: () => string }): Browse
     }
   }
 
+  const warnedOversizedUrlSessions = new Set<string>()
+
   return {
     recordVisit(sessionId, fact) {
       if (updatePaused) {
@@ -269,9 +271,12 @@ export function createBrowserHistory(deps: { historyDir: () => string }): Browse
       // about:blank（新标签页）不入史；超长 URL 不入史（截断后无法再导航，入史即坏数据）
       if (fact.url === 'about:blank') return
       if (fact.url.length > HISTORY_URL_MAX) {
-        console.warn(
-          `[history] 会话 ${sessionId} 的 URL 长度 ${fact.url.length} 超上限 ${HISTORY_URL_MAX}，不入史`
-        )
+        if (!warnedOversizedUrlSessions.has(sessionId)) {
+          warnedOversizedUrlSessions.add(sessionId)
+          console.warn(
+            `[history] 会话 ${sessionId} 存在超长 URL（>${HISTORY_URL_MAX} 字符，如 Azure 控制台深层路由），自动跳过入史（同会话后续静默）`
+          )
+        }
         return
       }
       // 读盘未完成的毫秒窗口：沿 ensureLoaded 链排队，防内存空态覆盖磁盘既有条目

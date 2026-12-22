@@ -73,7 +73,25 @@ export function useBrowserShortcuts(): void {
           if (store.activeTabId !== null) void store.closeTab(store.activeTabId)
           break
         case 'reload':
-          if (store.activeTabId !== null) void store.reload()
+          if (store.activeTabId !== null) void store.reload(false)
+          break
+        case 'hard-reload':
+          if (store.activeTabId !== null) void store.reload(true)
+          break
+        case 'go-back':
+          if (store.activeTabId !== null) void store.goBack()
+          break
+        case 'go-forward':
+          if (store.activeTabId !== null) void store.goForward()
+          break
+        case 'zoom-in':
+          if (store.activeTabId !== null) void store.zoom('in')
+          break
+        case 'zoom-out':
+          if (store.activeTabId !== null) void store.zoom('out')
+          break
+        case 'zoom-reset':
+          if (store.activeTabId !== null) void store.zoom('reset')
           break
         case 'focus-address':
           focusOmnibox()

@@ -308,6 +308,8 @@ export function createSessionBrowserRegistry(deps: {
   applyCustomProxy?: (sessionId: string) => Promise<boolean>
   /** 录制中锚定窗现取（录屏线 F''）：ensureManager 透传 createTabManager——弹层收起按录制态分派应用矩形 */
   getRecordingWindowId?: () => string | null
+  /** 网页区获焦回调（通知宿主收起地址栏建议子窗） */
+  onPageFocus?: (windowId: string) => void
 }): SessionBrowserRegistry {
   const { getWindow, windows, getHomepageUrl, getFallbackBackground, getResolvedTheme, proxy } =
     deps
@@ -605,6 +607,9 @@ export function createSessionBrowserRegistry(deps: {
       getResolvedTheme,
       isWindowActive: (windowId) => windowBoundTo(windowId, id),
       onDevToolsTabOpened: (tabId, windowId) => emitLifecycle('tab-switched', id, tabId, windowId),
+      onPageFocus: (windowId) => {
+        if (windowBoundTo(windowId, id)) deps.onPageFocus?.(windowId)
+      },
       getRecordingWindowId: deps.getRecordingWindowId
     })
     managers.set(id, manager)

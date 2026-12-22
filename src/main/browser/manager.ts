@@ -12,7 +12,7 @@ import { isUpdatePreparing, canCompleteUpdateRestore } from '../updatePreparatio
 // 激活 Tab = 焦点窗格激活 Tab）、容器矩形（containerByWindow）、悬挂与 HTML 全屏。
 // 不变量 I1—I4 见 shared/splitLayout.ts 与分栏开发计划 Phase 2。
 
-import { BrowserWindow, WebContentsView, session } from 'electron'
+import { BrowserWindow, WebContentsView, dialog, session } from 'electron'
 import { prepareStorePageSession, attachStorePageTarget } from '../extensions/store-page'
 import type { Input, WebContents } from 'electron'
 import {
@@ -55,6 +55,35 @@ import { applyNativeBottomCornersList } from './nativeBottomCorners'
 
 const BLANK_URL = 'about:blank'
 export { BLANK_URL }
+
+/**
+ * 屏蔽第三方网页的 CSS app-region: drag / -webkit-app-region: drag（Chromium User Stylesheet）：
+ * 在 titleBarStyle: 'hidden' 宿主窗口中，Electron 会采纳子 WebContentsView 内网站的
+ * app-region: drag（如 Azure Portal / Teams / PWA 顶栏与启动遮罩），导致对应区域在 macOS
+ * AppKit hitTest 返回 nil（鼠标悬停与点击完全被窗口拖拽层吞掉），且导航离页后残留区域不清空。
+ * User Stylesheet 零 DOM 节点、零 JS 注入、穿透 Shadow DOM、优先级高于作者 !important，
+ * 完全对齐 Chrome 普通标签页忽略网页 app-region 的原生行为。
+ */
+const WEBPAGE_NO_DRAG_CSS =
+  'html, body, *, *::before, *::after { -webkit-app-region: no-drag !important; app-region: no-drag !important; }'
+
+const ZOOM_LEVEL_MIN = -3
+const ZOOM_LEVEL_MAX = 5
+const ZOOM_LEVEL_STEP = 0.5
+
+export function applyWebContentsZoom(wc: WebContents, action: 'in' | 'out' | 'reset'): void {
+  if (wc.isDestroyed()) return
+  if (action === 'reset') {
+    wc.setZoomLevel(0)
+    return
+  }
+  const current = wc.getZoomLevel()
+  const next =
+    action === 'in'
+      ? Math.min(ZOOM_LEVEL_MAX, Math.round((current + ZOOM_LEVEL_STEP) * 10) / 10)
+      : Math.max(ZOOM_LEVEL_MIN, Math.round((current - ZOOM_LEVEL_STEP) * 10) / 10)
+  wc.setZoomLevel(next)
+}
 
 // Chromium 网络层 net::ERR_ABORTED 的错误码（did-fail-load 的 errorCode）：停止加载/
 // 被新导航替换。Electron 39 对该失败的 code 字段是空串、描述不进 reject message，
@@ -135,7 +164,12 @@ export interface TabManager {
    * 空url 加载 about:blank。paneId 缺省 = 窗口焦点窗格（无布局则先建单叶窗格）；
    * 显式传入时须为该窗口布局树中的窗格，否则回退焦点窗格
    */
-  newTab: (url?: string, windowId?: string, paneId?: string) => BrowserSnapshot
+  newTab: (
+    url?: string,
+    windowId?: string,
+    paneId?: string,
+    tabOpts?: { background?: boolean }
+  ) => BrowserSnapshot
   /**
    * 用户语义新建 Tab（renderer ⌘T / Tab 栏 +、页面聚焦态快捷键、会话首 Tab 与零恢复
    * 集兜底，PRD 3.8.2 2026-09-17 修订）：主页设置非空时加载主页，留空与 newTab() 同为
@@ -379,6 +413,8 @@ export function createTabManager(
     isWindowActive?: (windowId: string) => boolean
     /** DevTools 链接新建并激活 Tab 后通知 registry，沿现有生命周期处理录制等订阅。 */
     onDevToolsTabOpened?: (tabId: string, windowId: string) => void
+    /** 网页区获得键盘/鼠标焦点回调（供隐藏地址栏建议子窗与壳层输入框失焦） */
+    onPageFocus?: (windowId: string) => void
     /**
      * 录制中锚定窗现取（录屏线 F''，可缺省）：该窗的弹层收起用「整尺寸移出屏幕」
      * 替代 1×1——被录 view 的合成输出尺寸不变（弹层期间捕获画面不出现缩小损坏段）；
@@ -1099,7 +1135,8 @@ export function createTabManager(
   function newTab(
     url?: string,
     windowId: string = WINDOW_ID_MAIN,
-    paneId?: string
+    paneId?: string,
+    tabOpts?: { background?: boolean }
   ): BrowserSnapshot {
     if (isUpdatePreparing() && !canCompleteUpdateRestore()) return buildSnapshot(windowId)
     // 已注销（注册表销毁会话）：拒绝一切创建，防垂死页面 window.open 复生 webContents
@@ -1146,6 +1183,53 @@ export function createTabManager(
     const wc = view.webContents
     attachStorePageTarget(wc, () => getWindow(tab.windowId))
     trackPageFocus(id, wc)
+
+    // 屏蔽网页自身 CSS app-region: drag，避免吞掉鼠标悬停与点击（含导航后残留清零）
+    let noDragAppliedNavSeq = -1
+    let noDragNavSeq = 0
+    const ensureWebpageNoDrag = (): void => {
+      if (wc.isDestroyed() || noDragAppliedNavSeq === noDragNavSeq) return
+      const seqAtCall = noDragNavSeq
+      noDragAppliedNavSeq = seqAtCall
+      void wc.insertCSS(WEBPAGE_NO_DRAG_CSS, { cssOrigin: 'user' }).catch(() => {
+        if (noDragAppliedNavSeq === seqAtCall) noDragAppliedNavSeq = -1
+      })
+    }
+    wc.on('did-start-navigation', (_ev, _navUrl, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        noDragNavSeq += 1
+        noDragAppliedNavSeq = -1
+      }
+    })
+    wc.on('dom-ready', ensureWebpageNoDrag)
+    wc.on('did-navigate', ensureWebpageNoDrag)
+    wc.on('did-finish-load', ensureWebpageNoDrag)
+
+    // 对齐 Chrome：页面注册 beforeunload 拦截离页/刷新时，弹出原生确认框而非静默无响应；
+    // 若该 Tab 已从托管表移除（closeTab/关窗）或会话已注销，直接放行卸载，防止后台泄漏孤儿 WebContents
+    wc.on('will-prevent-unload', (event) => {
+      if (disposed || wc.isDestroyed() || !tabs.has(id)) {
+        event.preventDefault()
+        return
+      }
+      const ownerWin = getWindow(tab.windowId)
+      const dialogOpts = {
+        type: 'question' as const,
+        buttons: ['留下', '离开'],
+        defaultId: 0,
+        cancelId: 0,
+        title: '离开此网站？',
+        message: '系统可能不会保存您所做的更改。',
+        noLink: true
+      }
+      const choice =
+        ownerWin && !ownerWin.isDestroyed()
+          ? dialog.showMessageBoxSync(ownerWin, dialogOpts)
+          : dialog.showMessageBoxSync(dialogOpts)
+      if (choice === 1) {
+        event.preventDefault()
+      }
+    })
 
     // 插件引擎 tabDetails 缓存失效：导航后 tabs.query 的 URL 才正确（Cookie-Editor
     // 等依赖当前页 URL 的插件 popup 依赖此点；缓存首建后 lib 永不更新，必须主动失效）
@@ -1307,6 +1391,24 @@ export function createTabManager(
         case 'reload':
           wc.reload()
           break
+        case 'hard-reload':
+          wc.reloadIgnoringCache()
+          break
+        case 'go-back':
+          if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack()
+          break
+        case 'go-forward':
+          if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward()
+          break
+        case 'zoom-in':
+          applyWebContentsZoom(wc, 'in')
+          break
+        case 'zoom-out':
+          applyWebContentsZoom(wc, 'out')
+          break
+        case 'zoom-reset':
+          applyWebContentsZoom(wc, 'reset')
+          break
         case 'new-tab':
           // 用户语义新建（主页非空加载主页，PRD 3.8.2 修订）：落发起页面所在窗格
           //（分栏计划「焦点与命令作用域」节），新建后随即请求聚焦地址栏（Chrome
@@ -1351,15 +1453,35 @@ export function createTabManager(
           host === 'login.microsoftonline.com' ||
           host === 'login.live.com' ||
           host === 'login.windows.net' ||
+          host === 'account.microsoft.com' ||
+          host === 'account.live.com' ||
+          host === 'signup.live.com' ||
+          host === 'signup.azure.com' ||
+          host === 'paymentinstruments.mp.microsoft.com' ||
+          host === 'checkout.microsoft.com' ||
+          host === 'billing.microsoft.com' ||
+          host.endsWith('.msauth.net') ||
+          host.endsWith('.msftauth.net') ||
+          host === 'appleid.apple.com' ||
           host === 'payments.google.com' ||
-          host === 'checkout.stripe.com'
+          host === 'checkout.stripe.com' ||
+          host === 'js.stripe.com' ||
+          host === 'hooks.stripe.com' ||
+          host.endsWith('.paypal.com') ||
+          host === 'paypal.com' ||
+          host.endsWith('.adyen.com') ||
+          host.endsWith('.cardinalcommerce.com') ||
+          host.endsWith('.arcot.com')
         ) {
           return true
         }
         return (
           pathLower.includes('/oauth2/') ||
           pathLower.includes('/oauth/') ||
-          pathLower.endsWith('/authorize')
+          pathLower.endsWith('/authorize') ||
+          pathLower.includes('/signin') ||
+          pathLower.includes('/auth/') ||
+          pathLower.includes('/sso/')
         )
       } catch {
         return false
@@ -1425,7 +1547,9 @@ export function createTabManager(
       }
 
       if (openUrl && urlAllowed) {
-        newTab(openUrl, tab.windowId, tab.paneId)
+        newTab(openUrl, tab.windowId, tab.paneId, {
+          background: details.disposition === 'background-tab'
+        })
       }
       return { action: 'deny' }
     })
@@ -1472,8 +1596,12 @@ export function createTabManager(
       })
     })
 
-    // 先激活（挂入 contentView、应用当前 bounds），再发起加载——保证首条快照已带 activeTabId
-    activate(id, windowId)
+    // 普通前台打开立即激活（挂入 contentView、应用当前 bounds）；Cmd+Click / 中键后台打开
+    // （background: true）且该窗格已有激活页时保持在后台加载，不抢走当前阅读页焦点（对齐 Chrome）
+    const hasPaneActive = (activeByPane.get(targetPaneId) ?? null) !== null
+    if (!tabOpts?.background || !hasPaneActive) {
+      activate(id, windowId)
+    }
 
     // 导航失败的呈现由本模块自绘错误卡承担（did-fail-load 置位 + did-stop-loading
     // 注入，2026-10-20 交互修复专项）：Electron 无 Chromium 内建错误页资源，失败落
@@ -1990,8 +2118,11 @@ export function createTabManager(
       if (disposed) return
       // Tab 归属以现值为准（tear-off / 迁移会改写 windowId 与 paneId）
       const tab = tabs.get(id)
-      if (!tab || htmlFullscreenByWindow.has(tab.windowId)) return
+      if (!tab) return
       if (activeByPane.get(tab.paneId) !== id) return
+      // 网页区获焦时通知宿主收起地址栏建议子窗，避免单窗格或多窗格切回后建议窗遮挡顶栏
+      opts.onPageFocus?.(tab.windowId)
+      if (htmlFullscreenByWindow.has(tab.windowId)) return
       const layout = layoutByWindow.get(tab.windowId)
       if (!layout) return
       const leaves = leavesInOrder(layout)

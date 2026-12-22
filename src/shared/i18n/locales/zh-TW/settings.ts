@@ -82,6 +82,12 @@ export const settings: Dictionary['settings'] = {
   /** 快捷键版面：键位动作名（键 = BrowserShortcutId 的 camelCase 形） */
   shortcutActions: {
     reload: '重新整理',
+    hardReload: '強制重新整理（忽略快取）',
+    goBack: '上一頁',
+    goForward: '下一頁',
+    zoomIn: '放大網頁',
+    zoomOut: '縮小網頁',
+    zoomReset: '重設網頁縮放',
     newTab: '新增標籤頁',
     closeTab: '關閉標籤頁',
     focusAddress: '聚焦網址列',

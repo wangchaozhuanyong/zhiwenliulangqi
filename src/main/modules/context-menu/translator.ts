@@ -55,7 +55,26 @@ function extractHostname(url: string): string {
   }
 }
 
-/** 获取当前标签页内需要翻译的目标 Frame（主 Frame + 业务可见子 iframe，跳过登录与辅助隐藏 Frame） */
+const SKIP_SUBFRAME_HOSTS = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googletagmanager.com',
+  'adsrvr.org',
+  'lpsnmedia.net',
+  'liveperson.net',
+  'company-target.com',
+  'facebook.net',
+  'demdex.net',
+  'krxd.net'
+]
+
+function shouldSkipSubframeHost(host: string): boolean {
+  return SKIP_SUBFRAME_HOSTS.some((d) => host === d || host.endsWith(`.${d}`))
+}
+
+/** 获取当前标签页内需要翻译的目标 Frame（主 Frame + 业务可见子 iframe，跳过登录与广告/埋点隐藏 Frame） */
 function getTranslatableFrames(wc: WebContents): WebFrameMain[] {
   if (wc.isDestroyed()) return []
   const main = wc.mainFrame
@@ -69,8 +88,7 @@ function getTranslatableFrames(wc: WebContents): WebFrameMain[] {
       const host = extractHostname(u)
       if (
         !host ||
-        host === 'accounts.google.com' ||
-        host === 'accounts.youtube.com' ||
+        shouldSkipSubframeHost(host) ||
         u.includes('/RotateCookiesPage') ||
         u.includes('/p/bscframe')
       ) {
@@ -788,7 +806,7 @@ async function ensureFrameTranslatorRuntime(
         },
         pollStatus() {
           const cmds = state.cmdQueue.splice(0, state.cmdQueue.length);
-          return { dirty: state.dirty, mode: state.mode, cmds };
+          return { dirty: state.dirty, mode: state.mode, hidden: Boolean(document.hidden), cmds };
         },
         removeWidget() {
           state.dismissed = true;
@@ -957,6 +975,7 @@ export async function translatePageToChinese(
             )) as {
               dirty: boolean
               mode: 'translated' | 'original'
+              hidden?: boolean
               cmds: Array<
                 | { type: 'set-mode'; mode: 'translated' | 'original' }
                 | { type: 'set-always'; host: string; enabled: boolean }
@@ -977,12 +996,17 @@ export async function translatePageToChinese(
               }
             }
 
+            // 后台非可见标签暂停增量 DOM 扫描，避免多开 Azure/GCP 标签时每 850ms 空耗 CPU
+            if (polled.hidden) return
+
             let anyDirty = polled.dirty
             if (!anyDirty && polled.mode === 'translated') {
               for (const frame of getTranslatableFrames(wc)) {
                 if (frame === wc.mainFrame || frame.isDestroyed()) continue
                 const subDirty = (await frame
-                  .executeJavaScript('window.__cdTr ? Boolean(window.__cdTr.state.dirty) : true')
+                  .executeJavaScript(
+                    'window.__cdTr ? Boolean(window.__cdTr.state.dirty) : Boolean(document.body && (document.body.innerText || "").trim().length > 1)'
+                  )
                   .catch(() => false)) as boolean
                 if (subDirty) {
                   anyDirty = true

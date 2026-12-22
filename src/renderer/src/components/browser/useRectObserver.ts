@@ -32,10 +32,14 @@ export function useRectObserver(
     }
     const observer = new ResizeObserver(schedule)
     observer.observe(el)
+    window.addEventListener('resize', schedule)
+    document.addEventListener('visibilitychange', schedule)
     schedule()
     return () => {
       if (rafId !== 0) window.cancelAnimationFrame(rafId)
       observer.disconnect()
+      window.removeEventListener('resize', schedule)
+      document.removeEventListener('visibilitychange', schedule)
     }
   }, [enabled, ref])
 }

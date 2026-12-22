@@ -129,10 +129,10 @@ export function createSplitPickerWindows(deps: {
     }
   }
 
-  /** 宿主移动或缩放时按缓存锚点重定位（定高无空间收窄路径，放不下只隐藏不移位） */
+  /** 宿主移动或缩放时按缓存锚点重定位（仅可见态执行；放不下只隐藏不移位） */
   function reposition(owner: BrowserWindow, entry: ChildEntry): void {
     const win = entry.win
-    if (win.isDestroyed() || owner.isDestroyed()) return
+    if (win.isDestroyed() || owner.isDestroyed() || !entry.visible) return
     const { bounds, canPresent } = computeBounds(owner, entry.anchor)
     if (!canPresent) {
       hideEntry(entry)

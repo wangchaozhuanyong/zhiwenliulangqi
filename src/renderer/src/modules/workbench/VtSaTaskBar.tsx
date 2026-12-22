@@ -2,7 +2,7 @@
 // 停靠在 GoogleQuickBar / VtApiTaskBar 下方、WebContentsView 上方，绝不遮挡右侧 Google Cloud 操作画面。
 // 严守红线：仅展示非敏感元数据（type: service_account、项目 ID、服务账号邮箱、真实文件名与路径、单次调用状态），绝不触碰私钥明文。
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { App as AntdApp, Input, Modal } from 'antd'
 import {
   VT_SA_DEFAULT_CALL_MODEL,
@@ -53,17 +53,24 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const [runningTest, setRunningTest] = useState(false)
   const [expandedList, setExpandedList] = useState(false)
 
+  // 组件卸载时兜底释放弹窗占用，防止右侧浏览器视图永久停在收起态
+  useEffect(() => {
+    return () => {
+      setOverlayModalOpen(false, 'vt-sa')
+    }
+  }, [setOverlayModalOpen])
+
   const openCallTestModal = (rec: VtSaCredentialRecord): void => {
     setTestTarget(rec)
     setRegionInput(rec.callTest?.region || VT_SA_DEFAULT_CALL_REGION)
     setModelInput(rec.callTest?.model || VT_SA_DEFAULT_CALL_MODEL)
-    setOverlayModalOpen(true)
+    setOverlayModalOpen(true, 'vt-sa')
   }
 
   const closeCallTestModal = (): void => {
     if (runningTest) return
     setTestTarget(null)
-    setOverlayModalOpen(false)
+    setOverlayModalOpen(false, 'vt-sa')
   }
 
   const executeCallTest = async (): Promise<void> => {

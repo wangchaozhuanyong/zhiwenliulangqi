@@ -91,10 +91,10 @@ export function createFindBarWindows(deps: {
     if (!entry.win.isDestroyed() && entry.win.isVisible()) entry.win.hide()
   }
 
-  /** 宿主移动或缩放时，按缓存锚点重定位（数据不变不重推） */
+  /** 宿主移动或缩放时，按缓存锚点重定位（仅可见态执行，隐藏态不无故 setBounds） */
   function reposition(owner: BrowserWindow, entry: ChildEntry): void {
     const win = entry.win
-    if (win.isDestroyed() || owner.isDestroyed()) return
+    if (win.isDestroyed() || owner.isDestroyed() || !win.isVisible()) return
     const { bounds, canPresent } = computeBounds(owner, entry.anchor)
     if (!canPresent) {
       // 窗格缩到放不下只隐藏不移位；复活由 shell 的下一次 show 接受驱动
@@ -118,6 +118,11 @@ export function createFindBarWindows(deps: {
     const existing = children.get(windowId)
     if (existing) {
       existing.anchor = payload.anchor
+      // 复显重置穿通态：隐藏期若停在忽略态，复显后鼠标落卡片实域无接管路径
+      if (existing.passthrough) {
+        existing.passthrough = false
+        if (!existing.win.isDestroyed()) existing.win.setIgnoreMouseEvents(false)
+      }
       const { bounds, canPresent } = computeBounds(owner, payload.anchor)
       if (!canPresent) {
         hideEntry(existing)

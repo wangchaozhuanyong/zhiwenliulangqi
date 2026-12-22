@@ -81,6 +81,12 @@ export const settings = {
    * 键 = BrowserShortcutId 的 camelCase 形，与 shared/browserShortcuts 单源对位） */
   shortcutActions: {
     reload: '刷新',
+    hardReload: '强制刷新（忽略缓存）',
+    goBack: '后退',
+    goForward: '前进',
+    zoomIn: '放大网页',
+    zoomOut: '缩小网页',
+    zoomReset: '重置网页缩放',
     newTab: '新建标签页',
     closeTab: '关闭标签页',
     focusAddress: '聚焦地址栏',

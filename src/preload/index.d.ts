@@ -14,6 +14,7 @@ import type {
   NewTabPayload,
   OkResult,
   PanesBoundsPayload,
+  ReloadPayload,
   ReorderTabsPayload,
   SetSplitRatioPayload,
   SplitPaneCommandPayload,
@@ -23,7 +24,8 @@ import type {
   TabDragInsertPayload,
   TabDragOutcome,
   TabDragStartPayload,
-  TabstripRectPayload
+  TabstripRectPayload,
+  ZoomPayload
 } from '../shared/browser'
 import type { BrowserSnapshot } from '../shared/browser'
 import type { HistoryChangedPayload, HistoryEntry } from '../shared/history'
@@ -185,7 +187,8 @@ declare global {
         navigate(payload: NavigatePayload): Promise<BrowserSnapshot>
         back(): Promise<BrowserSnapshot>
         forward(): Promise<BrowserSnapshot>
-        reload(): Promise<BrowserSnapshot>
+        reload(payload?: ReloadPayload): Promise<BrowserSnapshot>
+        zoom(payload: ZoomPayload): Promise<OkResult>
         stop(): Promise<BrowserSnapshot>
         /** 分栏布局矩形上报（2026-12-11）：container + 窗格矩形列表，未列出的窗格按收起处理 */
         setBounds(payload: PanesBoundsPayload): Promise<OkResult>

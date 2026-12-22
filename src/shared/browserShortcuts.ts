@@ -19,6 +19,12 @@
 
 export type BrowserShortcutId =
   | 'reload'
+  | 'hard-reload'
+  | 'go-back'
+  | 'go-forward'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'zoom-reset'
   | 'new-tab'
   | 'close-tab'
   | 'focus-address'
@@ -53,16 +59,35 @@ export interface ShortcutInput {
 }
 
 /**
- * 键位精确匹配的唯一实现：字母键要求 ctrl||meta 命中且 shift/alt 均未按下
- * （避免吞掉 Cmd+Shift+R 等组合），多字符功能键（F5/F12/Escape）不带任何修饰；
- * 未命中返回 null 放行。keydown/keyup 的过滤由各消费方自理。
+ * 键位精确匹配的唯一实现：
+ * - Cmd/Ctrl+Shift+R 或 Shift+F5 → 强制刷新（忽略缓存）
+ * - Cmd+[ / Cmd+] 或 Alt+ArrowLeft / Alt+ArrowRight → 后退 / 前进
+ * - Cmd/Ctrl+(+|=/−/0) → 页面缩放（仅作用于右侧网页，不缩放壳层）
+ * - 常规单字母键要求 ctrl||meta 命中且 shift/alt 均未按下，多字符功能键无修饰
  */
 export function matchBrowserShortcut(input: ShortcutInput): BrowserShortcutId | null {
   const key = input.key.toLowerCase()
+  const primary = input.ctrl || input.meta
+
+  if ((primary && input.shift && !input.alt && key === 'r') || (!primary && input.shift && !input.alt && key === 'f5')) {
+    return 'hard-reload'
+  }
+  if ((input.meta && !input.ctrl && !input.shift && !input.alt && key === '[') || (input.alt && !primary && !input.shift && key === 'arrowleft')) {
+    return 'go-back'
+  }
+  if ((input.meta && !input.ctrl && !input.shift && !input.alt && key === ']') || (input.alt && !primary && !input.shift && key === 'arrowright')) {
+    return 'go-forward'
+  }
+  if (primary && !input.alt) {
+    if (key === '+' || key === '=') return 'zoom-in'
+    if (key === '-' || key === '_') return 'zoom-out'
+    if (!input.shift && key === '0') return 'zoom-reset'
+  }
+
   for (const shortcut of BROWSER_SHORTCUTS) {
     if (shortcut.key.toLowerCase() !== key) continue
     if (shortcut.key.length === 1) {
-      if ((input.ctrl || input.meta) && !input.shift && !input.alt) return shortcut.id
+      if (primary && !input.shift && !input.alt) return shortcut.id
     } else if (!input.ctrl && !input.meta && !input.shift && !input.alt) {
       return shortcut.id
     }

@@ -161,10 +161,10 @@ export function createExtensionsPanelWindows(deps: {
     }
   }
 
-  /** 宿主移动或缩放时，按自然高度和新的可用空间定位。 */
+  /** 宿主移动或缩放时，按自然高度和新的可用空间定位（仅可见态执行）。 */
   function reposition(owner: BrowserWindow, entry: ChildEntry): void {
     const win = entry.win
-    if (win.isDestroyed() || owner.isDestroyed()) return
+    if (win.isDestroyed() || owner.isDestroyed() || !entry.visible) return
     const { bounds, canPresent, arrowX } = computeBounds(
       owner,
       entry.anchor,

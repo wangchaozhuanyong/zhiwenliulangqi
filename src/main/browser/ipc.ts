@@ -74,6 +74,7 @@ import { t } from '../i18n'
 import { dialogIconForDarwin } from '../dialogs'
 import type { TabDragController } from './dragging'
 import type { OmniboxSuggestWindows } from './omniboxSuggest'
+import { applyWebContentsZoom } from './manager'
 import type { SenderWindowScope, SessionBrowserRegistry } from './registry'
 import type { IndependentWindows } from './windows'
 import { normalizeInput } from './url'
@@ -486,7 +487,11 @@ export function registerBrowserIpc(
       const normalized = normalizeInput(payload.url)
       if (!normalized) throw new Error(t('errors.invalidUrl'))
       const wc = manager.getActiveWebContents(scope.windowId)
-      if (wc) void wc.loadURL(normalized).catch(() => {})
+      suggestWindows.hide(scope.windowId)
+      if (wc && !wc.isDestroyed()) {
+        void wc.loadURL(normalized).catch(() => {})
+        wc.focus()
+      }
       return manager.getSnapshot(scope.windowId)
     })
   )
@@ -511,11 +516,33 @@ export function registerBrowserIpc(
     })
   )
 
-  handleUpdateMutation(BROWSER_CHANNELS.reload, (event): BrowserSnapshot =>
-    logFailure(BROWSER_CHANNELS.reload, undefined, () => {
+  handleUpdateMutation(BROWSER_CHANNELS.reload, (event, payload?: unknown): BrowserSnapshot =>
+    logFailure(BROWSER_CHANNELS.reload, payload, () => {
       const scope = requireScope(event)
-      manager.getActiveWebContents(scope.windowId)?.reload()
+      const wc = manager.getActiveWebContents(scope.windowId)
+      const ignoreCache = isRecord(payload) && payload.ignoreCache === true
+      if (wc && !wc.isDestroyed()) {
+        if (ignoreCache) wc.reloadIgnoringCache()
+        else wc.reload()
+      }
       return manager.getSnapshot(scope.windowId)
+    })
+  )
+
+  handleUpdateMutation(BROWSER_CHANNELS.zoom, (event, payload: unknown): OkResult =>
+    logFailure(BROWSER_CHANNELS.zoom, payload, () => {
+      const scope = requireScope(event)
+      if (
+        !isRecord(payload) ||
+        (payload.action !== 'in' && payload.action !== 'out' && payload.action !== 'reset')
+      ) {
+        throw invalidParams()
+      }
+      const wc = manager.getActiveWebContents(scope.windowId)
+      if (wc && !wc.isDestroyed()) {
+        applyWebContentsZoom(wc, payload.action)
+      }
+      return { ok: true }
     })
   )
 

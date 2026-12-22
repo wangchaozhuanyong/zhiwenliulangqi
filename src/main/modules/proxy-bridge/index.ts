@@ -39,6 +39,8 @@ export interface UpstreamTunnelResult {
 }
 
 const TUNNEL_TIMEOUT_MS = 10_000
+/** 浏览流量 CONNECT 隧道握手超时：住宅代理在 SPA 并发 30+ 资源加载时适当放宽，避免部分子资源 502 */
+const CONNECT_TUNNEL_TIMEOUT_MS = 20_000
 const PROBE_READ_TIMEOUT_MS = 8_000
 const DNS_CACHE_TTL_MS = 60_000
 
@@ -352,15 +354,16 @@ function buildSocks5AddressBytes(targetHost: string): Buffer {
 async function connectViaSocks5(
   proxy: UpstreamProxyCredentials,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  timeoutMs = TUNNEL_TIMEOUT_MS
 ): Promise<UpstreamTunnelResult> {
-  const socket = await connectTcpFast(proxy.host, proxy.port, TUNNEL_TIMEOUT_MS)
+  const socket = await connectTcpFast(proxy.host, proxy.port, timeoutMs)
   const reader = new BufferedSocketReader(socket)
 
   try {
     const hasAuth = proxy.username.length > 0 || proxy.password.length > 0
     socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]))
-    const greetingResp = await reader.readExact(2)
+    const greetingResp = await reader.readExact(2, timeoutMs)
     if (greetingResp[0] !== 0x05) {
       throw new Error('非标准 SOCKS5 代理协议（该端口可能是 HTTP 代理）')
     }
@@ -382,7 +385,7 @@ async function connectViaSocks5(
         passBuf
       ])
       socket.write(authReq)
-      const authResp = await reader.readExact(2)
+      const authResp = await reader.readExact(2, timeoutMs)
       if (authResp[1] !== 0x00) {
         throw new Error('SOCKS5 代理用户名或密码认证失败')
       }
@@ -395,18 +398,18 @@ async function connectViaSocks5(
     const connectReq = Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrBuf, portBuf])
     socket.write(connectReq)
 
-    const head = await reader.readExact(4)
+    const head = await reader.readExact(4, timeoutMs)
     if (head[0] !== 0x05 || head[1] !== 0x00) {
       throw new Error(`SOCKS5 CONNECT 被拒绝（错误码 0x${head[1].toString(16)}）`)
     }
     const atyp = head[3]
     if (atyp === 0x01) {
-      await reader.readExact(6)
+      await reader.readExact(6, timeoutMs)
     } else if (atyp === 0x04) {
-      await reader.readExact(18)
+      await reader.readExact(18, timeoutMs)
     } else if (atyp === 0x03) {
-      const lenBuf = await reader.readExact(1)
-      await reader.readExact(lenBuf[0] + 2)
+      const lenBuf = await reader.readExact(1, timeoutMs)
+      await reader.readExact(lenBuf[0] + 2, timeoutMs)
     } else {
       throw new Error('SOCKS5 响应地址类型非法')
     }
@@ -424,9 +427,10 @@ async function connectViaSocks5(
 async function connectViaHttpProxy(
   proxy: UpstreamProxyCredentials,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  timeoutMs = TUNNEL_TIMEOUT_MS
 ): Promise<UpstreamTunnelResult> {
-  const rawTcp = await connectTcpFast(proxy.host, proxy.port, TUNNEL_TIMEOUT_MS)
+  const rawTcp = await connectTcpFast(proxy.host, proxy.port, timeoutMs)
   const socket: net.Socket =
     proxy.protocol === 'https'
       ? await new Promise<tls.TLSSocket>((resolve, reject) => {
@@ -434,7 +438,7 @@ async function connectViaHttpProxy(
           const timer = setTimeout(() => {
             ts.destroy()
             reject(new Error('HTTPS 代理 TLS 握手超时'))
-          }, TUNNEL_TIMEOUT_MS)
+          }, timeoutMs)
           ts.once('secureConnect', () => {
             clearTimeout(timer)
             resolve(ts)
@@ -462,7 +466,7 @@ async function connectViaHttpProxy(
       headers.push(`Proxy-Authorization: Basic ${token}`)
     }
     socket.write(`${headers.join('\r\n')}\r\n\r\n`)
-    const respHead = (await reader.readUntil('\r\n\r\n')).toString('utf8')
+    const respHead = (await reader.readUntil('\r\n\r\n', 16_384, timeoutMs)).toString('utf8')
     const statusLine = respHead.split('\r\n')[0] || ''
     const match = /HTTP\/\d\.\d\s+(\d{3})/.exec(statusLine)
     const code = match ? Number(match[1]) : 0
@@ -484,12 +488,13 @@ async function connectViaHttpProxy(
 export function openUpstreamTunnel(
   proxy: UpstreamProxyCredentials,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  timeoutMs = TUNNEL_TIMEOUT_MS
 ): Promise<UpstreamTunnelResult> {
   if (proxy.protocol === 'socks5') {
-    return connectViaSocks5(proxy, targetHost, targetPort)
+    return connectViaSocks5(proxy, targetHost, targetPort, timeoutMs)
   }
-  return connectViaHttpProxy(proxy, targetHost, targetPort)
+  return connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs)
 }
 
 /** 尝试解码 HTTP chunked 传输体，若已收到 0 长度终止块则返回完整文本 */
@@ -830,6 +835,10 @@ export function createProxyBridgeService(deps: {
               if (!res.headersSent) res.writeHead(502)
               res.end('Upstream HTTP proxy error')
             })
+            req.on('aborted', () => upReq.destroy())
+            res.on('close', () => {
+              if (!res.writableEnded) upReq.destroy()
+            })
             req.pipe(upReq)
           })
           .catch(() => {
@@ -839,21 +848,28 @@ export function createProxyBridgeService(deps: {
         return
       }
 
-      void openUpstreamTunnel(proxy, targetHost, targetPort)
+      void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
         .then(({ socket: tunnelSocket, trailing }) => {
+          if (!res.socket || res.socket.destroyed) {
+            tunnelSocket.destroy()
+            return
+          }
           const pathWithQuery = `${targetUrl.pathname || '/'}${targetUrl.search || ''}`
           const headerLines = [`${req.method || 'GET'} ${pathWithQuery} HTTP/1.1`]
           for (const [k, v] of Object.entries(req.headers)) {
-            if (!v || k.toLowerCase().startsWith('proxy-')) continue
+            const lower = k.toLowerCase()
+            if (!v || lower.startsWith('proxy-') || lower === 'connection') continue
             headerLines.push(`${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
           }
           if (!req.headers.host) headerLines.push(`Host: ${targetUrl.host}`)
+          headerLines.push('Connection: close')
           tunnelSocket.write(`${headerLines.join('\r\n')}\r\n\r\n`)
           if (trailing.length > 0 && res.socket) res.socket.write(trailing)
           req.pipe(tunnelSocket)
-          tunnelSocket.pipe(res.socket!)
+          tunnelSocket.pipe(res.socket)
           tunnelSocket.on('error', () => res.socket?.destroy())
-          res.socket?.on('error', () => tunnelSocket.destroy())
+          res.socket.on('error', () => tunnelSocket.destroy())
+          req.on('aborted', () => tunnelSocket.destroy())
         })
         .catch(() => {
           if (!res.headersSent) res.writeHead(502)
@@ -881,15 +897,19 @@ export function createProxyBridgeService(deps: {
       )
       const targetPort = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443
 
-      void openUpstreamTunnel(proxy, targetHost, targetPort)
+      void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
         .then(({ socket: upstreamSocket, trailing }) => {
           if (clientSocket.destroyed) {
             upstreamSocket.destroy()
             return
           }
           upstreamSocket.setNoDelay(true)
+          upstreamSocket.setKeepAlive(true, 30_000)
           if ('setNoDelay' in clientSocket && typeof clientSocket.setNoDelay === 'function') {
             clientSocket.setNoDelay(true)
+          }
+          if ('setKeepAlive' in clientSocket && typeof clientSocket.setKeepAlive === 'function') {
+            clientSocket.setKeepAlive(true, 30_000)
           }
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
           if (trailing.length > 0) clientSocket.write(trailing)
@@ -897,13 +917,18 @@ export function createProxyBridgeService(deps: {
           upstreamSocket.pipe(clientSocket)
           clientSocket.pipe(upstreamSocket)
 
-          upstreamSocket.on('error', () => clientSocket.destroy())
-          clientSocket.on('error', () => upstreamSocket.destroy())
-          upstreamSocket.on('close', () => {
+          // 仅在出错时 destroy 对端；正常 FIN 交由 pipe() 优雅半关闭排干剩余字节，避免截断尾包导致页面局部加载失败
+          upstreamSocket.on('error', () => {
             if (!clientSocket.destroyed) clientSocket.destroy()
           })
-          clientSocket.on('close', () => {
+          clientSocket.on('error', () => {
             if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+          })
+          upstreamSocket.on('close', (hadError) => {
+            if (hadError && !clientSocket.destroyed) clientSocket.destroy()
+          })
+          clientSocket.on('close', (hadError) => {
+            if (hadError && !upstreamSocket.destroyed) upstreamSocket.destroy()
           })
         })
         .catch(() => {

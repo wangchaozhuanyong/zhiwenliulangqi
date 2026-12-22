@@ -15,6 +15,12 @@ import { useT } from '../../i18n'
 // 删除，版面回归七行固定键位。
 const SHORTCUT_LABEL_KEYS: Record<BrowserShortcutId, DictKey> = {
   reload: 'settings.shortcutActions.reload',
+  'hard-reload': 'settings.shortcutActions.hardReload',
+  'go-back': 'settings.shortcutActions.goBack',
+  'go-forward': 'settings.shortcutActions.goForward',
+  'zoom-in': 'settings.shortcutActions.zoomIn',
+  'zoom-out': 'settings.shortcutActions.zoomOut',
+  'zoom-reset': 'settings.shortcutActions.zoomReset',
   'new-tab': 'settings.shortcutActions.newTab',
   'close-tab': 'settings.shortcutActions.closeTab',
   'focus-address': 'settings.shortcutActions.focusAddress',
@@ -23,9 +29,15 @@ const SHORTCUT_LABEL_KEYS: Record<BrowserShortcutId, DictKey> = {
   'close-devtools': 'settings.shortcutActions.closeDevtools'
 }
 
-// 展示行序（浏览器操作逻辑：导航 → Tab → 地址栏 → 查找 → DevTools）
+// 展示行序（浏览器操作逻辑：导航 → 缩放 → Tab → 地址栏 → 查找 → DevTools）
 const SHORTCUT_ROW_ORDER: readonly BrowserShortcutId[] = [
+  'go-back',
+  'go-forward',
   'reload',
+  'hard-reload',
+  'zoom-in',
+  'zoom-out',
+  'zoom-reset',
   'new-tab',
   'close-tab',
   'focus-address',
@@ -46,9 +58,40 @@ function keycapLabel(key: string): string {
  */
 function keyGroupsFor(id: BrowserShortcutId, platform: SettingsAppInfo['platform']): string[][] {
   const modifier = platform === 'darwin' ? '⌘' : 'Ctrl'
-  return BROWSER_SHORTCUTS.filter((shortcut) => shortcut.id === id).map((shortcut) =>
-    shortcut.key.length === 1 ? [modifier, shortcut.key.toUpperCase()] : [keycapLabel(shortcut.key)]
-  )
+  const shiftKey = platform === 'darwin' ? '⇧' : 'Shift'
+  switch (id) {
+    case 'hard-reload':
+      return [
+        [modifier, shiftKey, 'R'],
+        [shiftKey, 'F5']
+      ]
+    case 'go-back':
+      return platform === 'darwin'
+        ? [
+            ['⌘', '['],
+            ['⌥', '←']
+          ]
+        : [['Alt', '←']]
+    case 'go-forward':
+      return platform === 'darwin'
+        ? [
+            ['⌘', ']'],
+            ['⌥', '→']
+          ]
+        : [['Alt', '→']]
+    case 'zoom-in':
+      return [[modifier, '+']]
+    case 'zoom-out':
+      return [[modifier, '-']]
+    case 'zoom-reset':
+      return [[modifier, '0']]
+    default:
+      return BROWSER_SHORTCUTS.filter((shortcut) => shortcut.id === id).map((shortcut) =>
+        shortcut.key.length === 1
+          ? [modifier, shortcut.key.toUpperCase()]
+          : [keycapLabel(shortcut.key)]
+      )
+  }
 }
 
 // 键帽组：组内多键以 10px 次墨「+」相隔（kbd 元素承载键位语义）

@@ -281,11 +281,10 @@ export function createOmniboxSuggestWindows(deps: {
     children.set(windowId, entry)
     loadIcons(windowId, entry, data, icons)
 
-    // 宿主 move/resize 跟随：以缓存锚点 + 现取内容区原点重算（监听随 show 挂、
-    // hide/dispose 摘；监听挂在宿主上，宿主销毁时随之失效）。同步重估可呈现性：
-    // 空间不足只隐藏不移位（融合不错开），空间恢复即随下一次事件回显
+    // 宿主 move/resize 跟随：仅在可见态重算定位；宿主失焦/最小化/隐藏时立即收起，避免切应用或
+    // 切换焦点后建议子窗残留在网页顶部（覆盖站点头条）
     const follow = (): void => {
-      if (win.isDestroyed()) return
+      if (win.isDestroyed() || !entry.visible) return
       const { bounds: next, canPresent } = computeBounds(owner, entry.anchor, entry.itemCount)
       if (!canPresent) {
         if (win.isVisible()) win.hide()
@@ -294,11 +293,20 @@ export function createOmniboxSuggestWindows(deps: {
       win.setBounds(next)
       if (entry.ready && entry.visible && !win.isVisible()) win.showInactive()
     }
+    const dismissOnInactive = (): void => {
+      hide(windowId)
+    }
     owner.on('move', follow)
     owner.on('resize', follow)
+    owner.on('blur', dismissOnInactive)
+    owner.on('minimize', dismissOnInactive)
+    owner.on('hide', dismissOnInactive)
     entry.detachFollow = () => {
       owner.removeListener('move', follow)
       owner.removeListener('resize', follow)
+      owner.removeListener('blur', dismissOnInactive)
+      owner.removeListener('minimize', dismissOnInactive)
+      owner.removeListener('hide', dismissOnInactive)
     }
 
     // 池一致性兜底：任何路径（dispose / 宿主级联 / 应用退出）导致子窗关闭都清池摘监听
