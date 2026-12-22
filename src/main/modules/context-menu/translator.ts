@@ -341,7 +341,7 @@ async function fetchTranslateBatch(
 /** 注入页内运行时（幂等，零 innerHTML，100% 兼容 Trusted Types 严格 CSP 站点） */
 async function ensureFrameTranslatorRuntime(
   frame: WebFrameMain,
-  opts: { hostname: string; autoAlways: boolean; showWidget: boolean }
+  opts: { hostname: string; autoAlways: boolean; showWidget: boolean; dismissed?: boolean }
 ): Promise<void> {
   if (frame.isDestroyed()) return
   const initJson = JSON.stringify(opts)
@@ -381,6 +381,9 @@ async function ensureFrameTranslatorRuntime(
         dict: Object.create(null), // trimmedOrig -> translated
         observedRoots: new WeakSet(),
         minimized: false,
+        dismissed: Boolean(cfg.dismissed),
+        autoHideTimer: null,
+        hoveringWidget: false,
         statusText: ''
       };
 
@@ -567,8 +570,32 @@ async function ensureFrameTranslatorRuntime(
         return count;
       };
 
+      const clearAutoHide = () => {
+        if (state.autoHideTimer) {
+          clearTimeout(state.autoHideTimer);
+          state.autoHideTimer = null;
+        }
+      };
+
+      const scheduleAutoHide = (ms = 5000) => {
+        clearAutoHide();
+        if (state.dismissed || state.minimized || state.hoveringWidget) return;
+        state.autoHideTimer = setTimeout(() => {
+          state.autoHideTimer = null;
+          if (state.hoveringWidget || state.minimized) return;
+          state.dismissed = true;
+          const b = document.getElementById('__cd_chrome_translate_bar');
+          if (b) b.remove();
+        }, ms);
+      };
+
       const renderWidget = () => {
-        if (!state.showWidget) return;
+        if (!state.showWidget || state.dismissed) {
+          clearAutoHide();
+          const existing = document.getElementById('__cd_chrome_translate_bar');
+          if (existing) existing.remove();
+          return;
+        }
         const rootParent = document.documentElement || document.body;
         if (!rootParent) return;
         let box = document.getElementById('__cd_chrome_translate_bar');
@@ -576,6 +603,16 @@ async function ensureFrameTranslatorRuntime(
           box = document.createElement('div');
           box.id = '__cd_chrome_translate_bar';
           box.setAttribute('data-cd-no-translate', '1');
+          box.addEventListener('mouseenter', () => {
+            state.hoveringWidget = true;
+            clearAutoHide();
+          });
+          box.addEventListener('mouseleave', () => {
+            state.hoveringWidget = false;
+            if (!state.dismissed && !state.minimized && state.statusText.startsWith('✅')) {
+              scheduleAutoHide(3500);
+            }
+          });
           rootParent.appendChild(box);
         }
         clearChildren(box);
@@ -627,7 +664,12 @@ async function ensureFrameTranslatorRuntime(
         closeBtn.textContent = '×';
         closeBtn.title = '关闭提示条';
         closeBtn.style.cssText = 'border:none;background:transparent;color:#9aa4b2;font-size:16px;cursor:pointer;padding:0 2px;line-height:1;';
-        closeBtn.onclick = () => box.remove();
+        closeBtn.onclick = () => {
+          state.dismissed = true;
+          state.hoveringWidget = false;
+          clearAutoHide();
+          box.remove();
+        };
         headBtns.append(minBtn, closeBtn);
         head.append(title, headBtns);
 
@@ -712,21 +754,35 @@ async function ensureFrameTranslatorRuntime(
         applyNow() {
           return state.mode === 'translated' ? applyTranslated() : applyOriginal();
         },
-        setMode(mode, statusText) {
+        setMode(mode, statusText, openWidget) {
           state.mode = mode;
           if (statusText !== undefined) state.statusText = statusText;
+          if (openWidget === true) {
+            state.dismissed = false;
+            state.minimized = false;
+          } else if (openWidget === false) {
+            state.dismissed = true;
+          }
           const cnt = mode === 'translated' ? applyTranslated() : applyOriginal();
           renderWidget();
+          if (openWidget === true && state.statusText && (state.statusText.startsWith('✅') || state.statusText.startsWith('已'))) {
+            scheduleAutoHide(5000);
+          }
           return cnt;
         },
-        setStatus(text) {
+        setStatus(text, autoHideAfterMs) {
           state.statusText = text;
+          // 用户已点击关闭或静默自动翻译时，后台增量翻译绝不重新弹出浮窗打扰操作
+          if (state.dismissed) return;
           renderWidget();
+          if (typeof autoHideAfterMs === 'number' && autoHideAfterMs > 0) {
+            scheduleAutoHide(autoHideAfterMs);
+          }
         },
         setAlways(hostname, enabled) {
           state.hostname = hostname;
           state.autoAlways = enabled;
-          if (document.getElementById('__cd_chrome_translate_bar')) {
+          if (!state.dismissed && document.getElementById('__cd_chrome_translate_bar')) {
             renderWidget();
           }
         },
@@ -735,6 +791,8 @@ async function ensureFrameTranslatorRuntime(
           return { dirty: state.dirty, mode: state.mode, cmds };
         },
         removeWidget() {
+          state.dismissed = true;
+          clearAutoHide();
           const b = document.getElementById('__cd_chrome_translate_bar');
           if (b) b.remove();
         }
@@ -743,6 +801,9 @@ async function ensureFrameTranslatorRuntime(
       window.__cdTr.state.hostname = cfg.hostname;
       window.__cdTr.state.autoAlways = cfg.autoAlways;
       window.__cdTr.state.showWidget = Boolean(cfg.showWidget);
+      if (cfg.dismissed === true) {
+        window.__cdTr.state.dismissed = true;
+      }
     }
   })();`)
 }
@@ -854,9 +915,15 @@ export async function translatePageToChinese(
   const autoAlways = hostname ? deps.isAutoTranslateHost(hostname) : false
 
   try {
-    await ensureFrameTranslatorRuntime(wc.mainFrame, { hostname, autoAlways, showWidget: true })
+    const isSilentAuto = Boolean(opts.silentAuto)
+    await ensureFrameTranslatorRuntime(wc.mainFrame, {
+      hostname,
+      autoAlways,
+      showWidget: true,
+      dismissed: isSilentAuto
+    })
     await wc.mainFrame.executeJavaScript(
-      `window.__cdTr && window.__cdTr.setMode('translated', '正在扫描并实时翻译当前网页（含组件与输入框提示）...')`
+      `window.__cdTr && window.__cdTr.setMode('translated', '正在扫描并实时翻译当前网页（含组件与输入框提示）...', ${isSilentAuto ? 'false' : 'true'})`
     )
 
     const count = await runDeltaTranslate(wc, { targetLang, hostname, autoAlways })
@@ -866,15 +933,8 @@ export async function translatePageToChinese(
         count > 0
           ? `✅ 已翻译 ${count} 处 · 滚动/点击新内容将自动翻译`
           : '✅ 实时翻译已就绪 · 出现外文将自动翻译'
-      )})`
+      )}, ${isSilentAuto ? '0' : '5000'})`
     )
-    if (opts.silentAuto) {
-      await wc.mainFrame
-        .executeJavaScript(
-          `if (window.__cdTr) { window.__cdTr.state.minimized = true; window.__cdTr.setStatus(window.__cdTr.state.statusText); }`
-        )
-        .catch(() => undefined)
-    }
 
     // 启动轻量增量轮询（850ms），仅当页内 MutationObserver 标记 dirty 或用户操作了悬浮条才工作
     stopPageTranslateWatch(wc)
@@ -983,7 +1043,7 @@ export async function restorePageOriginalText(wc: WebContents): Promise<void> {
     .executeJavaScript(
       `(() => {
         if (window.__cdTr) {
-          window.__cdTr.setMode('original', '已还原网页原文');
+          window.__cdTr.setMode('original', '已还原网页原文', true);
         }
       })();`
     )
