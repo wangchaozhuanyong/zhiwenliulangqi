@@ -93,6 +93,22 @@ export interface FrameTextSnapshot {
   links: string[]
 }
 
+const FRAME_JS_TIMEOUT_MS = 6_000
+
+async function runWithTimeout<T>(promise: Promise<T>, timeoutMs = FRAME_JS_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('frame executeJavaScript timeout')), timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /** 遍历 WebContents 主帧及全部跨域 payments.google.com 子帧，提取纯文本与链接 */
 export async function collectBillingFrames(wc: WebContents): Promise<FrameTextSnapshot[]> {
   if (wc.isDestroyed()) return []
@@ -110,19 +126,21 @@ export async function collectBillingFrames(wc: WebContents): Promise<FrameTextSn
     if (!isTop && !isPaymentsEmbed) continue
 
     try {
-      const payload = (await frame.executeJavaScript(
-        `(() => {
-          const text = document.body ? (document.body.innerText || '') : '';
-          const links = [];
-          if (window === window.top) {
-            document.querySelectorAll('a[href]').forEach((a) => {
-              const h = a.getAttribute('href') || '';
-              if (h.includes('billing')) links.push(h);
-            });
-          }
-          return { text: text.slice(0, 12000), links: links.slice(0, 40) };
-        })()`,
-        true
+      const payload = (await runWithTimeout(
+        frame.executeJavaScript(
+          `(() => {
+            const text = document.body ? (document.body.innerText || '') : '';
+            const links = [];
+            if (window === window.top) {
+              document.querySelectorAll('a[href]').forEach((a) => {
+                const h = a.getAttribute('href') || '';
+                if (h.includes('billing')) links.push(h);
+              });
+            }
+            return { text: text.slice(0, 12000), links: links.slice(0, 40) };
+          })()`,
+          true
+        )
       )) as { text: string; links: string[] }
       results.push({
         url,
@@ -362,9 +380,11 @@ export async function extractCreditsFromWebContents(wc: WebContents): Promise<{
   // 1. 优先对 /credits 页直接读取 DOM <table> 表头列索引（状态 / 剩余金额 / 结束日期），100% 精准排除「已过期」行与「开始日期」
   if (!wc.isDestroyed() && hrefLower.includes('/credits')) {
     try {
-      const tableRows = (await wc.executeJavaScript(
-        `Array.from(document.querySelectorAll('tr')).map(tr => Array.from(tr.querySelectorAll('th,td')).map(td => (td.innerText || '').replace(/[\\u00A0\\u2009\\u202F\\s]+/g, ' ').trim()))`,
-        true
+      const tableRows = (await runWithTimeout(
+        wc.executeJavaScript(
+          `Array.from(document.querySelectorAll('tr')).map(tr => Array.from(tr.querySelectorAll('th,td')).map(td => (td.innerText || '').replace(/[\\u00A0\\u2009\\u202F\\s]+/g, ' ').trim()))`,
+          true
+        )
       )) as string[][]
 
       if (Array.isArray(tableRows) && tableRows.length >= 2) {

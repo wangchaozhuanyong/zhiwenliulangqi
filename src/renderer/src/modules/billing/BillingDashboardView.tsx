@@ -297,6 +297,12 @@ export default function BillingDashboardView(): React.JSX.Element {
           duration: 6
         })
       }
+    } catch (error) {
+      message.error({
+        key: msgKey,
+        content: `「${s.name}」读取失败：${error instanceof Error ? error.message : String(error)}`,
+        duration: 6
+      })
     } finally {
       setReadingIds((prev) => {
         const next = { ...prev }

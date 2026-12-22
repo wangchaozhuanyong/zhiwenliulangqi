@@ -100,7 +100,15 @@ export const aiStudioBillingProvider: BillingPageProvider = {
     }
 
     try {
-      const data = (await wc.executeJavaScript(AIS_DOM_SCRIPT, true)) as DomAisExtract
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const data = (await Promise.race([
+        wc.executeJavaScript(AIS_DOM_SCRIPT, true),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('AI Studio 页面脚本读取超时')), 8_000)
+        })
+      ]).finally(() => {
+        if (timer) clearTimeout(timer)
+      })) as DomAisExtract
       if (data.needLogin) {
         return {
           ok: false,
