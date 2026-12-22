@@ -15,6 +15,8 @@ import ProxyPickerModal from './proxy-pool/ProxyPickerModal'
 import BillingDashboardView from './billing/BillingDashboardView'
 import SchedulerView from './collector/SchedulerView'
 import SettingsView from './settings/SettingsView'
+import TwoFaDrawer from './twofa/TwoFaDrawer'
+import AddressDrawer from './address/AddressDrawer'
 import { useCloudDockStore } from './store'
 import './clouddock.css'
 
@@ -33,6 +35,8 @@ export default function CloudDockShell(): React.JSX.Element {
   const activeView = useCloudDockStore((s) => s.activeView)
   const overlayModalOpen = useCloudDockStore((s) => s.overlayModalOpen)
   const proxyPickerSessionId = useCloudDockStore((s) => s.proxyPickerSessionId)
+  const twoFaDrawerOpen = useCloudDockStore((s) => s.twoFaDrawerOpen)
+  const addressDrawerOpen = useCloudDockStore((s) => s.addressDrawerOpen)
   const settings = useCloudDockStore((s) => s.settings)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const proxies = useCloudDockStore((s) => s.proxies)
@@ -142,6 +146,8 @@ export default function CloudDockShell(): React.JSX.Element {
           {activeView === 'scheduler' && <SchedulerView />}
           {activeView === 'settings' && <SettingsView />}
         </main>
+        {twoFaDrawerOpen && <TwoFaDrawer />}
+        {addressDrawerOpen && <AddressDrawer />}
       </div>
 
       {/* 全局复用的智能代理选择器弹窗 */}

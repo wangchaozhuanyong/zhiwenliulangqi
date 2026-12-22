@@ -20,6 +20,8 @@ import {
   type ExchangeRatesSnapshot,
   type ProxyRecord,
   type QuickLinkItem,
+  type SavedAddressRecord,
+  type TwoFaRecord,
   type VtApiCredentialRecord
 } from '../../../shared/modules'
 
@@ -27,6 +29,10 @@ export const CLOUDDOCK_DB_VERSION = 1
 
 export interface StoredProxyRecord extends ProxyRecord {
   passwordEnc: string
+}
+
+export interface StoredTwoFaRecord extends TwoFaRecord {
+  secretEnc: string
 }
 
 export interface CloudDockDbSchema {
@@ -40,6 +46,10 @@ export interface CloudDockDbSchema {
   collectorConfig: CollectorConfig
   /** 各账号最近一次 Vertex API Key 非敏感交付元数据（严禁存储密钥明文） */
   vtApiRecords: Record<string, VtApiCredentialRecord>
+  /** 2FA 验证器条目（密钥统一经 safeStorage 加密存盘） */
+  twoFaEntries: StoredTwoFaRecord[]
+  /** 常用地址收藏库 */
+  savedAddresses: SavedAddressRecord[]
 }
 
 function normalizeExchangeRates(raw: Partial<ExchangeRatesSnapshot> | undefined): ExchangeRatesSnapshot {
@@ -73,7 +83,9 @@ function createEmptyDb(): CloudDockDbSchema {
     billingHistory: [],
     exchangeRates: normalizeExchangeRates(DEFAULT_EXCHANGE_RATES_SNAPSHOT),
     collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
-    vtApiRecords: {}
+    vtApiRecords: {},
+    twoFaEntries: [],
+    savedAddresses: []
   }
 }
 
@@ -214,7 +226,13 @@ export function createCloudDockStorage(): CloudDockStorage {
         vtApiRecords:
           parsed.vtApiRecords && typeof parsed.vtApiRecords === 'object'
             ? (parsed.vtApiRecords as Record<string, VtApiCredentialRecord>)
-            : {}
+            : {},
+        twoFaEntries: Array.isArray(parsed.twoFaEntries)
+          ? (parsed.twoFaEntries as StoredTwoFaRecord[])
+          : [],
+        savedAddresses: Array.isArray(parsed.savedAddresses)
+          ? (parsed.savedAddresses as SavedAddressRecord[])
+          : []
       }
     } catch (error) {
       const code = (error as { code?: string })?.code

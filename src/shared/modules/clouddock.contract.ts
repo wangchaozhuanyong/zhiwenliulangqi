@@ -2,6 +2,8 @@ import type { ProxyPoolItem } from './proxy-pool.contract'
 import type { CollectorConfig, CollectorRunState } from './collector.contract'
 import type { ExchangeRatesSnapshot } from './billing.contract'
 import type { VtApiCredentialRecord, VtApiTaskState } from './vt-api.contract'
+import type { TwoFaLiveItem } from './twofa.contract'
+import type { SavedAddressRecord } from './address.contract'
 
 // CloudDock 共享契约层（纯 TypeScript 类型与常量，零运行时依赖，主进程/Preload/渲染层共用）
 
@@ -199,6 +201,8 @@ export interface CloudDockBootstrapSnapshot {
   collectorState: CollectorRunState
   vtApiState?: VtApiTaskState | null
   vtApiRecords?: Record<string, VtApiCredentialRecord>
+  twoFaItems?: TwoFaLiveItem[]
+  savedAddresses?: SavedAddressRecord[]
 }
 
 export const CLOUDDOCK_CHANNELS = {

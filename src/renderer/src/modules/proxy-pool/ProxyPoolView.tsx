@@ -5,6 +5,7 @@ import { computeProxyPoolStats, type ProxyKind, type ProxyPoolProtocol } from '.
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
+import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
 const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   static_residential: { label: '静态住宅', cls: 'cd-badge-blue' },
@@ -289,17 +290,15 @@ export default function ProxyPoolView(): React.JSX.Element {
   return (
     <div className="cd-page">
       <div className="cd-page-head">
-        <div>
-          <h2>
-            <span>智能代理池中心</span>
-            <span className="cd-badge cd-badge-green">SOCKS5/HTTP 本地认证桥运行中</span>
-            <span className="cd-badge cd-badge-blue">支持千条池 · 单 IP 上限 1000</span>
-          </h2>
-          <p>
-            统一管理静态住宅、动态住宅与移动代理（流畅支持 1000+ 条代理池与分页检索）· 单 IP
-            限绑 1~1000 窗口 · 断连硬熔断 0 泄漏本机 IP
-          </p>
-        </div>
+        <h2>
+          <span>智能代理池中心</span>
+          <span className="cd-badge cd-badge-green">SOCKS5/HTTP 本地认证桥运行中</span>
+          <span className="cd-badge cd-badge-blue">支持千条池 · 单 IP 上限 1000</span>
+          <PageHeaderInfoButton
+            title="智能代理池说明"
+            description="统一管理静态住宅、动态住宅与移动代理（流畅支持 1000+ 条代理池与分页检索）· 单 IP 限绑 1~1000 窗口 · 断连硬熔断 0 泄漏本机 IP"
+          />
+        </h2>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {testingAll ? (
             <button

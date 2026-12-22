@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { App as AntdApp, Input, InputNumber, Slider, Switch } from 'antd'
 import { useAppearanceStore } from '../../stores/appearance'
 import { useCloudDockStore } from '../store'
+import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
 export default function SettingsView(): React.JSX.Element {
   const { message } = AntdApp.useApp()
@@ -49,10 +50,13 @@ export default function SettingsView(): React.JSX.Element {
   return (
     <div className="cd-page">
       <div className="cd-page-head">
-        <div>
-          <h2>系统与防关联设置</h2>
-          <p>支持自定义软件名称、数百账号 LRU 内存回收策略、代理默认限额与外置指纹内核路径</p>
-        </div>
+        <h2>
+          <span>系统与防关联设置</span>
+          <PageHeaderInfoButton
+            title="系统与防关联说明"
+            description="支持自定义软件名称、数百账号 LRU 内存回收策略、代理默认限额与外置指纹内核路径"
+          />
+        </h2>
       </div>
 
       <div className="cd-grid-2">

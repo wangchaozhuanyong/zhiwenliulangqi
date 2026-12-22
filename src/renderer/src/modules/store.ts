@@ -5,12 +5,16 @@ import {
   DEFAULT_COLLECTOR_CONFIG,
   DEFAULT_EXCHANGE_RATES_SNAPSHOT,
   type AccountMeta,
+  type AddressCountryOption,
+  type AddressProfileData,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
   type BatchImportAccountsPayload,
   type BatchImportAccountsResult,
   type BatchImportProxiesPayload,
   type BatchImportProxiesResult,
+  type BatchImportTwoFaPayload,
+  type BatchImportTwoFaResult,
   type BillingHistoryEntry,
   type BillingSnapshot,
   type BindProxyPayload,
@@ -21,24 +25,38 @@ import {
   type CollectorRunState,
   type CollectorStartPayload,
   type CollectorWebhookTestResult,
+  type CreateSavedAddressPayload,
+  type CreateTwoFaPayload,
   type ExchangeRatesSnapshot,
   type ExportBillingCsvResult,
+  type ExportTwoFaResult,
   type ExternalKernelCheckResult,
+  type FillAddressFieldResult,
+  type FillTwoFaResult,
+  type GenerateAddressPayload,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
   type LaunchExternalBrowserPayload,
   type LaunchExternalBrowserResult,
   type LruLifecycleSnapshot,
   type ManualUpsertBillingPayload,
+  type PreviewTwoFaPayload,
+  type PreviewTwoFaResult,
   type ProxyHealthStatus,
   type ProxyPoolItem,
   type ProxyProbeResult,
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
+  type SavedAddressActionResult,
+  type SavedAddressRecord,
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
+  type TwoFaActionResult,
+  type TwoFaLiveItem,
   type UpdateAccountMetaPayload,
   type UpdateProxyPayload,
+  type UpdateSavedAddressPayload,
+  type UpdateTwoFaPayload,
   type VtApiActionResult,
   type VtApiCredentialRecord,
   type VtApiRecordManualTestPayload,
@@ -52,6 +70,10 @@ interface CloudDockState {
   overlayModalOpen: boolean
   /** 全局智能代理选择弹窗当前绑定的目标窗口 sessionId（非空即弹出） */
   proxyPickerSessionId: string | null
+  /** 右侧停靠 2FA 验证器抽屉显隐状态 */
+  twoFaDrawerOpen: boolean
+  /** 右侧停靠多国地址生成器抽屉显隐状态（与 2FA 抽屉互斥切换） */
+  addressDrawerOpen: boolean
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
   proxies: ProxyPoolItem[]
@@ -62,11 +84,17 @@ interface CloudDockState {
   collectorState: CollectorRunState
   vtApiState: VtApiTaskState | null
   vtApiRecords: Record<string, VtApiCredentialRecord>
+  twoFaItems: TwoFaLiveItem[]
+  savedAddresses: SavedAddressRecord[]
   init: () => Promise<void>
   setActiveView: (view: CloudDockViewId) => void
   setOverlayModalOpen: (open: boolean) => void
   openProxyPicker: (sessionId: string) => void
   closeProxyPicker: () => void
+  setTwoFaDrawerOpen: (open: boolean) => void
+  toggleTwoFaDrawer: () => void
+  setAddressDrawerOpen: (open: boolean) => void
+  toggleAddressDrawer: () => void
   updateSettings: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
   updateAccountMeta: (payload: UpdateAccountMetaPayload) => Promise<AccountMeta>
   togglePin: (sessionId: string) => Promise<AccountMeta>
@@ -114,6 +142,23 @@ interface CloudDockState {
   dismissVtApi: () => Promise<VtApiActionResult>
   openVtApiKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
   recordVtApiManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
+  // Phase 7 Built-in 2FA Authenticator Actions
+  refreshTwoFa: () => Promise<TwoFaLiveItem[]>
+  previewTwoFa: (payload: PreviewTwoFaPayload) => Promise<PreviewTwoFaResult>
+  createTwoFa: (payload: CreateTwoFaPayload) => Promise<TwoFaActionResult>
+  updateTwoFa: (payload: UpdateTwoFaPayload) => Promise<TwoFaActionResult>
+  deleteTwoFa: (id: string) => Promise<TwoFaActionResult>
+  batchImportTwoFa: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
+  exportTwoFaUris: () => Promise<ExportTwoFaResult>
+  fillActiveTwoFa: (id: string) => Promise<FillTwoFaResult>
+  // Phase 8 Multi-Country Address Generator & Favorite Addresses Actions
+  listAddressCountries: () => Promise<AddressCountryOption[]>
+  generateAddress: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
+  refreshSavedAddresses: () => Promise<SavedAddressRecord[]>
+  createSavedAddress: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
+  updateSavedAddress: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
+  deleteSavedAddress: (id: string) => Promise<SavedAddressActionResult>
+  fillAddressText: (text: string) => Promise<FillAddressFieldResult>
 }
 
 let inited = false
@@ -127,12 +172,16 @@ let unsubCollectorState: (() => void) | null = null
 let unsubCollectorConfig: (() => void) | null = null
 let unsubVtApiState: (() => void) | null = null
 let unsubVtApiRecords: (() => void) | null = null
+let unsubTwoFa: (() => void) | null = null
+let unsubSavedAddresses: (() => void) | null = null
 
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
   activeView: 'workbench',
   overlayModalOpen: false,
   proxyPickerSessionId: null,
+  twoFaDrawerOpen: false,
+  addressDrawerOpen: false,
   settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
   accountMeta: {},
   proxies: [],
@@ -147,6 +196,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
   vtApiState: null,
   vtApiRecords: {},
+  twoFaItems: [],
+  savedAddresses: [],
   collectorState: {
     running: false,
     startedAt: null,
@@ -197,6 +248,12 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubVtApiRecords = window.api.cloudDock.vtApi.onRecordsChanged((vtApiRecords) => {
         set({ vtApiRecords })
       })
+      unsubTwoFa = window.api.cloudDock.twoFa.onChanged((twoFaItems) => {
+        set({ twoFaItems })
+      })
+      unsubSavedAddresses = window.api.cloudDock.address.onSavedChanged((savedAddresses) => {
+        set({ savedAddresses })
+      })
       const boot = await window.api.cloudDock.bootstrap()
       set({
         initialized: true,
@@ -209,7 +266,9 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
         collectorConfig: boot.collectorConfig,
         collectorState: boot.collectorState,
         vtApiState: boot.vtApiState ?? null,
-        vtApiRecords: boot.vtApiRecords ?? {}
+        vtApiRecords: boot.vtApiRecords ?? {},
+        twoFaItems: boot.twoFaItems ?? [],
+        savedAddresses: boot.savedAddresses ?? []
       })
     } catch (error) {
       inited = false
@@ -223,6 +282,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubCollectorConfig?.()
       unsubVtApiState?.()
       unsubVtApiRecords?.()
+      unsubTwoFa?.()
+      unsubSavedAddresses?.()
       console.error('[clouddock] 初始化失败:', error)
     }
   },
@@ -234,6 +295,30 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   openProxyPicker: (sessionId) => set({ proxyPickerSessionId: sessionId }),
 
   closeProxyPicker: () => set({ proxyPickerSessionId: null }),
+
+  setTwoFaDrawerOpen: (open) =>
+    set((state) => ({
+      twoFaDrawerOpen: open,
+      addressDrawerOpen: open ? false : state.addressDrawerOpen
+    })),
+
+  toggleTwoFaDrawer: () =>
+    set((state) => {
+      const next = !state.twoFaDrawerOpen
+      return { twoFaDrawerOpen: next, addressDrawerOpen: next ? false : state.addressDrawerOpen }
+    }),
+
+  setAddressDrawerOpen: (open) =>
+    set((state) => ({
+      addressDrawerOpen: open,
+      twoFaDrawerOpen: open ? false : state.twoFaDrawerOpen
+    })),
+
+  toggleAddressDrawer: () =>
+    set((state) => {
+      const next = !state.addressDrawerOpen
+      return { addressDrawerOpen: next, twoFaDrawerOpen: next ? false : state.twoFaDrawerOpen }
+    }),
 
   updateSettings: async (patch) => {
     const next = await window.api.cloudDock.settings.update(patch)
@@ -431,6 +516,84 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     const res = await window.api.cloudDock.vtApi.recordManualTest(payload)
     if (res.state !== undefined) set({ vtApiState: res.state })
     return res
+  },
+
+  refreshTwoFa: async () => {
+    const twoFaItems = await window.api.cloudDock.twoFa.list()
+    set({ twoFaItems })
+    return twoFaItems
+  },
+
+  previewTwoFa: async (payload) => {
+    return window.api.cloudDock.twoFa.preview(payload)
+  },
+
+  createTwoFa: async (payload) => {
+    const res = await window.api.cloudDock.twoFa.create(payload)
+    if (res.items) set({ twoFaItems: res.items })
+    return res
+  },
+
+  updateTwoFa: async (payload) => {
+    const res = await window.api.cloudDock.twoFa.update(payload)
+    if (res.items) set({ twoFaItems: res.items })
+    return res
+  },
+
+  deleteTwoFa: async (id) => {
+    const res = await window.api.cloudDock.twoFa.delete(id)
+    if (res.items) set({ twoFaItems: res.items })
+    return res
+  },
+
+  batchImportTwoFa: async (payload) => {
+    const res = await window.api.cloudDock.twoFa.batchImport(payload)
+    if (res.items) set({ twoFaItems: res.items })
+    return res
+  },
+
+  exportTwoFaUris: async () => {
+    return window.api.cloudDock.twoFa.exportUris()
+  },
+
+  fillActiveTwoFa: async (id) => {
+    return window.api.cloudDock.twoFa.fillActive(id)
+  },
+
+  listAddressCountries: async () => {
+    return window.api.cloudDock.address.listCountries()
+  },
+
+  generateAddress: async (payload) => {
+    return window.api.cloudDock.address.generate(payload)
+  },
+
+  refreshSavedAddresses: async () => {
+    const savedAddresses = await window.api.cloudDock.address.listSaved()
+    set({ savedAddresses })
+    return savedAddresses
+  },
+
+  createSavedAddress: async (payload) => {
+    const res = await window.api.cloudDock.address.createSaved(payload)
+    if (res.items) set({ savedAddresses: res.items })
+    return res
+  },
+
+  updateSavedAddress: async (payload) => {
+    const res = await window.api.cloudDock.address.updateSaved(payload)
+    if (res.items) set({ savedAddresses: res.items })
+    return res
+  },
+
+  deleteSavedAddress: async (id) => {
+    const res = await window.api.cloudDock.address.deleteSaved(id)
+    if (res.items) set({ savedAddresses: res.items })
+    return res
+  },
+
+  fillAddressText: async (text) => {
+    return window.api.cloudDock.address.fillText(text)
   }
 }))
 
@@ -446,6 +609,8 @@ if (import.meta.hot) {
     unsubCollectorConfig?.()
     unsubVtApiState?.()
     unsubVtApiRecords?.()
+    unsubTwoFa?.()
+    unsubSavedAddresses?.()
     inited = false
   })
 }

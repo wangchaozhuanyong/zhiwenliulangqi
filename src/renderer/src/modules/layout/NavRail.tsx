@@ -97,6 +97,10 @@ const TOP_NAV_ITEMS: NavItem[] = [
 export default function NavRail(): React.JSX.Element {
   const activeView = useCloudDockStore((s) => s.activeView)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
+  const twoFaDrawerOpen = useCloudDockStore((s) => s.twoFaDrawerOpen)
+  const toggleTwoFaDrawer = useCloudDockStore((s) => s.toggleTwoFaDrawer)
+  const addressDrawerOpen = useCloudDockStore((s) => s.addressDrawerOpen)
+  const toggleAddressDrawer = useCloudDockStore((s) => s.toggleAddressDrawer)
 
   return (
     <nav className="cd-rail" aria-label="主导航">
@@ -117,6 +121,51 @@ export default function NavRail(): React.JSX.Element {
       </div>
 
       <div className="cd-rail-group">
+        <button
+          type="button"
+          className={`cd-rail-btn ${addressDrawerOpen ? 'active' : ''}`}
+          title="多国地址生成器与常用地址库（美国免税州 / 英国 / 加拿大 / 日本等 12 国 · 一键复制填入）"
+          aria-pressed={addressDrawerOpen}
+          onClick={toggleAddressDrawer}
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+            <circle cx="12" cy="10" r="3" />
+          </svg>
+          <span>地址</span>
+        </button>
+        <button
+          type="button"
+          className={`cd-rail-btn ${twoFaDrawerOpen ? 'active' : ''}`}
+          title="2FA 动态验证码抽屉（离线钥匙串加密 · 一键复制与填入当前网页）"
+          aria-pressed={twoFaDrawerOpen}
+          onClick={toggleTwoFaDrawer}
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect width="14" height="10" x="5" y="11" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+            <circle cx="12" cy="16" r="1.2" fill="currentColor" stroke="none" />
+          </svg>
+          <span>2FA</span>
+        </button>
         <button
           type="button"
           className={`cd-rail-btn ${activeView === 'settings' ? 'active' : ''}`}

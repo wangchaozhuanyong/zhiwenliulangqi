@@ -1,0 +1,1155 @@
+// 右侧停靠式 2FA（RFC 6238 TOTP）验证器抽屉（极简高效版）
+// - 顶部支持直接粘贴密钥即时查码；添加/编辑仅需「2FA 密钥 + 备注」两项
+// - 每条卡片紧凑 2 行展示完整信息，单屏高密度展示；超过每页上限自动分页避免海量条目卡顿
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { App as AntdApp, Input, Select } from 'antd'
+import type { TwoFaAlgorithm, TwoFaLiveItem } from '../../../../shared/modules'
+import { useSessionsStore } from '../../stores/sessions'
+import { useCloudDockStore } from '../store'
+
+type FormMode = 'closed' | 'single' | 'batch'
+
+function fuzzyMatchText(haystack: string, query: string): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  const h = haystack.toLowerCase()
+  const tokens = q.split(/\s+/).filter(Boolean)
+  for (const tok of tokens) {
+    if (h.includes(tok)) continue
+    let ti = 0
+    for (let hi = 0; hi < h.length && ti < tok.length; hi += 1) {
+      if (h[hi] === tok[ti]) ti += 1
+    }
+    if (ti < tok.length) return false
+  }
+  return true
+}
+
+function formatOtpCode(code: string): string {
+  if (code.length === 6) return `${code.slice(0, 3)} ${code.slice(3)}`
+  if (code.length === 8) return `${code.slice(0, 4)} ${code.slice(4)}`
+  return code
+}
+
+/** 将历史/新条目统一归并成单行可读备注名（兼容已有 issuer / label / note 数据不丢字） */
+function getCardDisplayTitle(item: TwoFaLiveItem): string {
+  const parts: string[] = []
+  const pushUnique = (val: string): void => {
+    const clean = val.trim()
+    if (!clean || clean === '未分类' || clean === '批量导入' || clean === '未命名账号') return
+    if (!parts.includes(clean)) parts.push(clean)
+  }
+  pushUnique(item.note)
+  pushUnique(item.issuer)
+  pushUnique(item.label)
+  return parts.length > 0 ? parts.join(' · ') : '未命名 2FA'
+}
+
+function CountdownRing({
+  remainingMs,
+  periodMs
+}: {
+  remainingMs: number
+  periodMs: number
+}): React.JSX.Element {
+  const safePeriod = Math.max(1000, periodMs)
+  const clamped = Math.max(0, Math.min(safePeriod, remainingMs))
+  const sec = Math.max(1, Math.ceil(clamped / 1000))
+  const ratio = clamped / safePeriod
+  const radius = 9.5
+  const circumference = 2 * Math.PI * radius
+  const dashOffset = circumference * (1 - ratio)
+  const toneClass = sec <= 4 ? 'urgent' : sec <= 7 ? 'warn' : 'normal'
+
+  return (
+    <div className={`cd-twofa-ring compact ${toneClass}`} title={`距离下次刷新剩余 ${sec} 秒`}>
+      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+        <circle className="cd-twofa-ring-bg" cx="12" cy="12" r={radius} />
+        <circle
+          className="cd-twofa-ring-fg"
+          cx="12"
+          cy="12"
+          r={radius}
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          transform="rotate(-90 12 12)"
+        />
+      </svg>
+      <span className="cd-twofa-ring-num cd-num">{sec}</span>
+    </div>
+  )
+}
+
+export default function TwoFaDrawer(): React.JSX.Element {
+  const { message } = AntdApp.useApp()
+  const activeView = useCloudDockStore((s) => s.activeView)
+  const items = useCloudDockStore((s) => s.twoFaItems)
+  const setTwoFaDrawerOpen = useCloudDockStore((s) => s.setTwoFaDrawerOpen)
+  const refreshTwoFa = useCloudDockStore((s) => s.refreshTwoFa)
+  const previewTwoFa = useCloudDockStore((s) => s.previewTwoFa)
+  const createTwoFa = useCloudDockStore((s) => s.createTwoFa)
+  const updateTwoFa = useCloudDockStore((s) => s.updateTwoFa)
+  const deleteTwoFa = useCloudDockStore((s) => s.deleteTwoFa)
+  const batchImportTwoFa = useCloudDockStore((s) => s.batchImportTwoFa)
+  const exportTwoFaUris = useCloudDockStore((s) => s.exportTwoFaUris)
+  const fillActiveTwoFa = useCloudDockStore((s) => s.fillActiveTwoFa)
+  const fillAddressText = useCloudDockStore((s) => s.fillAddressText)
+  const accountMeta = useCloudDockStore((s) => s.accountMeta)
+
+  const sessions = useSessionsStore((s) => s.sessions)
+  const activeSessionId = useSessionsStore((s) => s.activeId)
+
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [search, setSearch] = useState('')
+  const [filterMode, setFilterMode] = useState<'all' | 'current' | 'pinned'>('all')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<20 | 50>(20)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
+
+  // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，支持可选写备注一键保存
+  const [instantInput, setInstantInput] = useState('')
+  const [instantNote, setInstantNote] = useState('')
+  const [instantResult, setInstantResult] = useState<{
+    sourceInput: string
+    ok: boolean
+    issuer: string
+    label: string
+    secretNormalized: string
+    digits: 6 | 8
+    period: number
+    algorithm: TwoFaAlgorithm
+    code: string
+    nextCode: string
+    windowEndMs: number
+    error?: string
+  } | null>(null)
+  const [savingInstant, setSavingInstant] = useState(false)
+  const refreshingInstantRef = useRef(false)
+
+  // 极简内联添加 / 编辑 / 批量导入表单（2FA 密钥 + 备注 + 可选模糊搜索绑定工作台）
+  const [formMode, setFormMode] = useState<FormMode>('closed')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [rawInput, setRawInput] = useState('')
+  const [remarkInput, setRemarkInput] = useState('')
+  const [bindSessionId, setBindSessionId] = useState<string | null>(null)
+  const [previewState, setPreviewState] = useState<{
+    sourceInput: string
+    ok: boolean
+    code: string
+    error?: string
+  } | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  const [batchText, setBatchText] = useState('')
+  const [importingBatch, setImportingBatch] = useState(false)
+
+  const refreshingRolloverRef = useRef(false)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const canFill = activeView === 'workbench' && Boolean(activeSessionId)
+  const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
+
+  const sessionOptions = useMemo(
+    () =>
+      sessions.map((s) => {
+        const meta = accountMeta[s.id]
+        const email = meta?.email?.trim() || ''
+        const suffix = s.id === activeSessionId ? '（当前窗口）' : ''
+        return {
+          value: s.id,
+          label: `${s.name}${suffix}`,
+          searchText: `${s.name} ${email} ${s.note ?? ''} ${meta?.preferredCountry ?? ''}`
+        }
+      }),
+    [sessions, accountMeta, activeSessionId]
+  )
+
+  useEffect(() => {
+    void refreshTwoFa()
+  }, [refreshTwoFa])
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now())
+    }, 250)
+    return () => clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    if (items.length === 0) return
+    const expired = items.some((item) => nowMs >= item.windowEndMs)
+    if (expired && !refreshingRolloverRef.current) {
+      refreshingRolloverRef.current = true
+      void refreshTwoFa().finally(() => {
+        refreshingRolloverRef.current = false
+      })
+    }
+  }, [items, nowMs, refreshTwoFa])
+
+  // 顶部即时查码解析与自动跨周期续期
+  useEffect(() => {
+    const trimmed = instantInput.trim()
+    if (!trimmed) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      void previewTwoFa({ rawInput: trimmed }).then((res) => {
+        if (cancelled) return
+        setInstantResult({ sourceInput: trimmed, ...res })
+      })
+    }, 80)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [instantInput, previewTwoFa])
+
+  const activeInstant =
+    instantInput.trim() && instantResult?.sourceInput === instantInput.trim() ? instantResult : null
+
+  useEffect(() => {
+    if (!activeInstant?.ok) return
+    if (nowMs >= activeInstant.windowEndMs && !refreshingInstantRef.current) {
+      refreshingInstantRef.current = true
+      const trimmed = activeInstant.sourceInput
+      void previewTwoFa({ rawInput: trimmed })
+        .then((res) => {
+          setInstantResult((prev) =>
+            prev?.sourceInput === trimmed ? { sourceInput: trimmed, ...res } : prev
+          )
+        })
+        .finally(() => {
+          refreshingInstantRef.current = false
+        })
+    }
+  }, [activeInstant, nowMs, previewTwoFa])
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+    }
+  }, [])
+
+  // Esc：先关闭表单，再关闭抽屉
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (formMode !== 'closed') {
+        setFormMode('closed')
+        setEditingId(null)
+      } else {
+        setTwoFaDrawerOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [formMode, setTwoFaDrawerOpen])
+
+  // 添加表单实时校验码预览
+  useEffect(() => {
+    if (formMode !== 'single') return
+    const trimmed = rawInput.trim()
+    if (!trimmed) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      void previewTwoFa({ rawInput: trimmed }).then((res) => {
+        if (cancelled) return
+        if (res.ok) {
+          setPreviewState({ sourceInput: trimmed, ok: true, code: res.code })
+          if (/^otpauth:\/\//i.test(trimmed) && !remarkInput.trim()) {
+            const autoName = [
+              res.issuer && res.issuer !== '未分类' ? res.issuer : '',
+              res.label && res.label !== res.issuer ? res.label : ''
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            if (autoName) setRemarkInput(autoName)
+          }
+        } else {
+          setPreviewState({ sourceInput: trimmed, ok: false, code: '', error: res.error })
+        }
+      })
+    }, 120)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [formMode, rawInput, remarkInput, previewTwoFa])
+
+  const activePreview =
+    rawInput.trim() && previewState?.sourceInput === rawInput.trim() ? previewState : null
+
+  const resetSingleForm = useCallback((): void => {
+    setEditingId(null)
+    setRawInput('')
+    setRemarkInput('')
+    setBindSessionId(null)
+    setPreviewState(null)
+  }, [])
+
+  const openAddSingle = (): void => {
+    resetSingleForm()
+    setFormMode('single')
+  }
+
+  const openAddBatch = (): void => {
+    setEditingId(null)
+    setBatchText('')
+    setFormMode('batch')
+  }
+
+  const openEditItem = (item: TwoFaLiveItem): void => {
+    setEditingId(item.id)
+    setRawInput('')
+    setRemarkInput(getCardDisplayTitle(item))
+    setBindSessionId(item.sessionId)
+    setPreviewState(null)
+    setFormMode('single')
+  }
+
+  const handlePasteInstant = async (): Promise<void> => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim()
+      if (!text) {
+        message.info('剪贴板为空，请先复制 2FA 密钥或 otpauth:// 链接')
+        return
+      }
+      setInstantInput(text)
+    } catch {
+      message.warning('无法自动读取剪贴板，请直接按 ⌘V / Ctrl+V 粘贴到输入框')
+    }
+  }
+
+  const getInstantDisplayOtp = (): { code: string; remainingMs: number } | null => {
+    if (!activeInstant?.ok) return null
+    const periodMs = activeInstant.period * 1000
+    if (nowMs >= activeInstant.windowEndMs) {
+      return {
+        code: activeInstant.nextCode,
+        remainingMs: Math.max(0, activeInstant.windowEndMs + periodMs - nowMs)
+      }
+    }
+    return {
+      code: activeInstant.code,
+      remainingMs: Math.max(0, activeInstant.windowEndMs - nowMs)
+    }
+  }
+
+  const flashCopied = (id: string): void => {
+    setCopiedId(id)
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = setTimeout(() => setCopiedId(null), 1400)
+  }
+
+  const handleCopyInstantCode = async (): Promise<void> => {
+    const otp = getInstantDisplayOtp()
+    if (!otp) return
+    try {
+      await navigator.clipboard.writeText(otp.code)
+      flashCopied('__instant__')
+    } catch {
+      message.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
+  const handleFillInstantCode = async (): Promise<void> => {
+    const otp = getInstantDisplayOtp()
+    if (!otp) return
+    const res = await fillAddressText(otp.code)
+    if (!res.ok) {
+      message.error(res.error || '填入失败')
+      return
+    }
+    flashCopied('__instant__')
+    if (res.inserted) {
+      message.success(`已填入并复制验证码 ${formatOtpCode(otp.code)}`)
+    } else {
+      message.info(`已复制验证码 ${formatOtpCode(otp.code)}（请先点中网页输入框即可自动填入）`)
+    }
+  }
+
+  const handleSaveInstantToVault = async (): Promise<void> => {
+    if (!activeInstant?.ok) return
+    setSavingInstant(true)
+    try {
+      const customRemark = instantNote.trim()
+      const fallbackLabel =
+        customRemark ||
+        (activeInstant.label && activeInstant.label !== '未命名账号'
+          ? activeInstant.label
+          : `密钥 ${activeInstant.secretNormalized.slice(0, 4)}…${activeInstant.secretNormalized.slice(-4)}`)
+      const res = await createTwoFa({
+        rawInput: activeInstant.sourceInput,
+        issuer: customRemark ? '未分类' : activeInstant.issuer || '未分类',
+        label: fallbackLabel,
+        note: '',
+        digits: activeInstant.digits,
+        period: activeInstant.period,
+        algorithm: activeInstant.algorithm
+      })
+      if (!res.ok) {
+        message.error(res.error || '保存失败')
+        return
+      }
+      message.success('已加密保存到下方 2FA 列表')
+      setInstantInput('')
+      setInstantNote('')
+      setPage(1)
+    } finally {
+      setSavingInstant(false)
+    }
+  }
+
+  const getDisplayOtp = (item: TwoFaLiveItem): { code: string; remainingMs: number } => {
+    const periodMs = item.period * 1000
+    if (nowMs >= item.windowEndMs) {
+      return {
+        code: item.nextCode,
+        remainingMs: Math.max(0, item.windowEndMs + periodMs - nowMs)
+      }
+    }
+    return {
+      code: item.code,
+      remainingMs: Math.max(0, item.windowEndMs - nowMs)
+    }
+  }
+
+  const handleCopyCode = async (item: TwoFaLiveItem): Promise<void> => {
+    const { code } = getDisplayOtp(item)
+    try {
+      await navigator.clipboard.writeText(code)
+      flashCopied(item.id)
+    } catch {
+      message.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
+  const handleFillActive = async (item: TwoFaLiveItem): Promise<void> => {
+    const res = await fillActiveTwoFa(item.id)
+    if (!res.ok) {
+      message.error(res.error || '填入失败')
+      return
+    }
+    flashCopied(item.id)
+    if (res.inserted) {
+      message.success(`已填入并复制验证码 ${formatOtpCode(res.code || '')}`)
+    } else {
+      message.info(
+        `已复制验证码 ${formatOtpCode(res.code || '')}（请先点中网页输入框即可自动填入）`
+      )
+    }
+  }
+
+  const handleSubmitSingle = async (): Promise<void> => {
+    const cleanRemark = remarkInput.trim()
+    setSaving(true)
+    try {
+      if (editingId) {
+        const res = await updateTwoFa({
+          id: editingId,
+          issuer: '未分类',
+          label: cleanRemark || '未命名 2FA',
+          note: '',
+          sessionId: bindSessionId,
+          secret: rawInput.trim() || undefined
+        })
+        if (!res.ok) {
+          message.error(res.error || '保存修改失败')
+          return
+        }
+        message.success('2FA 条目已更新')
+        setFormMode('closed')
+        setEditingId(null)
+        return
+      }
+
+      const res = await createTwoFa({
+        rawInput: rawInput.trim(),
+        issuer: cleanRemark ? '未分类' : undefined,
+        label: cleanRemark || undefined,
+        note: '',
+        sessionId: bindSessionId
+      })
+      if (!res.ok) {
+        message.error(res.error || '添加失败')
+        return
+      }
+      message.success('已加密保存 2FA')
+      setFormMode('closed')
+      setPage(1)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSubmitBatch = async (): Promise<void> => {
+    if (!batchText.trim()) {
+      message.warning('请先粘贴密钥或 otpauth:// 链接')
+      return
+    }
+    setImportingBatch(true)
+    try {
+      const res = await batchImportTwoFa({ rawText: batchText })
+      if (!res.ok) {
+        message.error(res.error || '批量导入失败')
+        return
+      }
+      const parts = [`成功导入 ${res.importedCount} 条`]
+      if (res.duplicateCount > 0) parts.push(`跳过重复 ${res.duplicateCount} 条`)
+      if (res.failedLines.length > 0) parts.push(`无法识别 ${res.failedLines.length} 行`)
+      message.success(parts.join(' · '))
+      setFormMode('closed')
+      setBatchText('')
+      setPage(1)
+    } finally {
+      setImportingBatch(false)
+    }
+  }
+
+  const handleTogglePin = async (item: TwoFaLiveItem): Promise<void> => {
+    await updateTwoFa({ id: item.id, pinned: !item.pinned })
+  }
+
+  const handleConfirmDelete = async (id: string): Promise<void> => {
+    const res = await deleteTwoFa(id)
+    setConfirmDeleteId(null)
+    if (res.ok) {
+      message.success('已删除该 2FA 条目')
+    } else {
+      message.error(res.error || '删除失败')
+    }
+  }
+
+  const handleExportBackup = async (): Promise<void> => {
+    setExporting(true)
+    try {
+      const res = await exportTwoFaUris()
+      if (res.canceled) return
+      if (res.ok) {
+        message.success(`已导出 ${res.count} 条标准 otpauth:// 备份`)
+      } else {
+        message.warning(res.error || '导出失败')
+      }
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const currentWindowCount = useMemo(
+    () => (activeSessionId ? items.filter((x) => x.sessionId === activeSessionId).length : 0),
+    [items, activeSessionId]
+  )
+  const pinnedCount = useMemo(() => items.filter((x) => x.pinned).length, [items])
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim()
+    const list = items.filter((item) => {
+      if (filterMode === 'current' && (!activeSessionId || item.sessionId !== activeSessionId)) {
+        return false
+      }
+      if (filterMode === 'pinned' && !item.pinned) return false
+      if (!q) return true
+      const sessName = item.sessionId ? (sessionNameMap.get(item.sessionId) ?? '') : ''
+      const hay = `${getCardDisplayTitle(item)} ${item.issuer} ${item.label} ${item.note} ${sessName}`
+      return fuzzyMatchText(hay, q)
+    })
+    return [...list].sort((a, b) => {
+      const aCur = Boolean(activeSessionId && a.sessionId === activeSessionId)
+      const bCur = Boolean(activeSessionId && b.sessionId === activeSessionId)
+      if (aCur !== bCur) return aCur ? -1 : 1
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      return b.createdAt - a.createdAt
+    })
+  }, [items, search, filterMode, activeSessionId, sessionNameMap])
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+
+  const filterKey = `${search}\0${filterMode}\0${pageSize}`
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey)
+    setPage(1)
+  }
+
+  const pagedItems = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return filteredItems.slice(start, start + pageSize)
+  }, [filteredItems, safePage, pageSize])
+
+  return (
+    <aside className="cd-twofa-drawer" aria-label="2FA 动态验证码抽屉">
+      {/* 顶部栏 */}
+      <div className="cd-twofa-head">
+        <div className="cd-twofa-head-title">
+          <span className="cd-twofa-head-icon" aria-hidden="true">
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect width="14" height="10" x="5" y="11" rx="2" />
+              <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              <circle cx="12" cy="16" r="1.2" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <span className="cd-twofa-title-text">2FA 验证器</span>
+          <span className="cd-badge cd-badge-blue cd-num">{items.length}</span>
+        </div>
+
+        <div className="cd-twofa-head-actions">
+          <button
+            type="button"
+            className={`cd-btn ${formMode !== 'closed' ? 'cd-btn-soft' : 'cd-btn-primary'}`}
+            style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+            onClick={() => {
+              if (formMode !== 'closed') {
+                setFormMode('closed')
+                setEditingId(null)
+              } else {
+                openAddSingle()
+              }
+            }}
+          >
+            {formMode !== 'closed' ? '← 返回' : '+ 添加'}
+          </button>
+          <button
+            type="button"
+            className="cd-twofa-close-btn"
+            aria-label="关闭 2FA 抽屉"
+            title="关闭抽屉 (Esc)"
+            onClick={() => setTwoFaDrawerOpen(false)}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4 4l8 8M12 4l-8 8"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {/* 顶部即时查码区：打开抽屉直接粘贴即可查码，无需先添加 */}
+      {formMode === 'closed' && (
+        <div className="cd-twofa-instant">
+          <div className="cd-twofa-instant-row">
+            <Input
+              size="small"
+              allowClear
+              value={instantInput}
+              onChange={(e) => setInstantInput(e.target.value)}
+              placeholder="直接粘贴 2FA 密钥或 otpauth:// 即时查码..."
+              style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+            />
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 24, padding: '0 8px', fontSize: 11, flexShrink: 0 }}
+              title="从剪贴板一键粘贴密钥并查询验证码"
+              onClick={() => void handlePasteInstant()}
+            >
+              粘贴
+            </button>
+          </div>
+
+          {activeInstant &&
+            activeInstant.ok &&
+            (() => {
+              const otp = getInstantDisplayOtp()
+              if (!otp) return null
+              const isInstantCopied = copiedId === '__instant__'
+              return (
+                <div className="cd-twofa-instant-result">
+                  <div className="cd-twofa-code-row">
+                    <button
+                      type="button"
+                      className={`cd-twofa-code-btn compact cd-mono ${isInstantCopied ? 'copied' : ''}`}
+                      title="点击复制验证码"
+                      onClick={() => void handleCopyInstantCode()}
+                    >
+                      {formatOtpCode(otp.code)}
+                    </button>
+                    <div className="cd-twofa-code-right">
+                      <CountdownRing
+                        remainingMs={otp.remainingMs}
+                        periodMs={activeInstant.period * 1000}
+                      />
+                      <button
+                        type="button"
+                        className={`cd-twofa-act-btn compact ${isInstantCopied ? 'copied' : ''}`}
+                        onClick={() => void handleCopyInstantCode()}
+                      >
+                        {isInstantCopied ? '✓ 已复制' : '复制'}
+                      </button>
+                      {canFill && (
+                        <button
+                          type="button"
+                          className="cd-twofa-act-btn compact primary"
+                          title="直接填入当前网页焦点输入框并复制"
+                          onClick={() => void handleFillInstantCode()}
+                        >
+                          填入
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="cd-twofa-instant-save-row">
+                    <Input
+                      size="small"
+                      maxLength={80}
+                      value={instantNote}
+                      onChange={(e) => setInstantNote(e.target.value)}
+                      onPressEnter={() => void handleSaveInstantToVault()}
+                      placeholder="写个备注即可保存（可选）..."
+                    />
+                    <button
+                      type="button"
+                      className="cd-twofa-instant-save"
+                      disabled={savingInstant}
+                      onClick={() => void handleSaveInstantToVault()}
+                    >
+                      {savingInstant ? '保存中...' : '★ 存到列表'}
+                    </button>
+                  </div>
+                </div>
+              )
+            })()}
+
+          {activeInstant && !activeInstant.ok && (
+            <div className="cd-twofa-preview err" style={{ marginTop: 6 }}>
+              <span>{activeInstant.error}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 极简内联添加 / 编辑 / 批量导入面板（2FA 密钥 + 备注 + 可选模糊搜索绑定工作台） */}
+      {formMode !== 'closed' && (
+        <div className="cd-twofa-form">
+          {editingId ? (
+            <div className="cd-addr-editor-head">
+              <strong>编辑 2FA</strong>
+              <button
+                type="button"
+                className="cd-addr-mini-btn"
+                onClick={() => {
+                  setFormMode('closed')
+                  setEditingId(null)
+                }}
+              >
+                ← 返回列表
+              </button>
+            </div>
+          ) : (
+            <div className="cd-twofa-mode-tabs">
+              <button
+                type="button"
+                className={`cd-twofa-mode-tab ${formMode === 'single' ? 'active' : ''}`}
+                onClick={() => setFormMode('single')}
+              >
+                单个添加
+              </button>
+              <button
+                type="button"
+                className={`cd-twofa-mode-tab ${formMode === 'batch' ? 'active' : ''}`}
+                onClick={() => setFormMode('batch')}
+              >
+                批量导入
+              </button>
+            </div>
+          )}
+
+          {formMode === 'single' ? (
+            <div className="cd-twofa-form-body">
+              <div className="cd-twofa-field">
+                <label>{editingId ? '2FA 密钥（留空则保持原密钥不变）' : '2FA 密钥 *'}</label>
+                <Input
+                  size="small"
+                  value={rawInput}
+                  onChange={(e) => setRawInput(e.target.value)}
+                  placeholder={
+                    editingId
+                      ? '留空不变，或粘贴新 Base32 / otpauth://...'
+                      : '粘贴 Base32 密钥或 otpauth:// 链接'
+                  }
+                  style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+                />
+                {activePreview && (
+                  <div className={`cd-twofa-preview ${activePreview.ok ? 'ok' : 'err'}`}>
+                    {activePreview.ok ? (
+                      <>
+                        <span>实时验证码</span>
+                        <strong className="cd-mono">{formatOtpCode(activePreview.code)}</strong>
+                      </>
+                    ) : (
+                      <span>{activePreview.error}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="cd-twofa-field">
+                <label>备注</label>
+                <Input
+                  size="small"
+                  maxLength={80}
+                  value={remarkInput}
+                  onChange={(e) => setRemarkInput(e.target.value)}
+                  onPressEnter={() => {
+                    if (!saving && (editingId || rawInput.trim())) {
+                      void handleSubmitSingle()
+                    }
+                  }}
+                  placeholder="如：谷歌主号 / 英国 GCP / 邮箱名..."
+                />
+              </div>
+
+              <div className="cd-twofa-field">
+                <label>绑定工作台（可选 · 支持模糊搜索）</label>
+                <Select
+                  size="small"
+                  allowClear
+                  showSearch
+                  style={{ width: '100%' }}
+                  value={bindSessionId ?? undefined}
+                  onChange={(val) => setBindSessionId(val ?? null)}
+                  placeholder="输入关键词模糊搜索窗口名、邮箱或备注..."
+                  options={sessionOptions}
+                  filterOption={(input, option) =>
+                    fuzzyMatchText(String(option?.searchText ?? option?.label ?? ''), input)
+                  }
+                  getPopupContainer={(trigger) =>
+                    (trigger.closest('.cd-root') as HTMLElement | null) ?? document.body
+                  }
+                />
+              </div>
+
+              <div className="cd-twofa-form-foot">
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 26 }}
+                  onClick={() => {
+                    setFormMode('closed')
+                    setEditingId(null)
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 26, padding: '0 14px' }}
+                  disabled={saving || (!editingId && !rawInput.trim())}
+                  onClick={() => void handleSubmitSingle()}
+                >
+                  {saving ? '保存中...' : editingId ? '保存修改' : '保存'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="cd-twofa-form-body">
+              <div className="cd-twofa-field">
+                <label>每行一条（备注|密钥、备注 密钥、纯密钥或 otpauth://）</label>
+                <Input.TextArea
+                  rows={5}
+                  value={batchText}
+                  onChange={(e) => setBatchText(e.target.value)}
+                  placeholder={
+                    '谷歌主号|JBSWY3DPEHPK3PXP\n英国GCP NB2W45DFOIZA====\notpauth://totp/GitHub:bob?secret=JBSWY3DPEHPK3PXP'
+                  }
+                  style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+                />
+              </div>
+
+              <div className="cd-twofa-form-foot">
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 26 }}
+                  onClick={() => setFormMode('closed')}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 26, padding: '0 14px' }}
+                  disabled={importingBatch || !batchText.trim()}
+                  onClick={() => void handleSubmitBatch()}
+                >
+                  {importingBatch ? '导入中...' : '批量导入'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 搜索条（仅在已有条目时显示，紧凑单行） */}
+      {items.length > 0 && (
+        <div className="cd-twofa-toolbar compact">
+          <div className="cd-twofa-search-row">
+            <Input
+              size="small"
+              allowClear
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="模糊搜索 2FA 备注或绑定窗口..."
+            />
+            {currentWindowCount > 0 && (
+              <button
+                type="button"
+                className={`cd-twofa-filter-pill ${filterMode === 'current' ? 'active' : ''}`}
+                style={{ height: 24, flexShrink: 0 }}
+                title="仅查看绑定到当前工作台窗口的 2FA"
+                onClick={() => setFilterMode((m) => (m === 'current' ? 'all' : 'current'))}
+              >
+                当前 ({currentWindowCount})
+              </button>
+            )}
+            {pinnedCount > 0 && (
+              <button
+                type="button"
+                className={`cd-twofa-filter-pill ${filterMode === 'pinned' ? 'active' : ''}`}
+                style={{ height: 24, flexShrink: 0 }}
+                title="仅查看置顶"
+                onClick={() => setFilterMode((m) => (m === 'pinned' ? 'all' : 'pinned'))}
+              >
+                ★ {pinnedCount}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 紧凑两行卡片列表 */}
+      <div className="cd-twofa-list compact">
+        {items.length === 0 ? (
+          <div className="cd-twofa-empty compact">
+            <div className="cd-twofa-empty-title">暂无已保存的 2FA</div>
+            <p className="cd-twofa-empty-desc">
+              可在上方直接粘贴密钥即时查码，或点击添加保存常用密钥。
+            </p>
+            <div className="cd-twofa-empty-actions">
+              <button
+                type="button"
+                className="cd-btn cd-btn-primary"
+                style={{ height: 28, padding: '0 12px' }}
+                onClick={openAddSingle}
+              >
+                + 添加密钥
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 28, padding: '0 10px' }}
+                onClick={openAddBatch}
+              >
+                批量导入
+              </button>
+            </div>
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="cd-twofa-empty compact">
+            <div className="cd-twofa-empty-title">未匹配到对应 2FA</div>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 24, marginTop: 8 }}
+              onClick={() => {
+                setSearch('')
+                setFilterMode('all')
+              }}
+            >
+              重置搜索
+            </button>
+          </div>
+        ) : (
+          pagedItems.map((item) => {
+            const { code, remainingMs } = getDisplayOtp(item)
+            const displayTitle = getCardDisplayTitle(item)
+            const isCurrentBound = Boolean(activeSessionId && item.sessionId === activeSessionId)
+            const boundSessionName = item.sessionId ? sessionNameMap.get(item.sessionId) : null
+            const isCopied = copiedId === item.id
+            const isConfirmingDel = confirmDeleteId === item.id
+
+            return (
+              <div
+                key={item.id}
+                className={`cd-twofa-card compact ${isCurrentBound ? 'is-current' : ''} ${item.pinned ? 'is-pinned' : ''}`}
+              >
+                {/* 第一行：完整备注 + 可选绑定标签 + 操作按钮 */}
+                <div className="cd-twofa-row-top">
+                  <div className="cd-twofa-title-wrap">
+                    <span className="cd-twofa-remark" title={displayTitle}>
+                      {displayTitle}
+                    </span>
+                    {isCurrentBound && <span className="cd-badge cd-badge-green">当前</span>}
+                    {!isCurrentBound && boundSessionName && (
+                      <span
+                        className="cd-twofa-bound-tag"
+                        title={`绑定工作台：${boundSessionName}`}
+                      >
+                        {boundSessionName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="cd-twofa-card-tools">
+                    <button
+                      type="button"
+                      className={`cd-twofa-icon-btn ${item.pinned ? 'active' : ''}`}
+                      title={item.pinned ? '取消置顶' : '置顶'}
+                      onClick={() => void handleTogglePin(item)}
+                    >
+                      ★
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-twofa-icon-btn"
+                      title="编辑备注或密钥"
+                      onClick={() => openEditItem(item)}
+                    >
+                      ✎
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-twofa-icon-btn danger"
+                      title="删除"
+                      onClick={() =>
+                        setConfirmDeleteId((cur) => (cur === item.id ? null : item.id))
+                      }
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+
+                {/* 第二行：验证码 + 倒计时 + 复制/填入（或删除确认） */}
+                {isConfirmingDel ? (
+                  <div className="cd-twofa-delete-bar">
+                    <span>确认删除？不可恢复</span>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      <button
+                        type="button"
+                        className="cd-btn"
+                        style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="cd-btn"
+                        style={{
+                          height: 22,
+                          padding: '0 7px',
+                          fontSize: 10.5,
+                          background: 'var(--cd-red-soft)',
+                          borderColor: 'var(--cd-red)',
+                          color: 'var(--cd-red)'
+                        }}
+                        onClick={() => void handleConfirmDelete(item.id)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="cd-twofa-code-row">
+                    <button
+                      type="button"
+                      className={`cd-twofa-code-btn compact cd-mono ${isCopied ? 'copied' : ''}`}
+                      title="点击复制验证码"
+                      onClick={() => void handleCopyCode(item)}
+                    >
+                      {formatOtpCode(code)}
+                    </button>
+
+                    <div className="cd-twofa-code-right">
+                      <CountdownRing remainingMs={remainingMs} periodMs={item.period * 1000} />
+                      <button
+                        type="button"
+                        className={`cd-twofa-act-btn compact ${isCopied ? 'copied' : ''}`}
+                        onClick={() => void handleCopyCode(item)}
+                      >
+                        {isCopied ? '✓ 已复制' : '复制'}
+                      </button>
+                      {canFill && (
+                        <button
+                          type="button"
+                          className="cd-twofa-act-btn compact primary"
+                          title="直接填入当前网页焦点输入框并复制"
+                          onClick={() => void handleFillActive(item)}
+                        >
+                          填入
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })
+        )}
+      </div>
+
+      {/* 紧凑自动分页条：仅当条目超过单页上限时出现，防止百千条卡顿 */}
+      {filteredItems.length > 20 && (
+        <div className="cd-twofa-pager">
+          <span className="cd-twofa-pager-info cd-num">
+            共 {filteredItems.length} 条 · {safePage}/{totalPages} 页
+          </span>
+          <div className="cd-twofa-pager-acts">
+            <button
+              type="button"
+              className="cd-twofa-pager-btn"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              ‹ 上页
+            </button>
+            <button
+              type="button"
+              className="cd-twofa-pager-btn"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
+              下页 ›
+            </button>
+            <button
+              type="button"
+              className="cd-twofa-pager-btn"
+              title="切换每页显示条数（20 / 50）"
+              onClick={() => setPageSize((s) => (s === 20 ? 50 : 20))}
+            >
+              {pageSize}/页
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 底部栏 */}
+      <div className="cd-twofa-foot">
+        <span className="cd-twofa-foot-info">MIT otpauth · 钥匙串加密</span>
+        <button
+          type="button"
+          className="cd-twofa-foot-btn"
+          disabled={exporting || items.length === 0}
+          onClick={() => void handleExportBackup()}
+          title="导出标准 otpauth:// 文本备份"
+        >
+          {exporting ? '导出中...' : '导出备份'}
+        </button>
+      </div>
+    </aside>
+  )
+}

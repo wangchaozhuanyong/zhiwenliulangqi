@@ -13,6 +13,8 @@ import { createAntiLeakModule } from './anti-leak'
 import { createBillingLedgerModule } from './billing'
 import { createCollectorModule } from './collector'
 import { createVtApiModule } from './vt-api'
+import { createTwoFaModule } from './twofa'
+import { createAddressModule } from './address'
 import { attachBrowserContextMenuHook } from './context-menu'
 
 export interface CloudDockMainRuntime {
@@ -118,6 +120,18 @@ export async function registerCloudDockModules(deps: {
   })
   vtApiRef = vtApi
 
+  const twoFa = createTwoFaModule({
+    storage,
+    getMainWindow: deps.getMainWindow,
+    getActiveWebContents: () => deps.registry.getActiveWebContents()
+  })
+
+  const address = createAddressModule({
+    storage,
+    getMainWindow: deps.getMainWindow,
+    getActiveWebContents: () => deps.registry.getActiveWebContents()
+  })
+
   settings.registerIpc()
   accounts.registerIpc()
   lru.registerIpc()
@@ -126,6 +140,8 @@ export async function registerCloudDockModules(deps: {
   billing.registerIpc()
   collector.registerIpc()
   vtApi.registerIpc()
+  twoFa.registerIpc()
+  address.registerIpc()
   await collector.initScheduler()
 
   ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (): Promise<CloudDockBootstrapSnapshot> => {
@@ -141,7 +157,9 @@ export async function registerCloudDockModules(deps: {
       collectorConfig: { ...db.collectorConfig },
       collectorState: collector.getState(),
       vtApiState: vtApi.getState(),
-      vtApiRecords: { ...db.vtApiRecords }
+      vtApiRecords: { ...db.vtApiRecords },
+      twoFaItems: twoFa.listLive(),
+      savedAddresses: address.listSaved()
     }
   })
 
@@ -167,6 +185,8 @@ export async function registerCloudDockModules(deps: {
     onSessionsDeleted: (ids: string[]) => {
       for (const id of ids) proxyBridge.disposeSession(id)
       vtApi.onSessionsDeleted(ids)
+      void twoFa.onSessionsDeleted(ids)
+      void address.onSessionsDeleted(ids)
       // 删除账号窗口后立即释放其代理占用并向顶栏与代理池广播最新空位计数
       void accounts.removeMeta(ids).then(() => proxyPool.refreshAndBroadcast())
     },

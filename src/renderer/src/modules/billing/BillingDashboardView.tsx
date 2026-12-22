@@ -15,6 +15,7 @@ import type { StoredSession } from '../../../../shared/sessions'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
+import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '未采集'
@@ -312,15 +313,14 @@ export default function BillingDashboardView(): React.JSX.Element {
   return (
     <div className="cd-page">
       <div className="cd-page-head">
-        <div>
-          <h2>
-            <span>双平台财务对账大盘</span>
-            <span className="cd-badge cd-badge-green">24 币种双轨 · 统一折算 USD</span>
-          </h2>
-          <p>
-            明细忠实保留原币种（含马币 RM/MYR、新币、港币、日元等），顶部总计、净额与预警按汇率统一折算为美元 (USD)
-          </p>
-        </div>
+        <h2>
+          <span>双平台财务对账大盘</span>
+          <span className="cd-badge cd-badge-green">24 币种双轨 · 统一折算 USD</span>
+          <PageHeaderInfoButton
+            title="财务对账大盘说明"
+            description="明细忠实保留原币种（含马币 RM/MYR、新币、港币、日元等），顶部总计、净额与预警按汇率统一折算为美元 (USD)"
+          />
+        </h2>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"

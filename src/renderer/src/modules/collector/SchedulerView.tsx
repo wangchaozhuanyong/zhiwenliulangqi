@@ -5,6 +5,7 @@ import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../../shared
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
+import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
 function fmtLogTime(ts: number): string {
   const d = new Date(ts)
@@ -116,18 +117,16 @@ export default function SchedulerView(): React.JSX.Element {
   return (
     <div className="cd-page">
       <div className="cd-page-head">
-        <div>
-          <h2>
-            <span>自动定时账单采集调度中心</span>
-            <span className={`cd-badge ${runState.running ? 'cd-badge-green' : 'cd-badge-blue'}`}>
-              {runState.running ? '● 队列运行中' : config.enabled ? '● 定时守护开启' : '待机就绪'}
-            </span>
-          </h2>
-          <p>
-            复用已登录谷歌账号 Cookie 与绑定代理桥，后台低并发错峰轮询采集谷歌云（GCP/VT）与 AI
-            Studio 双平台账单
-          </p>
-        </div>
+        <h2>
+          <span>自动定时账单采集调度中心</span>
+          <span className={`cd-badge ${runState.running ? 'cd-badge-green' : 'cd-badge-blue'}`}>
+            {runState.running ? '● 队列运行中' : config.enabled ? '● 定时守护开启' : '待机就绪'}
+          </span>
+          <PageHeaderInfoButton
+            title="定时采集调度说明"
+            description="复用已登录谷歌账号 Cookie 与绑定代理桥，后台低并发错峰轮询采集谷歌云（GCP/VT）与 AI Studio 双平台账单"
+          />
+        </h2>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Select

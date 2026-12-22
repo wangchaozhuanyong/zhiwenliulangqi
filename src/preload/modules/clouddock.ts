@@ -1,18 +1,24 @@
 import { ipcRenderer, type IpcRendererEvent } from 'electron'
 import {
+  ADDRESS_CHANNELS,
   ANTI_LEAK_CHANNELS,
   BILLING_CHANNELS,
   CLOUDDOCK_CHANNELS,
   COLLECTOR_CHANNELS,
   PROXY_POOL_CHANNELS,
+  TWO_FA_CHANNELS,
   VT_API_CHANNELS,
   type AccountMeta,
+  type AddressCountryOption,
+  type AddressProfileData,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
   type BatchImportAccountsPayload,
   type BatchImportAccountsResult,
   type BatchImportProxiesPayload,
   type BatchImportProxiesResult,
+  type BatchImportTwoFaPayload,
+  type BatchImportTwoFaResult,
   type BillingHistoryEntry,
   type BillingSnapshot,
   type BindProxyPayload,
@@ -23,25 +29,39 @@ import {
   type CollectorRunState,
   type CollectorStartPayload,
   type CollectorWebhookTestResult,
+  type CreateSavedAddressPayload,
+  type CreateTwoFaPayload,
   type ExchangeRatesSnapshot,
   type ExportBillingCsvResult,
+  type ExportTwoFaResult,
   type ExternalKernelCheckResult,
+  type FillAddressFieldResult,
+  type FillTwoFaResult,
+  type GenerateAddressPayload,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
   type LaunchExternalBrowserPayload,
   type LaunchExternalBrowserResult,
   type LruLifecycleSnapshot,
   type ManualUpsertBillingPayload,
+  type PreviewTwoFaPayload,
+  type PreviewTwoFaResult,
   type ProxyHealthStatus,
   type ProxyPoolItem,
   type ProxyProbeResult,
   type QuickLinkItem,
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
+  type SavedAddressActionResult,
+  type SavedAddressRecord,
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
+  type TwoFaActionResult,
+  type TwoFaLiveItem,
   type UpdateAccountMetaPayload,
   type UpdateProxyPayload,
+  type UpdateSavedAddressPayload,
+  type UpdateTwoFaPayload,
   type VtApiActionResult,
   type VtApiCredentialRecord,
   type VtApiRecordManualTestPayload,
@@ -140,6 +160,27 @@ export interface CloudDockPreloadApi {
     onRecordsChanged: (
       callback: (records: Record<string, VtApiCredentialRecord>) => void
     ) => () => void
+  }
+  twoFa: {
+    list: () => Promise<TwoFaLiveItem[]>
+    preview: (payload: PreviewTwoFaPayload) => Promise<PreviewTwoFaResult>
+    create: (payload: CreateTwoFaPayload) => Promise<TwoFaActionResult>
+    update: (payload: UpdateTwoFaPayload) => Promise<TwoFaActionResult>
+    delete: (id: string) => Promise<TwoFaActionResult>
+    batchImport: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
+    exportUris: () => Promise<ExportTwoFaResult>
+    fillActive: (id: string) => Promise<FillTwoFaResult>
+    onChanged: (callback: (items: TwoFaLiveItem[]) => void) => () => void
+  }
+  address: {
+    listCountries: () => Promise<AddressCountryOption[]>
+    generate: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
+    listSaved: () => Promise<SavedAddressRecord[]>
+    createSaved: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
+    updateSaved: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
+    deleteSaved: (id: string) => Promise<SavedAddressActionResult>
+    fillText: (text: string) => Promise<FillAddressFieldResult>
+    onSavedChanged: (callback: (items: SavedAddressRecord[]) => void) => () => void
   }
 }
 
@@ -310,6 +351,39 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(VT_API_CHANNELS.recordsChanged, listener)
         return () => ipcRenderer.removeListener(VT_API_CHANNELS.recordsChanged, listener)
+      }
+    },
+    twoFa: {
+      list: () => ipcRenderer.invoke(TWO_FA_CHANNELS.list),
+      preview: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.preview, payload),
+      create: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.create, payload),
+      update: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.update, payload),
+      delete: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.delete, id),
+      batchImport: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.batchImport, payload),
+      exportUris: () => ipcRenderer.invoke(TWO_FA_CHANNELS.exportUris),
+      fillActive: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillActive, id),
+      onChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, items: TwoFaLiveItem[]): void => {
+          callback(items)
+        }
+        ipcRenderer.on(TWO_FA_CHANNELS.changed, listener)
+        return () => ipcRenderer.removeListener(TWO_FA_CHANNELS.changed, listener)
+      }
+    },
+    address: {
+      listCountries: () => ipcRenderer.invoke(ADDRESS_CHANNELS.listCountries),
+      generate: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.generate, payload),
+      listSaved: () => ipcRenderer.invoke(ADDRESS_CHANNELS.listSaved),
+      createSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.createSaved, payload),
+      updateSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.updateSaved, payload),
+      deleteSaved: (id) => ipcRenderer.invoke(ADDRESS_CHANNELS.deleteSaved, id),
+      fillText: (text) => ipcRenderer.invoke(ADDRESS_CHANNELS.fillText, text),
+      onSavedChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, items: SavedAddressRecord[]): void => {
+          callback(items)
+        }
+        ipcRenderer.on(ADDRESS_CHANNELS.savedChanged, listener)
+        return () => ipcRenderer.removeListener(ADDRESS_CHANNELS.savedChanged, listener)
       }
     }
   }

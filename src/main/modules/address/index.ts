@@ -1,0 +1,952 @@
+// 模块 8：多国地址/测试资料生成器与常用地址库引擎
+// 基于 MIT 开源 @faker-js/faker + 12 国真实城市/州省/邮编/区号映射；
+// 测试卡区块仅提供公开文档标准的沙盒测试卡号（仅用于前端/沙盒表单校验，非真实银行卡）。
+
+import { BrowserWindow, clipboard, ipcMain, type WebContents } from 'electron'
+import { randomBytes, randomInt } from 'node:crypto'
+import {
+  fakerDE,
+  fakerEN,
+  fakerEN_AU,
+  fakerEN_CA,
+  fakerEN_GB,
+  fakerEN_US,
+  fakerFR,
+  fakerJA,
+  fakerKO,
+  fakerNL,
+  fakerZH_TW,
+  type Faker
+} from '@faker-js/faker'
+import {
+  ADDRESS_CHANNELS,
+  type AddressCityPreset,
+  type AddressCountryCode,
+  type AddressCountryOption,
+  type AddressProfileData,
+  type CreateSavedAddressPayload,
+  type FillAddressFieldResult,
+  type GenerateAddressPayload,
+  type SavedAddressActionResult,
+  type SavedAddressRecord,
+  type UpdateSavedAddressPayload
+} from '../../../shared/modules'
+import type { CloudDockStorage } from '../storage'
+
+interface InternalCityPreset extends AddressCityPreset {
+  streets: string[]
+  postcodes: string[]
+  areaCodes: string[]
+  phoneTemplate?: string
+}
+
+interface InternalCountryConfig {
+  code: AddressCountryCode
+  nameZh: string
+  nameEn: string
+  flag: string
+  dialCode: string
+  hasTaxFree?: boolean
+  faker: Faker
+  cities: InternalCityPreset[]
+}
+
+const COUNTRY_CONFIGS: InternalCountryConfig[] = [
+  {
+    code: 'US',
+    nameZh: '美国',
+    nameEn: 'United States',
+    flag: '🇺🇸',
+    dialCode: '+1',
+    hasTaxFree: true,
+    faker: fakerEN_US,
+    cities: [
+      {
+        id: 'us-portland-or',
+        city: 'Portland',
+        cityZh: '波特兰（免税州）',
+        state: 'Oregon',
+        stateCode: 'OR',
+        taxFree: true,
+        streets: [
+          'SW Morrison St',
+          'NW Glisan St',
+          'SE Hawthorne Blvd',
+          'NE Broadway St',
+          'SW 5th Ave'
+        ],
+        postcodes: ['97204', '97205', '97209', '97214', '97232'],
+        areaCodes: ['503', '971']
+      },
+      {
+        id: 'us-wilmington-de',
+        city: 'Wilmington',
+        cityZh: '威尔明顿（免税州）',
+        state: 'Delaware',
+        stateCode: 'DE',
+        taxFree: true,
+        streets: ['N Market St', 'W 10th St', 'Delaware Ave', 'N King St', 'Tatnall St'],
+        postcodes: ['19801', '19802', '19805', '19806', '19808'],
+        areaCodes: ['302']
+      },
+      {
+        id: 'us-billings-mt',
+        city: 'Billings',
+        cityZh: '比灵斯（免税州）',
+        state: 'Montana',
+        stateCode: 'MT',
+        taxFree: true,
+        streets: ['N Broadway', 'Montana Ave', 'Grand Ave', 'Central Ave', '1st Ave N'],
+        postcodes: ['59101', '59102', '59105', '59106'],
+        areaCodes: ['406']
+      },
+      {
+        id: 'us-manchester-nh',
+        city: 'Manchester',
+        cityZh: '曼彻斯特（免税州）',
+        state: 'New Hampshire',
+        stateCode: 'NH',
+        taxFree: true,
+        streets: ['Elm St', 'Hanover St', 'Bridge St', 'Chestnut St', 'Granite St'],
+        postcodes: ['03101', '03102', '03103', '03104'],
+        areaCodes: ['603']
+      },
+      {
+        id: 'us-anchorage-ak',
+        city: 'Anchorage',
+        cityZh: '安克雷奇（免税州）',
+        state: 'Alaska',
+        stateCode: 'AK',
+        taxFree: true,
+        streets: ['W 4th Ave', 'C St', 'Northern Lights Blvd', 'Spenard Rd', 'E Tudor Rd'],
+        postcodes: ['99501', '99503', '99507', '99508'],
+        areaCodes: ['907']
+      },
+      {
+        id: 'us-los-angeles-ca',
+        city: 'Los Angeles',
+        cityZh: '洛杉矶',
+        state: 'California',
+        stateCode: 'CA',
+        streets: [
+          'Wilshire Blvd',
+          'Sunset Blvd',
+          'Santa Monica Blvd',
+          'S Figueroa St',
+          'Melrose Ave'
+        ],
+        postcodes: ['90012', '90015', '90017', '90028', '90036'],
+        areaCodes: ['213', '310', '323']
+      },
+      {
+        id: 'us-san-jose-ca',
+        city: 'San Jose',
+        cityZh: '圣何塞',
+        state: 'California',
+        stateCode: 'CA',
+        streets: [
+          'N 1st St',
+          'W Santa Clara St',
+          'Stevens Creek Blvd',
+          'Alameda Way',
+          'Bascom Ave'
+        ],
+        postcodes: ['95110', '95112', '95113', '95128', '95134'],
+        areaCodes: ['408', '669']
+      },
+      {
+        id: 'us-new-york-ny',
+        city: 'New York',
+        cityZh: '纽约',
+        state: 'New York',
+        stateCode: 'NY',
+        streets: ['W 34th St', 'Broadway', 'Lexington Ave', 'Madison Ave', 'Bleecker St'],
+        postcodes: ['10001', '10003', '10011', '10016', '10018'],
+        areaCodes: ['212', '646', '917']
+      },
+      {
+        id: 'us-seattle-wa',
+        city: 'Seattle',
+        cityZh: '西雅图',
+        state: 'Washington',
+        stateCode: 'WA',
+        streets: ['Pine St', '4th Ave', 'Westlake Ave N', 'Denny Way', 'Pike St'],
+        postcodes: ['98101', '98104', '98109', '98121'],
+        areaCodes: ['206']
+      },
+      {
+        id: 'us-austin-tx',
+        city: 'Austin',
+        cityZh: '奥斯汀',
+        state: 'Texas',
+        stateCode: 'TX',
+        streets: ['Congress Ave', 'W 6th St', 'S Lamar Blvd', 'Guadalupe St', 'E Cesar Chavez St'],
+        postcodes: ['78701', '78702', '78704', '78705'],
+        areaCodes: ['512', '737']
+      }
+    ]
+  },
+  {
+    code: 'GB',
+    nameZh: '英国',
+    nameEn: 'United Kingdom',
+    flag: '🇬🇧',
+    dialCode: '+44',
+    faker: fakerEN_GB,
+    cities: [
+      {
+        id: 'gb-london',
+        city: 'London',
+        cityZh: '伦敦',
+        state: 'England',
+        stateCode: 'ENG',
+        streets: ['Gerrard St', 'Baker St', 'Oxford St', 'Fleet St', 'High Holborn', 'King Street'],
+        postcodes: ['EC4V 2TQ', 'W1D 3QU', 'WC1V 7AA', 'NW1 6XE', 'SE1 9GF', 'SW1A 2AA'],
+        areaCodes: ['20', '77', '78', '79']
+      },
+      {
+        id: 'gb-manchester',
+        city: 'Manchester',
+        cityZh: '曼彻斯特',
+        state: 'England',
+        stateCode: 'ENG',
+        streets: ['Deansgate', 'Market St', 'Oxford Rd', 'Portland St', 'King St'],
+        postcodes: ['M1 4BT', 'M2 5DB', 'M3 2BW', 'M4 1LE'],
+        areaCodes: ['161', '77', '78']
+      },
+      {
+        id: 'gb-birmingham',
+        city: 'Birmingham',
+        cityZh: '伯明翰',
+        state: 'England',
+        stateCode: 'ENG',
+        streets: ['New St', 'Colmore Row', 'Broad St', 'Corporation St', 'Temple St'],
+        postcodes: ['B2 4QA', 'B3 2BJ', 'B1 2HF', 'B4 6AA'],
+        areaCodes: ['121', '77', '79']
+      },
+      {
+        id: 'gb-oxford',
+        city: 'Oxford',
+        cityZh: '牛津',
+        state: 'England',
+        stateCode: 'ENG',
+        streets: ['High St', 'Cornmarket St', 'Broad St', 'George St', 'St Aldates'],
+        postcodes: ['OX1 2JD', 'OX1 4BG', 'OX1 3AZ', 'OX1 1BP'],
+        areaCodes: ['1865', '77']
+      },
+      {
+        id: 'gb-cambridge',
+        city: 'Cambridge',
+        cityZh: '剑桥',
+        state: 'England',
+        stateCode: 'ENG',
+        streets: ['King’s Parade', 'Trinity St', 'Regent St', 'Mill Rd', 'Hills Rd'],
+        postcodes: ['CB2 1TN', 'CB1 2QA', 'CB2 1SJ', 'CB1 1PT'],
+        areaCodes: ['1223', '78']
+      },
+      {
+        id: 'gb-edinburgh',
+        city: 'Edinburgh',
+        cityZh: '爱丁堡',
+        state: 'Scotland',
+        stateCode: 'SCT',
+        streets: ['Princes St', 'George St', 'Rose St', 'Lothian Rd', 'High St'],
+        postcodes: ['EH1 2NG', 'EH2 2EQ', 'EH1 1SR', 'EH3 9BZ'],
+        areaCodes: ['131', '77']
+      }
+    ]
+  },
+  {
+    code: 'CA',
+    nameZh: '加拿大',
+    nameEn: 'Canada',
+    flag: '🇨🇦',
+    dialCode: '+1',
+    faker: fakerEN_CA,
+    cities: [
+      {
+        id: 'ca-toronto',
+        city: 'Toronto',
+        cityZh: '多伦多',
+        state: 'Ontario',
+        stateCode: 'ON',
+        streets: ['King St W', 'Bay St', 'Yonge St', 'Queen St W', 'Bloor St W'],
+        postcodes: ['M5V 2T6', 'M5H 2N2', 'M4W 1A8', 'M5S 1A1'],
+        areaCodes: ['416', '647']
+      },
+      {
+        id: 'ca-vancouver',
+        city: 'Vancouver',
+        cityZh: '温哥华',
+        state: 'British Columbia',
+        stateCode: 'BC',
+        streets: ['Robson St', 'W Georgia St', 'Granville St', 'Burrard St', 'Davie St'],
+        postcodes: ['V6B 1A1', 'V6E 2Y3', 'V6Z 1Y6', 'V6C 2X8'],
+        areaCodes: ['604', '778']
+      },
+      {
+        id: 'ca-calgary',
+        city: 'Calgary',
+        cityZh: '卡尔加里',
+        state: 'Alberta',
+        stateCode: 'AB',
+        streets: ['8 Ave SW', 'Stephen Ave', '17 Ave SW', 'Centre St N'],
+        postcodes: ['T2P 1J9', 'T2R 0C6', 'T2P 2Y5'],
+        areaCodes: ['403', '587']
+      }
+    ]
+  },
+  {
+    code: 'AU',
+    nameZh: '澳大利亚',
+    nameEn: 'Australia',
+    flag: '🇦🇺',
+    dialCode: '+61',
+    faker: fakerEN_AU,
+    cities: [
+      {
+        id: 'au-sydney',
+        city: 'Sydney',
+        cityZh: '悉尼',
+        state: 'New South Wales',
+        stateCode: 'NSW',
+        streets: ['George St', 'Pitt St', 'Castlereagh St', 'Kent St', 'Market St'],
+        postcodes: ['2000', '2007', '2010', '2060'],
+        areaCodes: ['2', '4']
+      },
+      {
+        id: 'au-melbourne',
+        city: 'Melbourne',
+        cityZh: '墨尔本',
+        state: 'Victoria',
+        stateCode: 'VIC',
+        streets: ['Collins St', 'Bourke St', 'Flinders St', 'Swanston St', 'Elizabeth St'],
+        postcodes: ['3000', '3004', '3006', '3008'],
+        areaCodes: ['3', '4']
+      }
+    ]
+  },
+  {
+    code: 'JP',
+    nameZh: '日本',
+    nameEn: 'Japan',
+    flag: '🇯🇵',
+    dialCode: '+81',
+    faker: fakerJA,
+    cities: [
+      {
+        id: 'jp-tokyo',
+        city: 'Shibuya-ku',
+        cityZh: '东京·涩谷区',
+        state: 'Tokyo',
+        stateCode: '13',
+        streets: ['Dogenzaka 2-chome', 'Jinnan 1-chome', 'Jingumae 6-chome', 'Udagawacho'],
+        postcodes: ['150-0001', '150-0041', '150-0042', '150-0043'],
+        areaCodes: ['3', '90', '80']
+      },
+      {
+        id: 'jp-osaka',
+        city: 'Chuo-ku, Osaka',
+        cityZh: '大阪·中央区',
+        state: 'Osaka',
+        stateCode: '27',
+        streets: ['Shinsaibashisuji 1-chome', 'Namba 3-chome', 'Honmachi 2-chome'],
+        postcodes: ['542-0085', '542-0076', '541-0053'],
+        areaCodes: ['6', '90']
+      }
+    ]
+  },
+  {
+    code: 'SG',
+    nameZh: '新加坡',
+    nameEn: 'Singapore',
+    flag: '🇸🇬',
+    dialCode: '+65',
+    faker: fakerEN,
+    cities: [
+      {
+        id: 'sg-central',
+        city: 'Singapore',
+        cityZh: '中央商务区 / 乌节路',
+        state: 'Central Region',
+        stateCode: 'SG',
+        streets: ['Orchard Rd', 'Raffles Quay', 'Marina Blvd', 'Robinson Rd', 'Shenton Way'],
+        postcodes: ['238858', '048583', '018981', '068897', '068809'],
+        areaCodes: ['8', '9']
+      }
+    ]
+  },
+  {
+    code: 'HK',
+    nameZh: '中国香港',
+    nameEn: 'Hong Kong',
+    flag: '🇭🇰',
+    dialCode: '+852',
+    faker: fakerEN,
+    cities: [
+      {
+        id: 'hk-central',
+        city: 'Central',
+        cityZh: '中环 / 铜锣湾',
+        state: 'Hong Kong Island',
+        stateCode: 'HK',
+        streets: [
+          'Queen’s Road Central',
+          'Des Voeux Road Central',
+          'Hennessy Road',
+          'Connaught Road'
+        ],
+        postcodes: ['999077'],
+        areaCodes: ['5', '6', '9']
+      },
+      {
+        id: 'hk-kowloon',
+        city: 'Tsim Sha Tsui',
+        cityZh: '尖沙咀 / 旺角',
+        state: 'Kowloon',
+        stateCode: 'KLN',
+        streets: ['Nathan Road', 'Canton Road', 'Salisbury Road', 'Argyle Street'],
+        postcodes: ['999077'],
+        areaCodes: ['5', '6', '9']
+      }
+    ]
+  },
+  {
+    code: 'TW',
+    nameZh: '中国台湾',
+    nameEn: 'Taiwan',
+    flag: '🇹🇼',
+    dialCode: '+886',
+    faker: fakerZH_TW,
+    cities: [
+      {
+        id: 'tw-taipei',
+        city: 'Taipei City',
+        cityZh: '台北市·信义/大安区',
+        state: 'Taipei',
+        stateCode: 'TPE',
+        streets: [
+          'Sec. 5, Xinyi Rd',
+          'Sec. 4, Zhongxiao E. Rd',
+          'Songren Rd',
+          'Sec. 2, Dunhua S. Rd'
+        ],
+        postcodes: ['110', '106', '100', '104'],
+        areaCodes: ['9']
+      }
+    ]
+  },
+  {
+    code: 'DE',
+    nameZh: '德国',
+    nameEn: 'Germany',
+    flag: '🇩🇪',
+    dialCode: '+49',
+    faker: fakerDE,
+    cities: [
+      {
+        id: 'de-berlin',
+        city: 'Berlin',
+        cityZh: '柏林',
+        state: 'Berlin',
+        stateCode: 'BE',
+        streets: ['Friedrichstraße', 'Torstraße', 'Kurfürstendamm', 'Unter den Linden'],
+        postcodes: ['10117', '10119', '10719', '10178'],
+        areaCodes: ['30', '176']
+      },
+      {
+        id: 'de-frankfurt',
+        city: 'Frankfurt am Main',
+        cityZh: '法兰克福',
+        state: 'Hesse',
+        stateCode: 'HE',
+        streets: ['Zeil', 'Goethestraße', 'Mainzer Landstraße', 'Kaiserstraße'],
+        postcodes: ['60313', '60311', '60329', '60325'],
+        areaCodes: ['69', '172']
+      }
+    ]
+  },
+  {
+    code: 'FR',
+    nameZh: '法国',
+    nameEn: 'France',
+    flag: '🇫🇷',
+    dialCode: '+33',
+    faker: fakerFR,
+    cities: [
+      {
+        id: 'fr-paris',
+        city: 'Paris',
+        cityZh: '巴黎',
+        state: 'Île-de-France',
+        stateCode: 'IDF',
+        streets: ['Rue de Rivoli', 'Boulevard Haussmann', 'Rue Saint-Honoré', 'Avenue Montaigne'],
+        postcodes: ['75001', '75008', '75009', '75002'],
+        areaCodes: ['1', '6']
+      }
+    ]
+  },
+  {
+    code: 'NL',
+    nameZh: '荷兰',
+    nameEn: 'Netherlands',
+    flag: '🇳🇱',
+    dialCode: '+31',
+    faker: fakerNL,
+    cities: [
+      {
+        id: 'nl-amsterdam',
+        city: 'Amsterdam',
+        cityZh: '阿姆斯特丹',
+        state: 'North Holland',
+        stateCode: 'NH',
+        streets: ['Damrak', 'Herengracht', 'Keizersgracht', 'Prinsengracht'],
+        postcodes: ['1012 LG', '1015 BZ', '1016 EJ', '1017 JX'],
+        areaCodes: ['20', '6']
+      }
+    ]
+  },
+  {
+    code: 'KR',
+    nameZh: '韩国',
+    nameEn: 'South Korea',
+    flag: '🇰🇷',
+    dialCode: '+82',
+    faker: fakerKO,
+    cities: [
+      {
+        id: 'kr-seoul',
+        city: 'Gangnam-gu, Seoul',
+        cityZh: '首尔·江南区',
+        state: 'Seoul',
+        stateCode: '11',
+        streets: ['Teheran-ro', 'Gangnam-daero', 'Bongeunsa-ro', 'Apgujeong-ro'],
+        postcodes: ['06134', '06164', '06232', '06019'],
+        areaCodes: ['10', '2']
+      }
+    ]
+  }
+]
+
+// 公开文档标准沙盒测试卡（Stripe / ISO 测试号段，仅用于前端与支付沙盒表单校验，非真实可用银行卡）
+const SANDBOX_TEST_CARDS = [
+  { brand: 'Visa (Sandbox Test)', number: '4242 4242 4242 4242', cvvLen: 3 },
+  { brand: 'Mastercard (Sandbox Test)', number: '5555 5555 5555 4444', cvvLen: 3 },
+  { brand: 'Visa Debit (Sandbox Test)', number: '4000 0566 5566 5556', cvvLen: 3 },
+  { brand: 'Amex (Sandbox Test)', number: '3782 8224 6310 005', cvvLen: 4 }
+] as const
+
+function pickOne<T>(arr: readonly T[]): T {
+  return arr[randomInt(0, arr.length)]
+}
+
+function randomDigits(len: number): string {
+  let out = ''
+  for (let i = 0; i < len; i += 1) {
+    out += String(randomInt(0, 10))
+  }
+  return out
+}
+
+function buildPhone(country: InternalCountryConfig, city: InternalCityPreset): string {
+  const area = pickOne(city.areaCodes)
+  switch (country.code) {
+    case 'US':
+    case 'CA':
+      return `+1 (${area}) ${randomInt(200, 999)}-${randomDigits(4)}`
+    case 'GB':
+      return area.length === 2 && area.startsWith('7')
+        ? `+44 ${area}${randomDigits(2)} ${randomDigits(6)}`
+        : `+44 ${area} ${randomDigits(4)} ${randomDigits(4)}`
+    case 'AU':
+      return area === '4'
+        ? `+61 4${randomDigits(2)} ${randomDigits(3)} ${randomDigits(3)}`
+        : `+61 ${area} ${randomDigits(4)} ${randomDigits(4)}`
+    case 'JP':
+      return `+81 ${area}-${randomDigits(4)}-${randomDigits(4)}`
+    case 'SG':
+      return `+65 ${area}${randomDigits(3)} ${randomDigits(4)}`
+    case 'HK':
+      return `+852 ${area}${randomDigits(3)} ${randomDigits(4)}`
+    case 'TW':
+      return `+886 9${randomDigits(2)}-${randomDigits(3)}-${randomDigits(3)}`
+    case 'DE':
+      return `+49 ${area} ${randomDigits(7)}`
+    case 'FR':
+      return `+33 ${area} ${randomDigits(2)} ${randomDigits(2)} ${randomDigits(2)} ${randomDigits(2)}`
+    case 'NL':
+      return `+31 ${area} ${randomDigits(3)} ${randomDigits(4)}`
+    case 'KR':
+      return `+82 ${area}-${randomDigits(4)}-${randomDigits(4)}`
+  }
+}
+
+function buildStreet(country: InternalCountryConfig, city: InternalCityPreset): string {
+  const street = pickOne(city.streets)
+  const houseNo = randomInt(12, 980)
+  if (country.code === 'DE' || country.code === 'NL') {
+    return `${street} ${houseNo}`
+  }
+  if (country.code === 'JP') {
+    return `${street} ${randomInt(1, 25)}-${randomInt(1, 18)}`
+  }
+  return `${houseNo} ${street}`
+}
+
+function generateStrongPassword(): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const lower = 'abcdefghijkmnopqrstuvwxyz'
+  const nums = '23456789'
+  const syms = '@#$%&*!'
+  const chars = [
+    upper[randomInt(0, upper.length)],
+    upper[randomInt(0, upper.length)],
+    lower[randomInt(0, lower.length)],
+    lower[randomInt(0, lower.length)],
+    nums[randomInt(0, nums.length)],
+    nums[randomInt(0, nums.length)],
+    syms[randomInt(0, syms.length)]
+  ]
+  const pool = upper + lower + nums
+  while (chars.length < 14) {
+    chars.push(pool[randomInt(0, pool.length)])
+  }
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = randomInt(0, i + 1)
+    const tmp = chars[i]
+    chars[i] = chars[j]
+    chars[j] = tmp
+  }
+  return chars.join('')
+}
+
+function generateBirthday(): string {
+  const year = randomInt(1975, 2002)
+  const month = String(randomInt(1, 13)).padStart(2, '0')
+  const day = String(randomInt(1, 29)).padStart(2, '0')
+  return `${month}/${day}/${year}`
+}
+
+function toPublicCountryOption(cfg: InternalCountryConfig): AddressCountryOption {
+  return {
+    code: cfg.code,
+    nameZh: cfg.nameZh,
+    nameEn: cfg.nameEn,
+    flag: cfg.flag,
+    dialCode: cfg.dialCode,
+    hasTaxFree: cfg.hasTaxFree,
+    cities: cfg.cities.map((c) => ({
+      id: c.id,
+      city: c.city,
+      cityZh: c.cityZh,
+      state: c.state,
+      stateCode: c.stateCode,
+      taxFree: c.taxFree
+    }))
+  }
+}
+
+function sortSaved(list: SavedAddressRecord[]): SavedAddressRecord[] {
+  return [...list].sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return b.updatedAt - a.updatedAt
+  })
+}
+
+export interface AddressModule {
+  listCountries(): AddressCountryOption[]
+  generate(payload?: GenerateAddressPayload): AddressProfileData
+  listSaved(): SavedAddressRecord[]
+  onSessionsDeleted(ids: string[]): Promise<void>
+  registerIpc(): void
+}
+
+export function createAddressModule(deps: {
+  storage: CloudDockStorage
+  getMainWindow: () => BrowserWindow | null
+  getActiveWebContents: () => WebContents | null
+}): AddressModule {
+  function listCountries(): AddressCountryOption[] {
+    return COUNTRY_CONFIGS.map(toPublicCountryOption)
+  }
+
+  function generate(payload?: GenerateAddressPayload): AddressProfileData {
+    const code = payload?.countryCode ?? 'US'
+    const country = COUNTRY_CONFIGS.find((c) => c.code === code) ?? COUNTRY_CONFIGS[0]
+    let candidates = country.cities
+    if (payload?.cityId) {
+      const exact = candidates.find((c) => c.id === payload.cityId)
+      if (exact) candidates = [exact]
+    } else if (payload?.taxFreeOnly && country.hasTaxFree) {
+      const tf = candidates.filter((c) => c.taxFree)
+      if (tf.length > 0) candidates = tf
+    }
+    const city = pickOne(candidates)
+    const fk = country.faker
+    const sex = randomInt(0, 2) === 0 ? 'male' : 'female'
+    const firstName = fk.person.firstName(sex)
+    const lastName = fk.person.lastName(sex)
+    const fullName =
+      country.code === 'JP' || country.code === 'KR' || country.code === 'TW'
+        ? `${lastName} ${firstName}`
+        : `${firstName} ${lastName}`
+    const title = sex === 'male' ? 'Mr.' : pickOne(['Ms.', 'Mrs.'])
+    const latinBase = `${fakerEN_US.person.firstName(sex)}.${fakerEN_US.person.lastName(sex)}`
+      .toLowerCase()
+      .replace(/[^a-z0-9.]/g, '')
+    const suffix = randomInt(10, 999)
+    const username = `${latinBase.replace(/\./g, '')}${suffix}`.slice(0, 22)
+    const email = `${latinBase}${suffix}@example.com`
+
+    const card = pickOne(SANDBOX_TEST_CARDS)
+    const expMonth = String(randomInt(1, 13)).padStart(2, '0')
+    const expYear = String(new Date().getFullYear() + randomInt(2, 6))
+
+    return {
+      countryCode: country.code,
+      countryName: `${country.nameEn} (${country.nameZh})`,
+      fullName,
+      firstName,
+      lastName,
+      gender: sex === 'male' ? 'Male' : 'Female',
+      title,
+      birthday: generateBirthday(),
+      street: buildStreet(country, city),
+      city: city.city,
+      state: city.state,
+      stateCode: city.stateCode,
+      postalCode: pickOne(city.postcodes),
+      phone: buildPhone(country, city),
+      email,
+      username,
+      password: generateStrongPassword(),
+      occupation: fk.person.jobTitle(),
+      company: fk.company.name(),
+      testCardBrand: card.brand,
+      testCardNumber: card.number,
+      testCardExpiry: `${expMonth}/${expYear}`,
+      testCardCvv: randomDigits(card.cvvLen)
+    }
+  }
+
+  function listSaved(): SavedAddressRecord[] {
+    return sortSaved(deps.storage.getCached().savedAddresses ?? [])
+  }
+
+  function broadcastSaved(items: SavedAddressRecord[]): void {
+    const win = deps.getMainWindow()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(ADDRESS_CHANNELS.savedChanged, items)
+    }
+  }
+
+  async function createSaved(
+    payload: CreateSavedAddressPayload
+  ): Promise<SavedAddressActionResult> {
+    const countryCode = (payload?.countryCode ?? 'US') as AddressCountryCode
+    const country = COUNTRY_CONFIGS.find((c) => c.code === countryCode) ?? COUNTRY_CONFIGS[0]
+    const street = (payload?.street ?? '').trim()
+    const city = (payload?.city ?? '').trim()
+    const fullName = (payload?.fullName ?? '').trim()
+    if (!street && !city && !fullName) {
+      return { ok: false, error: '请至少填写姓名、街道或城市中的一项' }
+    }
+
+    const now = Date.now()
+    const defaultAlias = [country.nameZh, city || payload?.state || '', fullName]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 48)
+
+    const record: SavedAddressRecord = {
+      id: `addr-${now.toString(36)}-${randomBytes(3).toString('hex')}`,
+      alias: (payload?.alias ?? '').trim().slice(0, 48) || defaultAlias || '常用地址',
+      note: (payload?.note ?? '').trim().slice(0, 120),
+      pinned: Boolean(payload?.pinned),
+      sessionId:
+        typeof payload?.sessionId === 'string' && payload.sessionId.trim()
+          ? payload.sessionId.trim()
+          : null,
+      countryCode: country.code,
+      countryName: (payload?.countryName ?? '').trim() || `${country.nameEn} (${country.nameZh})`,
+      fullName: fullName.slice(0, 80),
+      firstName: (payload?.firstName ?? '').trim().slice(0, 40),
+      lastName: (payload?.lastName ?? '').trim().slice(0, 40),
+      gender: payload?.gender === 'Female' ? 'Female' : 'Male',
+      title: (payload?.title ?? 'Mr.').trim().slice(0, 16),
+      birthday: (payload?.birthday ?? '').trim().slice(0, 24),
+      street: street.slice(0, 160),
+      city: city.slice(0, 80),
+      state: (payload?.state ?? '').trim().slice(0, 80),
+      stateCode: (payload?.stateCode ?? '').trim().slice(0, 16),
+      postalCode: (payload?.postalCode ?? '').trim().slice(0, 24),
+      phone: (payload?.phone ?? '').trim().slice(0, 40),
+      email: (payload?.email ?? '').trim().slice(0, 120),
+      username: (payload?.username ?? '').trim().slice(0, 48),
+      password: (payload?.password ?? '').trim().slice(0, 64),
+      occupation: (payload?.occupation ?? '').trim().slice(0, 80),
+      company: (payload?.company ?? '').trim().slice(0, 80),
+      testCardBrand: (payload?.testCardBrand ?? '').trim().slice(0, 40),
+      testCardNumber: (payload?.testCardNumber ?? '').trim().slice(0, 32),
+      testCardExpiry: (payload?.testCardExpiry ?? '').trim().slice(0, 16),
+      testCardCvv: (payload?.testCardCvv ?? '').trim().slice(0, 8),
+      createdAt: now,
+      updatedAt: now
+    }
+
+    const items = await deps.storage.mutate((db) => {
+      db.savedAddresses = Array.isArray(db.savedAddresses) ? db.savedAddresses : []
+      db.savedAddresses.unshift(record)
+      return sortSaved(db.savedAddresses)
+    })
+    broadcastSaved(items)
+    return { ok: true, item: record, items }
+  }
+
+  async function updateSaved(
+    payload: UpdateSavedAddressPayload
+  ): Promise<SavedAddressActionResult> {
+    if (!payload?.id) return { ok: false, error: '缺少常用地址 ID' }
+    let found = false
+    const items = await deps.storage.mutate((db) => {
+      db.savedAddresses = Array.isArray(db.savedAddresses) ? db.savedAddresses : []
+      const target = db.savedAddresses.find((x) => x.id === payload.id)
+      if (!target) return sortSaved(db.savedAddresses)
+      found = true
+      const strFields: Array<keyof SavedAddressRecord> = [
+        'alias',
+        'note',
+        'countryName',
+        'fullName',
+        'firstName',
+        'lastName',
+        'title',
+        'birthday',
+        'street',
+        'city',
+        'state',
+        'stateCode',
+        'postalCode',
+        'phone',
+        'email',
+        'username',
+        'password',
+        'occupation',
+        'company',
+        'testCardBrand',
+        'testCardNumber',
+        'testCardExpiry',
+        'testCardCvv'
+      ]
+      for (const key of strFields) {
+        const val = payload[key]
+        if (typeof val === 'string') {
+          ;(target as unknown as Record<string, unknown>)[key] = val.trim().slice(0, 160)
+        }
+      }
+      if (payload.countryCode) {
+        const foundCountry = COUNTRY_CONFIGS.find((c) => c.code === payload.countryCode)
+        if (foundCountry) {
+          target.countryCode = foundCountry.code
+          target.countryName = `${foundCountry.nameEn} (${foundCountry.nameZh})`
+        }
+      }
+      if (payload.gender === 'Male' || payload.gender === 'Female') {
+        target.gender = payload.gender
+      }
+      if (typeof payload.pinned === 'boolean') {
+        target.pinned = payload.pinned
+      }
+      if (payload.sessionId !== undefined) {
+        target.sessionId =
+          typeof payload.sessionId === 'string' && payload.sessionId.trim()
+            ? payload.sessionId.trim()
+            : null
+      }
+      target.updatedAt = Date.now()
+      return sortSaved(db.savedAddresses)
+    })
+
+    if (!found) return { ok: false, error: '未找到对应常用地址' }
+    broadcastSaved(items)
+    return { ok: true, item: items.find((x) => x.id === payload.id), items }
+  }
+
+  async function deleteSaved(id: string): Promise<SavedAddressActionResult> {
+    if (!id) return { ok: false, error: '缺少常用地址 ID' }
+    const items = await deps.storage.mutate((db) => {
+      db.savedAddresses = (db.savedAddresses ?? []).filter((x) => x.id !== id)
+      return sortSaved(db.savedAddresses)
+    })
+    broadcastSaved(items)
+    return { ok: true, items }
+  }
+
+  async function fillText(text: string): Promise<FillAddressFieldResult> {
+    const clean = typeof text === 'string' ? text : ''
+    if (!clean) return { ok: false, error: '内容为空' }
+    clipboard.writeText(clean)
+    const wc = deps.getActiveWebContents()
+    if (!wc || wc.isDestroyed()) {
+      return { ok: true, inserted: false }
+    }
+    try {
+      wc.focus()
+      await wc.insertText(clean)
+      return { ok: true, inserted: true }
+    } catch {
+      return { ok: true, inserted: false }
+    }
+  }
+
+  async function onSessionsDeleted(ids: string[]): Promise<void> {
+    if (ids.length === 0) return
+    const removedSet = new Set(ids)
+    let touched = false
+    const items = await deps.storage.mutate((db) => {
+      db.savedAddresses = Array.isArray(db.savedAddresses) ? db.savedAddresses : []
+      for (const item of db.savedAddresses) {
+        if (item.sessionId && removedSet.has(item.sessionId)) {
+          item.sessionId = null
+          item.updatedAt = Date.now()
+          touched = true
+        }
+      }
+      return sortSaved(db.savedAddresses)
+    })
+    if (touched) broadcastSaved(items)
+  }
+
+  function registerIpc(): void {
+    ipcMain.handle(ADDRESS_CHANNELS.listCountries, (_) => {
+      return listCountries()
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.generate, (_, payload?: GenerateAddressPayload) => {
+      return generate(payload)
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.listSaved, async (_) => {
+      await deps.storage.load()
+      return listSaved()
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.createSaved, (_, payload: CreateSavedAddressPayload) => {
+      return createSaved(payload)
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.updateSaved, (_, payload: UpdateSavedAddressPayload) => {
+      return updateSaved(payload)
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.deleteSaved, (_, id: string) => {
+      return deleteSaved(id)
+    })
+    ipcMain.handle(ADDRESS_CHANNELS.fillText, (_, text: string) => {
+      return fillText(text)
+    })
+  }
+
+  return {
+    listCountries,
+    generate,
+    listSaved,
+    onSessionsDeleted,
+    registerIpc
+  }
+}
