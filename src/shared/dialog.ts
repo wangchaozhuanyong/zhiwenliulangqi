@@ -294,6 +294,8 @@ export interface WorkspacePickerContext {
   targetSessionId?: string
   /** vt-project-select：主进程从当前账号 Google 控制台读取的可访问项目列表 */
   vtProjects?: VtApiProjectOption[]
+  /** vt-project-select：从 Google Cloud 右上角核对到的实际登录邮箱 */
+  vtLoggedInEmail?: string | null
   /** vt-policy-confirm：主进程生成的只绑当前项目的组织策略变更摘要 */
   vtPolicySummary?: VtApiPolicyChangeSummary
   /** vt-sa-role-confirm：主进程生成的绑定服务账号补授 roles/aiplatform.user 确认摘要 */

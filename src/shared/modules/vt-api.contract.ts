@@ -37,10 +37,13 @@ export type VtApiPauseReason =
   | 'unexpected_domain'
   | 'login_required'
   | 'mfa_required'
+  | 'tos_acceptance_required'
   | 'project_access_denied'
   | 'billing_restricted'
   | 'policy_admin_required'
   | 'policy_complex'
+  | 'key_create_iam_required'
+  | 'vertex_express_sa_missing'
   | 'dom_changed'
   | 'ambiguous_control'
   | 'write_unconfirmed_retryable'
@@ -48,6 +51,27 @@ export type VtApiPauseReason =
   | 'sa_permission_missing'
   | 'sa_iam_admin_required'
   | 'call_test_failed'
+
+export interface VtApiPolicyBlockInfo {
+  projectId: string
+  constraintName: string
+  loggedInEmail: string | null
+  existingAllowedServices: string[]
+  serviceToAppend: string
+  diagnostic: string
+  policyUrl: string
+  checkedAt: number
+}
+
+export interface VtApiKeyCreationIamCheck {
+  projectId: string
+  loggedInEmail: string | null
+  targetServiceAccount: string
+  requiredProjectRoles: string[]
+  requiredSaRoles: string[]
+  diagnostic: string
+  checkedAt: number
+}
 
 export interface VtApiProjectOption {
   projectId: string
@@ -129,8 +153,12 @@ export interface VtApiCredentialRecord {
   displayName: string
   resourceId: string | null
   maskedId: string | null
-  /** 从 Key 详情页读取到的实际绑定服务账号邮箱（如 vertex-express@<project>.iam.gserviceaccount.com） */
+  /** 从 Key 详情页或凭证列表核对到的实际绑定服务账号邮箱（如 vertex-express@<project>.iam.gserviceaccount.com） */
   boundServiceAccount?: string | null
+  /** 执行本次创建的 Google 登录邮箱（右上角账号核对结果） */
+  loggedInEmail?: string | null
+  /** 是否已在 /apis/credentials 凭证列表核对名称、绑定服务账号与 API 限制均正确 */
+  verifiedInCredentialsList?: boolean
   restrictionSummary: string
   detailUrl: string
   createdAt: number
@@ -157,8 +185,18 @@ export interface VtApiTaskState {
   lockedWindowId: string | null
   projectId: string | null
   projectName: string | null
-  /** 从新建 Key 详情读取到的实际绑定服务账号邮箱 */
+  /** 从控制台右上角/账户选择器核对到的当前登录 Google 邮箱 */
+  loggedInEmail: string | null
+  /** 目标项目对应的企业结算账号 ID（若当前账号有结算查看权） */
+  billingAccountId: string | null
+  /** 目标项目预期的 vertex-express 服务账号邮箱 */
+  expectedServiceAccount: string | null
+  /** 从新建 Key 列表/详情核对到的实际绑定服务账号邮箱 */
   boundServiceAccount: string | null
+  /** 组织策略拦截详情（与 IAM 缺权严格区分） */
+  policyBlockInfo: VtApiPolicyBlockInfo | null
+  /** 建 Key 阶段缺少 IAM / 服务账号绑定权限时的明确诊断与角色清单 */
+  keyCreationIamCheck: VtApiKeyCreationIamCheck | null
   /** 绑定服务账号的 aiplatform.endpoints.predict 核验状态 */
   saPermissionCheck: VtApiSaPermissionCheck | null
   pauseReason: VtApiPauseReason | null
@@ -215,6 +253,14 @@ export const VT_API_CONSTRAINT_NAME = 'iam.managed.disableServiceAccountApiKeyCr
 export const VT_API_TARGET_SERVICE = 'aiplatform.googleapis.com'
 export const VT_API_REQUIRED_PREDICT_PERMISSION = 'aiplatform.endpoints.predict'
 export const VT_API_RECOMMENDED_SA_ROLE = 'roles/aiplatform.user'
+export const VT_API_KEY_CREATE_PROJECT_ROLES = [
+  'API Keys Admin (roles/serviceusage.apiKeysAdmin)',
+  'Service Usage Viewer (roles/serviceusage.serviceUsageViewer)',
+  'Service Account Viewer (roles/iam.serviceAccountViewer)'
+] as const
+export const VT_API_KEY_CREATE_SA_ROLES = [
+  'Service Account API Key Binding Admin (roles/iam.serviceAccountApiKeyBindingAdmin)'
+] as const
 export const VT_API_DEFAULT_TEST_MODEL = 'gemini-4-carbon'
 export const VT_API_DEFAULT_TEST_REGION = 'global'
 export const VT_API_DEFAULT_REGION_MAP = '{"default":"global"}'

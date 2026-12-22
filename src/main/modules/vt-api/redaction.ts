@@ -20,6 +20,9 @@ const GCP_PROJECT_ID_RE = /^(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,30}[a-z0-9]$/
 const GCP_SERVICE_ACCOUNT_EMAIL_RE =
   /^[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\.(?:iam\.)?gserviceaccount\.com$/i
 
+/** 合法登录用户邮箱（用于核对右上角 Google 账号邮箱，排除服务账号域名） */
+const GOOGLE_USER_EMAIL_RE = /^[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\.[a-z]{2,24}$/i
+
 /** 允许自动化脚本导航与交互的 Google 官方控制台 HTTPS 域名白名单 */
 const ALLOWED_GOOGLE_CONSOLE_HOSTS = new Set(['console.cloud.google.com'])
 
@@ -52,6 +55,19 @@ export function isValidServiceAccountEmail(email: string | null | undefined): em
   const clean = email.trim()
   if (!clean || clean.length > 160) return false
   return GCP_SERVICE_ACCOUNT_EMAIL_RE.test(clean)
+}
+
+export function isValidUserEmail(email: string | null | undefined): email is string {
+  if (typeof email !== 'string') return false
+  const clean = email.trim().toLowerCase()
+  if (!clean || clean.length > 160) return false
+  if (clean.endsWith('.gserviceaccount.com')) return false
+  return GOOGLE_USER_EMAIL_RE.test(clean)
+}
+
+/** 构造目标项目标准的 vertex-express 服务账号邮箱 */
+export function expectedVertexExpressSa(projectId: string): string {
+  return `vertex-express@${projectId.trim().toLowerCase()}.iam.gserviceaccount.com`
 }
 
 export function maskApiKeyValue(rawKey: string): string | null {
@@ -107,10 +123,12 @@ export function extractProjectIdFromUrl(rawUrl: string): string | null {
 export const VT_OFFICIAL_URLS = {
   resourceManager: (): string =>
     'https://console.cloud.google.com/cloud-resource-manager?hl=zh-CN',
+  billingLinkedAccount: (projectId: string): string =>
+    `https://console.cloud.google.com/billing/linkedaccount?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   vertexApiLibrary: (projectId: string): string =>
     `https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   geminiApiKeys: (projectId: string): string =>
-    `https://console.cloud.google.com/agent-platform/studio/settings/api-keys?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+    `https://console.cloud.google.com/agent-platform/api-keys?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   orgPolicyDisableSaApiKey: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/orgpolicies/iam-managed-disableServiceAccountApiKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   orgPolicyEditDisableSaApiKey: (projectId: string): string =>
@@ -119,6 +137,8 @@ export const VT_OFFICIAL_URLS = {
     `https://console.cloud.google.com/apis/credentials/key/${encodeURIComponent(keyUid)}?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   apisCredentials: (projectId: string): string =>
     `https://console.cloud.google.com/apis/credentials?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  serviceAccounts: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   projectIam: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=zh-CN`
 } as const
@@ -127,7 +147,7 @@ export const VT_OFFICIAL_URLS = {
 export function sanitizeCredentialRecord(rec: VtApiCredentialRecord): VtApiCredentialRecord {
   const safeUrl = isOfficialGoogleConsoleUrl(rec.detailUrl)
     ? rec.detailUrl
-    : VT_OFFICIAL_URLS.geminiApiKeys(rec.projectId)
+    : VT_OFFICIAL_URLS.apisCredentials(rec.projectId)
 
   let safeCallTest: VtApiCallTestRecord | undefined
   if (rec.callTest) {
@@ -162,6 +182,9 @@ export function sanitizeCredentialRecord(rec: VtApiCredentialRecord): VtApiCrede
   const safeBoundSa = isValidServiceAccountEmail(rec.boundServiceAccount)
     ? rec.boundServiceAccount.trim().toLowerCase()
     : null
+  const safeEmail = isValidUserEmail(rec.loggedInEmail)
+    ? rec.loggedInEmail.trim().toLowerCase()
+    : null
 
   return {
     sessionId: rec.sessionId,
@@ -170,8 +193,12 @@ export function sanitizeCredentialRecord(rec: VtApiCredentialRecord): VtApiCrede
     resourceId: rec.resourceId ? redactSensitiveText(rec.resourceId).slice(0, 140) : null,
     maskedId: rec.maskedId ? redactSensitiveText(rec.maskedId).slice(0, 40) : null,
     ...(safeBoundSa ? { boundServiceAccount: safeBoundSa } : {}),
+    ...(safeEmail ? { loggedInEmail: safeEmail } : {}),
+    ...(typeof rec.verifiedInCredentialsList === 'boolean'
+      ? { verifiedInCredentialsList: rec.verifiedInCredentialsList }
+      : {}),
     restrictionSummary:
-      redactSensitiveText(rec.restrictionSummary).slice(0, 180) || 'Gemini platform API',
+      redactSensitiveText(rec.restrictionSummary).slice(0, 180) || 'Agent Platform API',
     detailUrl: safeUrl,
     createdAt: Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
     verificationStatus: rec.verificationStatus,

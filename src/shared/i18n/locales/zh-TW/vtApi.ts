@@ -5,10 +5,10 @@ export const vtApi: Dictionary['vtApi'] = {
   menuEntry: '執行 VT API',
   steps: {
     lock_session: '鎖定會話',
-    select_project: '確認專案',
-    check_readiness: '檢查可用性',
-    handle_policy: '處理策略',
-    create_key: '建立並回讀',
+    select_project: '帳號與專案',
+    check_readiness: '結算與 API',
+    handle_policy: '策略與權限',
+    create_key: '憑證頁建立',
     check_sa_permission: '核對呼叫權限',
     verify_call: '單測 Carbon',
     deliver: '交付金鑰'
@@ -16,11 +16,11 @@ export const vtApi: Dictionary['vtApi'] = {
   status: {
     idle: '閒置',
     locking_session: '正在切換並鎖定帳號會話…',
-    selecting_project: '正在核對 Google Cloud 專案…',
-    checking_readiness: '正在檢查登入態、權限與 Vertex AI API…',
-    handling_policy: '正在檢查 API 金鑰建立策略…',
-    creating_key: '正在點擊建立 API 金鑰…',
-    verifying_readback: '正在回讀校驗新憑證與權限範圍…',
+    selecting_project: '正在核對右上角登入信箱與完整專案 ID…',
+    checking_readiness: '正在檢查企業結算帳號關聯與 aiplatform.googleapis.com…',
+    handling_policy: '正在區分檢查組織策略與建立金鑰 IAM 權限…',
+    creating_key: '正在透過「API 和服務 → 憑證」建立並綁定 vertex-express…',
+    verifying_readback: '正在回到憑證清單核對名稱、綁定帳號與 API 限制…',
     checking_sa_permission: '正在從金鑰詳情讀取綁定服務帳號並核對呼叫權限…',
     granting_sa_role: '正在目前專案為綁定服務帳號補授 roles/aiplatform.user…',
     testing_call: '正在使用原 Key 單測 global / gemini-4-carbon…',
@@ -38,13 +38,19 @@ export const vtApi: Dictionary['vtApi'] = {
     tab_closed: '任務專用分頁已被關閉，任務已暫停；按「繼續」將在原會話重新開啟並核驗。',
     unexpected_domain: '頁面已離開 Google Cloud 官方主控台網域，已停止自動化點擊。',
     login_required: '目前帳號未登入 Google Cloud 或登入態已過期，請在右側完成登入後按「繼續」。',
-    mfa_required: '偵測到 Google 安全驗證（2FA），請在右側完成驗證後按「繼續」。',
-    project_access_denied: '目前登入身分無權存取所選專案，請確認專案權限後按「繼續」。',
-    billing_restricted: '目前專案結算狀態受限或未啟用結算，請在右側處理結算問題後按「繼續」。',
+    mfa_required: '偵測到 Google 身分重新驗證（2FA / 密碼確認），請在右側完成後按「繼續」。',
+    tos_acceptance_required:
+      '偵測到首次進入 Google Cloud 需接受服務條款，請在右側同意 Google Cloud 服務條款後按「繼續」。',
+    project_access_denied: '目前登入身分無權存取所選專案或啟用所需 API，請確認專案權限後按「繼續」。',
+    billing_restricted: '目前專案未關聯企業結算帳號或結算狀態受限，請在右側處理結算後按「繼續」。',
     policy_admin_required:
-      '受組織策略 iam.managed.disableServiceAccountApiKeyCreation 攔截，目前身分缺少組織策略編輯權限。請由管理員處理後按「繼續」重檢有效策略。',
+      '受組織策略 iam.managed.disableServiceAccountApiKeyCreation 攔截，目前身分缺少組織策略管理員權限。請交由授權管理員在目標專案維持強制執行、保留現有 allowedServices 並追加 aiplatform.googleapis.com 後按「繼續」。',
     policy_complex:
       '偵測到複雜繼承策略或條件規則，為避免誤改已停止自動寫入。請由管理員處理後按「繼續」。',
+    key_create_iam_required:
+      '組織策略未攔截，但目前登入帳號缺少建立與綁定 Vertex API Key 所需的 IAM 權限。請按下方清單補齊專案級角色與目標 vertex-express 服務帳號綁定角色後按「繼續」。',
+    vertex_express_sa_missing:
+      '目標專案未找到預期的 vertex-express 服務帳號，請在右側確認或先初始化該服務帳號後按「繼續」。',
     dom_changed: '未能符合預期的 Google 主控台頁面結構（可能已改版），已停在目前頁面保留狀態。',
     ambiguous_control: '頁面符合多個同名操作控制項，為防誤操作已停止點擊，請人工核對。',
     write_unconfirmed_retryable:

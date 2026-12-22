@@ -5,9 +5,9 @@ export const vtApi: Dictionary['vtApi'] = {
   menuEntry: 'Run VT API',
   steps: {
     lock_session: 'Lock session',
-    select_project: 'Select project',
-    check_readiness: 'Check readiness',
-    handle_policy: 'Org policy',
+    select_project: 'Account & project',
+    check_readiness: 'Billing & API',
+    handle_policy: 'Policy & IAM',
     create_key: 'Create & verify',
     check_sa_permission: 'Check SA role',
     verify_call: 'Test Carbon',
@@ -16,11 +16,11 @@ export const vtApi: Dictionary['vtApi'] = {
   status: {
     idle: 'Idle',
     locking_session: 'Switching to and locking account session…',
-    selecting_project: 'Verifying Google Cloud project…',
-    checking_readiness: 'Checking login, access, and Vertex AI API…',
-    handling_policy: 'Checking API key creation org policy…',
-    creating_key: 'Clicking Create API key once…',
-    verifying_readback: 'Reading back created credential & restrictions…',
+    selecting_project: 'Checking top-right Google email and exact Project ID…',
+    checking_readiness: 'Checking enterprise billing account and aiplatform.googleapis.com…',
+    handling_policy: 'Checking org policy vs. key-creation IAM permissions…',
+    creating_key: 'Creating API key via APIs & Services → Credentials with vertex-express…',
+    verifying_readback: 'Verifying name, bound account, and API restriction in Credentials list…',
     checking_sa_permission: 'Checking bound service account predict permission…',
     granting_sa_role: 'Granting roles/aiplatform.user on the current project…',
     testing_call: 'Testing original key on global / gemini-4-carbon…',
@@ -44,15 +44,21 @@ export const vtApi: Dictionary['vtApi'] = {
     login_required:
       'Google Cloud session is signed out or expired. Sign in on the right, then click Resume.',
     mfa_required:
-      'Google 2-Step Verification required. Complete verification on the right, then click Resume.',
+      'Google identity re-verification (2FA / password confirm) required. Complete it on the right, then click Resume.',
+    tos_acceptance_required:
+      'First-time Google Cloud entry requires accepting Terms of Service. Accept ToS on the right, then click Resume.',
     project_access_denied:
-      'Current Google identity lacks access to the selected project. Resolve permissions, then Resume.',
+      'Current Google identity lacks access to the selected project or API enablement. Resolve permissions, then Resume.',
     billing_restricted:
-      'Project billing is restricted or disabled. Resolve billing on the right, then click Resume.',
+      'Project is not linked to an active enterprise billing account or billing is restricted. Resolve billing on the right, then click Resume.',
     policy_admin_required:
-      'Blocked by org policy iam.managed.disableServiceAccountApiKeyCreation and current identity lacks Org Policy Admin rights. Ask an administrator to update the policy, then click Resume.',
+      'Blocked by org policy iam.managed.disableServiceAccountApiKeyCreation and current identity lacks Org Policy Admin rights. Ask an authorized admin to keep enforcement on, preserve existing allowedServices, and append aiplatform.googleapis.com on this project, then click Resume.',
     policy_complex:
       'Complex inherited or conditional org policy detected; automatic edit skipped to prevent unintended changes. Ask an administrator to update, then click Resume.',
+    key_create_iam_required:
+      'Not blocked by org policy, but the current account lacks IAM roles required to create and bind a Vertex API key. Grant the listed project roles and vertex-express SA binding role, then click Resume.',
+    vertex_express_sa_missing:
+      'Expected vertex-express service account was not found in this project. Verify or initialize it on the right, then click Resume.',
     dom_changed:
       'Expected Google Cloud Console controls were not found (UI may have changed). Paused on the current page.',
     ambiguous_control:

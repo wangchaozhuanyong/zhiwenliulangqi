@@ -265,14 +265,18 @@ export class VtApiSessionGuard {
     const currentUrl = wc.getURL() || ''
     if (opts?.requireOfficialConsole) {
       if (isGoogleAuthUrl(currentUrl)) {
+        const lower = currentUrl.toLowerCase()
         const isMfa =
-          currentUrl.toLowerCase().includes('/challenge/') ||
-          currentUrl.toLowerCase().includes('totp') ||
-          currentUrl.toLowerCase().includes('mfa')
+          lower.includes('/challenge/') ||
+          lower.includes('confirmidentifier') ||
+          lower.includes('reauth') ||
+          lower.includes('rapt=') ||
+          lower.includes('totp') ||
+          lower.includes('mfa')
         return {
           ok: false,
           reason: isMfa ? 'mfa_required' : 'login_required',
-          detail: isMfa ? '检测到 Google 二次验证页面' : '检测到 Google 登录页面'
+          detail: isMfa ? '检测到 Google 身份重新验证页面' : '检测到 Google 登录页面'
         }
       }
       if (!isOfficialGoogleConsoleUrl(currentUrl)) {
@@ -447,8 +451,14 @@ export class VtApiSessionGuard {
       if (isOfficialGoogleConsoleUrl(url)) return
       if (isGoogleAuthUrl(url)) {
         const lower = url.toLowerCase()
-        const isMfa = lower.includes('/challenge/') || lower.includes('totp') || lower.includes('mfa')
-        fireDrift(isMfa ? 'mfa_required' : 'login_required', '页面跳转至 Google 登录或二次验证')
+        const isMfa =
+          lower.includes('/challenge/') ||
+          lower.includes('confirmidentifier') ||
+          lower.includes('reauth') ||
+          lower.includes('rapt=') ||
+          lower.includes('totp') ||
+          lower.includes('mfa')
+        fireDrift(isMfa ? 'mfa_required' : 'login_required', '页面跳转至 Google 登录或身份重新验证')
         return
       }
       fireDrift('unexpected_domain', '任务标签页已离开 Google Cloud 官方域')

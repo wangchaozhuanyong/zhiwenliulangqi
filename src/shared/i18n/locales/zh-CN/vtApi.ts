@@ -3,10 +3,10 @@ export const vtApi = {
   menuEntry: '执行 VT API',
   steps: {
     lock_session: '锁定会话',
-    select_project: '确认项目',
-    check_readiness: '检查可用性',
-    handle_policy: '处理策略',
-    create_key: '创建并回读',
+    select_project: '账号与项目',
+    check_readiness: '结算与 API',
+    handle_policy: '策略与权限',
+    create_key: '凭证页创建',
     check_sa_permission: '核对调用权限',
     verify_call: '单测 Carbon',
     deliver: '交付密钥'
@@ -14,11 +14,11 @@ export const vtApi = {
   status: {
     idle: '空闲',
     locking_session: '正在切换并锁定账号会话…',
-    selecting_project: '正在核对 Google Cloud 项目…',
-    checking_readiness: '正在检查登录态、权限与 Vertex AI API…',
-    handling_policy: '正在检查 API 密钥创建策略…',
-    creating_key: '正在点击创建 API 密钥…',
-    verifying_readback: '正在回读校验新凭证与权限范围…',
+    selecting_project: '正在核对右上角登录邮箱与完整项目 ID…',
+    checking_readiness: '正在检查企业结算账号关联与 aiplatform.googleapis.com…',
+    handling_policy: '正在区分检查组织策略与建 Key IAM 权限…',
+    creating_key: '正在通过「API 和服务 → 凭证」创建并绑定 vertex-express…',
+    verifying_readback: '正在回到凭证列表核对名称、绑定账号与 API 限制…',
     checking_sa_permission: '正在从密钥详情读取绑定服务账号并核对调用权限…',
     granting_sa_role: '正在当前项目为绑定服务账号补授 roles/aiplatform.user…',
     testing_call: '正在使用原 Key 单测 global / gemini-4-carbon…',
@@ -36,13 +36,19 @@ export const vtApi = {
     tab_closed: '任务专用标签页已被关闭，任务已暂停；点「继续」将在原会话重新打开并核验。',
     unexpected_domain: '页面已离开 Google Cloud 官方控制台域，已停止自动化点击。',
     login_required: '当前账号未登录 Google Cloud 或登录态已过期，请在右侧完成登录后点「继续」。',
-    mfa_required: '检测到 Google 安全验证（2FA），请在右侧完成验证后点「继续」。',
-    project_access_denied: '当前登录身份无权访问所选项目，请确认项目权限后点「继续」。',
-    billing_restricted: '当前项目结算状态受限或未启用结算，请在右侧处理结算问题后点「继续」。',
+    mfa_required: '检测到 Google 身份重新验证（2FA / 密码确认），请在右侧完成后点「继续」。',
+    tos_acceptance_required:
+      '检测到首次进入 Google Cloud 需要接受服务条款，请在右侧同意 Google Cloud 服务条款后点「继续」。',
+    project_access_denied: '当前登录身份无权访问所选项目或启用所需 API，请确认项目权限后点「继续」。',
+    billing_restricted: '当前项目未关联企业结算账号或结算状态受限，请在右侧关联/处理结算后点「继续」。',
     policy_admin_required:
-      '受组织策略 iam.managed.disableServiceAccountApiKeyCreation 拦截，当前身份缺少组织策略编辑权限。请由管理员处理后点「继续」重检有效策略。',
+      '受组织策略 iam.managed.disableServiceAccountApiKeyCreation 拦截，当前身份缺少组织策略管理员权限。请交由授权管理员在目标项目保留强制执行、保留现有 allowedServices 并追加 aiplatform.googleapis.com 后点「继续」。',
     policy_complex:
       '检测到复杂继承策略或条件规则，为避免误改已停止自动写入。请由管理员处理后点「继续」。',
+    key_create_iam_required:
+      '组织策略未拦截，但当前登录账号缺少创建与绑定 Vertex API Key 所需的 IAM 权限。请按下方清单补齐项目级角色与目标 vertex-express 服务账号绑定角色后点「继续」。',
+    vertex_express_sa_missing:
+      '目标项目未找到预期的 vertex-express 服务账号，请在右侧确认或先在 Vertex AI 启用/初始化该服务账号后点「继续」。',
     dom_changed: '未能匹配到预期的 Google 控制台页面结构（可能已改版），已停在当前页保留状态。',
     ambiguous_control: '页面匹配到多个同名操作控件，为防误操作已停止点击，请人工核对。',
     write_unconfirmed_retryable:

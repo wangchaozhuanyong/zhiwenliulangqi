@@ -19,8 +19,6 @@ const STEP_ORDER: readonly VtApiStepId[] = [
   'check_readiness',
   'handle_policy',
   'create_key',
-  'check_sa_permission',
-  'verify_call',
   'deliver'
 ]
 
@@ -299,6 +297,15 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
             <span className="cd-mono" style={{ fontWeight: 600 }}>
               {st.accountName}
             </span>
+            {st.loggedInEmail && (
+              <span
+                className="cd-mini-tag cd-mono"
+                style={{ background: 'rgba(59,130,246,0.18)', color: 'var(--cd-text)' }}
+                title="右上角核对到的 Google 登录邮箱"
+              >
+                邮箱: {st.loggedInEmail}
+              </span>
+            )}
             {st.projectId && (
               <span
                 className="cd-mini-tag cd-mono"
@@ -307,24 +314,24 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
                 项目: {st.projectId}
               </span>
             )}
-            {(st.boundServiceAccount || st.credential?.boundServiceAccount) && (
+            {(st.boundServiceAccount || st.credential?.boundServiceAccount || st.expectedServiceAccount) && (
               <span
                 className="cd-mini-tag cd-mono"
                 style={{ background: 'rgba(0,0,0,0.16)', color: 'var(--cd-text)' }}
-                title="Key 实际绑定的服务账号邮箱"
+                title="Key 绑定的 vertex-express 服务账号邮箱"
               >
-                SA: {st.boundServiceAccount || st.credential?.boundServiceAccount}
+                SA: {st.boundServiceAccount || st.credential?.boundServiceAccount || st.expectedServiceAccount}
               </span>
             )}
             <span className="cd-mini-tag" style={{ background: 'rgba(0,0,0,0.14)' }}>
               {t(`vtApi.status.${st.status}`)}
             </span>
 
-            {/* 8 步进度节点 */}
+            {/* 6 步进度节点 */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
               {STEP_ORDER.map((stepId, idx) => {
-                const done = isVerified ? true : idx < stepIdx
-                const current = !isVerified && idx === stepIdx
+                const done = isDelivered ? true : idx < stepIdx
+                const current = !isDelivered && idx === stepIdx
                 return (
                   <span
                     key={stepId}
@@ -427,7 +434,73 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
           </div>
         </div>
 
-        {/* 绑定服务账号缺少调用权限时的显式授权对象摘要（可复制项目 ID 与服务账号邮箱交管理员处理） */}
+        {/* 诊断卡片 1：组织策略拦截（严格区分于建 Key IAM 缺权） */}
+        {st.policyBlockInfo && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+              padding: '6px 9px',
+              borderRadius: 6,
+              background: 'rgba(0,0,0,0.18)',
+              border: '1px solid rgba(245,158,11,0.42)',
+              fontSize: 11.5,
+              userSelect: 'text'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ color: 'var(--cd-amber)' }}>组织策略拦截（需授权管理员处理）</strong>
+              <span className="cd-mono">项目 ID: {st.policyBlockInfo.projectId}</span>
+              <span className="cd-mono">策略: {st.policyBlockInfo.constraintName}</span>
+              {st.policyBlockInfo.loggedInEmail && (
+                <span className="cd-mono">当前邮箱: {st.policyBlockInfo.loggedInEmail}</span>
+              )}
+            </div>
+            <div style={{ color: 'var(--cd-text-muted)', lineHeight: 1.45 }}>
+              处理要求：在目标项目保留强制执行，在 <span className="cd-mono">allowedServices</span> 保留现有项（
+              <span className="cd-mono">
+                {st.policyBlockInfo.existingAllowedServices.length > 0
+                  ? st.policyBlockInfo.existingAllowedServices.join(', ')
+                  : '保留原有允许服务'}
+              </span>
+              ）并追加 <span className="cd-mono">{st.policyBlockInfo.serviceToAppend}</span>；临时授予组织政策管理员改完撤回后，点「继续」。
+            </div>
+          </div>
+        )}
+
+        {/* 诊断卡片 2：建 Key 所需的 IAM 权限不足（企业子邮箱补权清单） */}
+        {st.keyCreationIamCheck && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+              padding: '6px 9px',
+              borderRadius: 6,
+              background: 'rgba(0,0,0,0.18)',
+              border: '1px solid rgba(239,68,68,0.42)',
+              fontSize: 11.5,
+              userSelect: 'text'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ color: 'var(--cd-red)' }}>建 Key IAM 权限不足（非组织策略拦截）</strong>
+              <span className="cd-mono">项目 ID: {st.keyCreationIamCheck.projectId}</span>
+              {st.keyCreationIamCheck.loggedInEmail && (
+                <span className="cd-mono">登录邮箱: {st.keyCreationIamCheck.loggedInEmail}</span>
+              )}
+              <span className="cd-mono">绑定 SA: {st.keyCreationIamCheck.targetServiceAccount}</span>
+            </div>
+            <div style={{ color: 'var(--cd-text-muted)', lineHeight: 1.45 }}>
+              项目级补齐：<span className="cd-mono">{st.keyCreationIamCheck.requiredProjectRoles.join(' · ')}</span>
+              ；仅在 <span className="cd-mono">{st.keyCreationIamCheck.targetServiceAccount}</span> 上授予：
+              <span className="cd-mono">{st.keyCreationIamCheck.requiredSaRoles.join(' · ')}</span>。补权后点「继续」。
+            </div>
+          </div>
+        )}
+
+        {/* 绑定服务账号缺少调用权限时的显式授权对象摘要（保留向后兼容） */}
         {st.saPermissionCheck && !st.saPermissionCheck.hasPredictPermission && (
           <div
             style={{

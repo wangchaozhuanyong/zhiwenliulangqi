@@ -17,29 +17,189 @@ import {
   extractProjectIdFromUrl,
   isValidProjectId,
   isValidServiceAccountEmail,
+  isValidUserEmail,
   maskApiKeyValue,
   redactSensitiveText
 } from './redaction'
 
+/**
+ * 注入到各控制台只读探测脚本内的共享辅助函数（纯字符串、零 innerHTML、零 eval）：
+ * 1. 读取右上角当前登录 Google 邮箱与企业域名（优先 window.pantheon_account_chooser_data，兜底顶栏按钮属性）；
+ * 2. 精准识别登录过期、身份重新验证/2FA（含子邮箱首次重验）、以及 Google Cloud 服务条款接受页。
+ */
+const CONSOLE_IDENTITY_AND_AUTH_JS = `
+  const readLoggedInIdentity = () => {
+    const emailRe = /[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\\.[a-z]{2,24}/i;
+    const isUserEmail = (s) => {
+      if (!s) return false;
+      const c = s.trim().toLowerCase();
+      return emailRe.test(c) && !c.endsWith('.gserviceaccount.com');
+    };
+    let loggedInEmail = null;
+    let loggedInOrgDomain = null;
+    try {
+      const rawChooser = window.pantheon_account_chooser_data;
+      if (typeof rawChooser === 'string' && rawChooser.trim().startsWith('[')) {
+        const parsed = JSON.parse(rawChooser);
+        const acct = Array.isArray(parsed) ? parsed[1] : null;
+        if (Array.isArray(acct)) {
+          for (const candidate of [acct[4], acct[10], ...acct]) {
+            if (typeof candidate === 'string' && isUserEmail(candidate)) {
+              loggedInEmail = candidate.trim().toLowerCase();
+              break;
+            }
+          }
+          for (const item of acct) {
+            if (Array.isArray(item) && item[0] === 'p6n.gas' && typeof item[1] === 'string' && item[1].includes('.')) {
+              loggedInOrgDomain = item[1].trim().toLowerCase();
+              break;
+            }
+          }
+        }
+      }
+    } catch {}
+    if (!loggedInEmail) {
+      const topEls = [...document.querySelectorAll('header a, header button, [role="banner"] a, [role="banner"] button, a[aria-label*="Google"], button[aria-label*="Google"], [aria-label*="@"], [title*="@"], img[alt*="@"]')];
+      for (const el of topEls) {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0, width: 0 };
+        if (r.top > 110) continue;
+        const blob = [
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('title') || '',
+          el.getAttribute('alt') || '',
+          el.textContent || ''
+        ].join(' ');
+        const hits = blob.match(/[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\\.[a-z]{2,24}/gi) || [];
+        const hit = hits.find((h) => isUserEmail(h));
+        if (hit) {
+          loggedInEmail = hit.trim().toLowerCase();
+          break;
+        }
+      }
+    }
+    return { loggedInEmail, loggedInOrgDomain };
+  };
+
+  const detectConsoleAuthState = (href, bodyText) => {
+    const lowerHref = (href || '').toLowerCase();
+    const lowerBody = (bodyText || '').toLowerCase();
+    const isVis = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      lowerHref.includes('confirmidentifier') ||
+      lowerHref.includes('reauth') ||
+      lowerHref.includes('rapt=') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份|驗證您的身分|重新验证|重新驗證|confirm it'?s you|确认是您本人|confirm your identity|re-enter your password|再次输入您的密码/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') ||
+        lowerHref.includes('/servicelogin') ||
+        (lowerBody.includes('sign in') && lowerBody.includes('google account') && !lowerHref.includes('console.cloud.google.com')));
+
+    let needTos = false;
+    if (!needLogin && !needMfa && lowerHref.includes('console.cloud.google.com')) {
+      const hasTosHeading =
+        /terms of service|服务条款|服務條款|welcome to google cloud|欢迎使用\\s*google\\s*cloud|歡迎使用\\s*google\\s*cloud/.test(lowerBody);
+      if (hasTosHeading) {
+        const agreeBtn = [...document.querySelectorAll('button, [role="button"]')].filter(isVis).find((el) => {
+          const txt = ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+          return /^(?:同意并继续|同意並繼續|接受并继续|同意条款|agree\\s+and\\s+continue|accept\\s+and\\s+continue|accept\\s+terms)$/i.test(txt);
+        });
+        const tosCheckbox = [...document.querySelectorAll('mat-checkbox, input[type="checkbox"], [role="checkbox"]')].filter(isVis).find((el) => {
+          const container = el.closest('mat-checkbox, label, .mdc-form-field, [role="dialog"], mat-dialog-container, form, div') || el;
+          return /terms of service|服务条款|服務條款|google cloud.*条款|google cloud.*terms/i.test((container.innerText || container.textContent || ''));
+        });
+        if (agreeBtn || tosCheckbox) {
+          needTos = true;
+        }
+      }
+    }
+    return { needLogin, needMfa, needTos };
+  };
+`
+
 export interface ProjectDiscoverySnapshot {
   href: string
+  loggedInEmail: string | null
+  loggedInOrgDomain: string | null
   needLogin: boolean
   needMfa: boolean
+  needTos: boolean
   accessDenied: boolean
   currentProjectId: string | null
   projects: VtApiProjectOption[]
   loading: boolean
 }
 
-export interface VertexApiLibrarySnapshot {
+export interface ProjectBillingInspectionSnapshot {
   href: string
+  loggedInEmail: string | null
   needLogin: boolean
   needMfa: boolean
+  needTos: boolean
+  loading: boolean
+  status: 'linked' | 'not_linked' | 'suspended' | 'no_view_permission' | 'unknown'
+  billingAccountId: string | null
+  billingAccountName: string | null
+  detail: string
+}
+
+export interface VertexApiLibrarySnapshot {
+  href: string
+  loggedInEmail: string | null
+  needLogin: boolean
+  needMfa: boolean
+  needTos: boolean
   accessDenied: boolean
   billingRestricted: boolean
+  missingEnablePermission: boolean
   state: 'enabled' | 'not_enabled' | 'enabling' | 'ambiguous' | 'unknown'
   enableButtonCount: number
   loading: boolean
+}
+
+export interface ApisCredentialsPageSnapshot {
+  href: string
+  loggedInEmail: string | null
+  needLogin: boolean
+  needMfa: boolean
+  needTos: boolean
+  accessDenied: boolean
+  billingRestricted: boolean
+  loading: boolean
+  createCredentialsButtonState: 'enabled' | 'disabled_iam' | 'disabled_other' | 'ambiguous' | 'not_found'
+  createCredentialsHint: string
+  policyBlocked: boolean
+  policyConstraintFound: boolean
+  keys: ApiKeyRowMetadata[]
+  visibleServiceAccounts: string[]
+}
+
+export interface CredentialsCreateKeyOutcome {
+  ok: boolean
+  writeSubmitted: boolean
+  submittedDisplayName: string
+  outcome:
+    | 'submitted_ok'
+    | 'policy_blocked'
+    | 'iam_missing_api_keys_admin'
+    | 'iam_missing_service_usage_viewer'
+    | 'iam_missing_sa_viewer'
+    | 'iam_missing_sa_binding'
+    | 'iam_missing_generic'
+    | 'vertex_express_sa_missing'
+    | 'api_not_enabled'
+    | 'ambiguous'
+    | 'dom_changed'
+    | 'error'
+  detail: string
+  dialogSeen?: boolean
 }
 
 export interface ApiKeyRowMetadata {
@@ -118,8 +278,10 @@ export interface GeminiApiKeysPageSnapshot {
 
 export interface OrgPolicyInspectionSnapshot {
   href: string
+  loggedInEmail: string | null
   needLogin: boolean
   needMfa: boolean
+  needTos: boolean
   accessDenied: boolean
   loading: boolean
   canEdit: boolean
@@ -137,13 +299,16 @@ export interface ClickActionOutcome {
   detail?: string
 }
 
-/** 通用只读探测：发现当前页面项目 ID 与当前登录身份有访问权的全部 Google Cloud 项目 */
+/** 通用只读探测：发现当前右上角登录邮箱、当前页面项目 ID 与当前登录身份有访问权的全部 Google Cloud 项目（严格按完整 projectId 区分同名项目） */
 export async function inspectProjectsOnConsole(wc: WebContents): Promise<ProjectDiscoverySnapshot> {
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
+      loggedInOrgDomain: null,
       needLogin: false,
       needMfa: false,
+      needTos: false,
       accessDenied: false,
       currentProjectId: null,
       projects: [],
@@ -152,20 +317,13 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
   }
 
   const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
     const href = location.href || '';
-    const lowerHref = href.toLowerCase();
-    const bodyText = (document.body?.innerText || '').slice(0, 12000);
+    const bodyText = (document.body?.innerText || '').slice(0, 14000);
     const lowerBody = bodyText.toLowerCase();
+    const { loggedInEmail, loggedInOrgDomain } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
 
-    const needMfa =
-      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
-      lowerHref.includes('/signin/challenge/') ||
-      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
-    const needLogin =
-      !needMfa &&
-      (lowerHref.includes('accounts.google.com') ||
-        lowerHref.includes('/servicelogin') ||
-        (lowerBody.includes('sign in') && lowerBody.includes('google account') && !lowerHref.includes('console.cloud.google.com')));
     const accessDenied =
       /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问/.test(lowerBody);
 
@@ -177,38 +335,49 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
     const found = new Map();
     const pidRe = /^(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,30}[a-z0-9]$/;
     const pNumRe = /^\\d{8,16}$/;
+    const reservedSlugs = new Set([
+      'billing', 'welcome', 'iam-admin', 'agent-platform', 'vertex-ai', 'projectselector2', 'cloud-resource-manager'
+    ]);
 
     const pushProj = (pid, name, num) => {
-      if (!pid || !pidRe.test(pid)) return;
-      if (['billing', 'welcome', 'iam-admin', 'agent-platform', 'vertex-ai', 'projectselector2'].includes(pid)) return;
+      if (!pid || !pidRe.test(pid) || reservedSlugs.has(pid)) return;
+      const cleanName = (name || pid).replace(/\\s+/g, ' ').trim().slice(0, 100);
       const prev = found.get(pid);
       if (!prev) {
         found.set(pid, {
           projectId: pid,
-          name: (name || pid).trim().slice(0, 100),
+          name: cleanName || pid,
           projectNumber: num && pNumRe.test(num) ? num : undefined
         });
-      } else if (name && prev.name === pid) {
-        prev.name = name.trim().slice(0, 100);
+      } else if (cleanName && cleanName !== pid && prev.name === pid) {
+        prev.name = cleanName;
       }
     };
 
-    // 1. 解析资源管理器 / 项目选择表格行（table tr / [role="row"]）
+    // 1. 解析资源管理器 / 项目选择表格行（table tr / [role="row"]），严格使用 innerText 避免 Angular 隐藏读屏节点导致 textContent 重复两遍
     const rows = document.querySelectorAll('table tr, [role="row"]');
     for (const row of rows) {
-      const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')].map((c) =>
-        (c.textContent || '').replace(/\\s+/g, ' ').trim()
+      const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"], [role="rowheader"]')].map((c) =>
+        (c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim()
       );
       if (cells.length >= 2) {
         let pid = '';
         let name = '';
         let num = '';
         for (const cell of cells) {
-          if (!pid && pidRe.test(cell)) {
+          if (!pid && pidRe.test(cell) && !reservedSlugs.has(cell)) {
             pid = cell;
           } else if (!num && pNumRe.test(cell)) {
             num = cell;
-          } else if (!name && cell.length > 0 && cell.length < 80 && !/^\\d+$/.test(cell)) {
+          } else if (
+            !name &&
+            cell.length > 0 &&
+            cell.length < 80 &&
+            !/^\\d+$/.test(cell) &&
+            !/^[-—–]+$/.test(cell) &&
+            !/^(?:myr|usd|rm|a\\$|\\$)[0-9.,]+$/i.test(cell) &&
+            !/^\\d{4}年\\d{1,2}月\\d{1,2}日$/.test(cell)
+          ) {
             name = cell;
           }
         }
@@ -243,7 +412,6 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       const p = u.searchParams.get('project');
       if (p && pidRe.test(p)) {
         currentPid = p;
-        // 尝试从顶部项目切换按钮拿显示名
         const switcher = document.querySelector('cfc-switcher-button, button[aria-label*="项目"], button[aria-label*="project" i]');
         const swText = switcher ? (switcher.textContent || '').replace(/\\s+/g, ' ').trim() : '';
         pushProj(p, swText && swText.length < 60 ? swText : p, '');
@@ -258,11 +426,14 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
 
     return {
       href,
+      loggedInEmail,
+      loggedInOrgDomain,
       needLogin,
       needMfa,
+      needTos,
       accessDenied,
       currentProjectId: currentPid,
-      projects: list.slice(0, 80),
+      projects: list.slice(0, 120),
       loading
     };
   })()`)) as ProjectDiscoverySnapshot
@@ -271,8 +442,115 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
   const cleanProjects = (raw.projects || []).filter((p) => isValidProjectId(p.projectId))
   return {
     ...raw,
-    currentProjectId: raw.currentProjectId && isValidProjectId(raw.currentProjectId) ? raw.currentProjectId : urlPid,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null,
+    loggedInOrgDomain:
+      typeof raw.loggedInOrgDomain === 'string' && raw.loggedInOrgDomain.includes('.')
+        ? raw.loggedInOrgDomain.trim().toLowerCase()
+        : null,
+    currentProjectId:
+      raw.currentProjectId && isValidProjectId(raw.currentProjectId) ? raw.currentProjectId : urlPid,
     projects: cleanProjects
+  }
+}
+
+/** Step 3A 只读探测：检查目标项目是否关联企业结算账号（/billing/linkedaccount?project=<pid>） */
+export async function inspectProjectBillingLink(
+  wc: WebContents
+): Promise<ProjectBillingInspectionSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      loggedInEmail: null,
+      needLogin: false,
+      needMfa: false,
+      needTos: false,
+      loading: false,
+      status: 'unknown',
+      billingAccountId: null,
+      billingAccountName: null,
+      detail: ''
+    }
+  }
+
+  const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
+    const href = location.href || '';
+    const bodyText = (document.body?.innerText || '').slice(0, 14000);
+    const lowerBody = bodyText.toLowerCase();
+    const { loggedInEmail } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
+
+    const billingIdMatch = /\\/billing\\/([0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6})/i.exec(href);
+    const billingAccountId = billingIdMatch ? billingIdMatch[1].toUpperCase() : null;
+
+    const isSuspended =
+      /billing account.*(?:closed|suspended|disabled)|account is closed|delinquent|结算账号已关闭|结算账号已停用|結算帳戶已關閉|結算帳戶已停用|账号已暂停|帐号已暂停|欠费停用/.test(
+        lowerBody
+      );
+    const isNotLinked =
+      /this project has no billing account|no billing account|billing is disabled|not linked to a billing account|此项目没有结算账号|此專案沒有結算帳戶|没有关联的结算账号|未关联结算账号|未啟用結算|未启用结算|结算功能已停用/.test(
+        lowerBody
+      ) ||
+      (!billingAccountId &&
+        /link a billing account|关联结算账号|連結結算帳戶/.test(lowerBody) &&
+        !/管理结算账号|manage billing account|费用摘要|cost overview|您的总费用/.test(lowerBody));
+
+    const noViewPermission =
+      !billingAccountId &&
+      /you do not have sufficient permissions|permission denied|billing\\.resourceassociations|billing\\.accounts\\.get|您没有足够的权限|您沒有足夠的權限|无权访问|無權存取/.test(
+        lowerBody
+      );
+
+    const hasLinkedOverview =
+      Boolean(billingAccountId) ||
+      /管理结算账号|manage billing account|付费账号|paid account|费用摘要|您的总费用|my billing account|我的结算账号/.test(
+        lowerBody
+      );
+
+    let status = 'unknown';
+    let detail = '';
+    if (isSuspended) {
+      status = 'suspended';
+      detail = '结算账号已关闭、停用或欠费受限';
+    } else if (isNotLinked) {
+      status = 'not_linked';
+      detail = '项目尚未关联有效的结算账号';
+    } else if (hasLinkedOverview) {
+      status = 'linked';
+      detail = billingAccountId ? '已关联结算账号 ' + billingAccountId : '已检测到关联结算账号';
+    } else if (noViewPermission) {
+      status = 'no_view_permission';
+      detail = '当前登录账号缺少结算查看权限（常见于最小权限子邮箱）';
+    }
+
+    const loading =
+      status === 'unknown' &&
+      !needLogin &&
+      !needMfa &&
+      !needTos &&
+      Boolean(
+        document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') ||
+          bodyText.trim().length < 200
+      );
+
+    return {
+      href,
+      loggedInEmail,
+      needLogin,
+      needMfa,
+      needTos,
+      loading,
+      status,
+      billingAccountId,
+      billingAccountName: null,
+      detail
+    };
+  })()`)) as ProjectBillingInspectionSnapshot
+
+  return {
+    ...raw,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null,
+    detail: redactSensitiveText(raw.detail || '')
   }
 }
 
@@ -294,33 +572,32 @@ export async function openProjectSwitcherReadOnly(wc: WebContents): Promise<bool
     .catch(() => false)) as boolean
 }
 
-/** Step 3：检查目标项目的 Vertex AI API (aiplatform.googleapis.com) 启用与资格状态 */
+/** Step 3B：检查目标项目的 Vertex AI API (aiplatform.googleapis.com) 启用与资格状态 */
 export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexApiLibrarySnapshot> {
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
       needLogin: false,
       needMfa: false,
+      needTos: false,
       accessDenied: false,
       billingRestricted: false,
+      missingEnablePermission: false,
       state: 'unknown',
       enableButtonCount: 0,
       loading: false
     }
   }
 
-  return (await wc.executeJavaScript(`(() => {
+  const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
     const href = location.href || '';
     const lowerHref = href.toLowerCase();
     const bodyText = (document.body?.innerText || '').slice(0, 12000);
     const lowerBody = bodyText.toLowerCase();
-
-    const needMfa =
-      lowerHref.includes('/signin/challenge/') ||
-      /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
-    const needLogin =
-      !needMfa &&
-      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const { loggedInEmail } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
 
     const accessDenied =
       /you do not have sufficient permissions|permission denied|doesn'?t have permission|您没有足够的权限|您沒有足夠的權限|没有访问.*权限|无权访问/.test(lowerBody);
@@ -345,7 +622,7 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
     });
     const manageBtns = buttons.filter((el) => {
       const txt = labelOf(el);
-      return /^(?:管理|manage|停用 api|disable api)$/i.test(txt);
+      return /^(?:管理|manage|停用 api|disable api|试用此 api|try this api)$/i.test(txt);
     });
 
     const onApiDetailRoute = /\\/apis\\/api\\/aiplatform\\.googleapis\\.com\\/(?:overview|metrics|quotas|credentials)/i.test(
@@ -357,11 +634,26 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
       manageBtns.length > 0;
     const isEnabling = /enabling|正在启用|正在啟用/i.test(bodyText);
 
+    const enableDisabled =
+      enableBtns.length === 1 &&
+      Boolean(
+        enableBtns[0].disabled ||
+          enableBtns[0].getAttribute('aria-disabled') === 'true' ||
+          enableBtns[0].classList.contains('mat-button-disabled') ||
+          enableBtns[0].classList.contains('mdc-button--disabled')
+      );
+    const missingEnablePermission =
+      !hasEnabledBadge &&
+      (enableDisabled || /serviceusage\\.services\\.enable|需要.*启用.*权限|do not have permission to enable/i.test(bodyText));
+
     const loading =
       !hasEnabledBadge &&
       enableBtns.length === 0 &&
       !accessDenied &&
       !billingRestricted &&
+      !needLogin &&
+      !needMfa &&
+      !needTos &&
       Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
 
     let state = 'unknown';
@@ -372,15 +664,23 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
 
     return {
       href,
+      loggedInEmail,
       needLogin,
       needMfa,
+      needTos,
       accessDenied,
       billingRestricted,
+      missingEnablePermission,
       state,
       enableButtonCount: enableBtns.length,
       loading
     };
   })()`)) as VertexApiLibrarySnapshot
+
+  return {
+    ...raw,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null
+  }
 }
 
 /** Step 3 写入原语：用户原生确认后，在 aiplatform.googleapis.com 详情页点击一次「启用」 */
@@ -535,7 +835,7 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
         cells.find((c) => /gemini|vertex|aiplatform|api|限制|restrict|unrestricted|无限制/i.test(c)) || '';
 
       const isVertexRestricted =
-        /gemini\\s*platform|gemini\\s*平台|vertex\\s*ai|aiplatform\\.googleapis\\.com|generative\\s*language/i.test(
+        /agent\\s*platform\\s*api|gemini\\s*platform|gemini\\s*平台|vertex\\s*ai|aiplatform\\.googleapis\\.com|generative\\s*language/i.test(
           restrictionCell + ' ' + rowText
         );
       const isSyncing = /creating|pending|syncing|正在创建|创建中|同步中|建立中/i.test(rowText);
@@ -592,13 +892,15 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
   }
 }
 
-/** Step 4 只读探测：检查目标项目的组织策略页（判断编辑权、现有 allowedServices 与复杂规则） */
+/** Step 4 只读探测：检查目标项目的组织策略页（精确区分已配置有效策略与内置限制条件描述，防误判条件规则） */
 export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyInspectionSnapshot> {
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
       needLogin: false,
       needMfa: false,
+      needTos: false,
       accessDenied: false,
       loading: false,
       canEdit: false,
@@ -612,19 +914,14 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
   }
 
   const targetSvc = JSON.stringify(VT_API_TARGET_SERVICE)
-  return (await wc.executeJavaScript(`(() => {
+  const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
     const href = location.href || '';
-    const lowerHref = href.toLowerCase();
-    const bodyText = (document.body?.innerText || '').slice(0, 16000);
+    const bodyText = (document.body?.innerText || '').slice(0, 18000);
     const lowerBody = bodyText.toLowerCase();
     const targetService = ${targetSvc};
-
-    const needMfa =
-      lowerHref.includes('/signin/challenge/') ||
-      /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
-    const needLogin =
-      !needMfa &&
-      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const { loggedInEmail } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
 
     const isVisible = (el) => {
       const r = el.getBoundingClientRect();
@@ -636,7 +933,7 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
         .replace(/\\s+/g, ' ')
         .trim();
 
-    const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const buttons = [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
     const editBtns = buttons.filter((el) => {
       const txt = labelOf(el);
       return /^(?:管理政策|管理策略|编辑政策|编辑策略|管理規則|manage policy|edit policy)$/i.test(txt);
@@ -651,48 +948,90 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       (b) =>
         !b.disabled &&
         b.getAttribute('aria-disabled') !== 'true' &&
-        !b.classList.contains('mat-button-disabled')
+        !b.classList.contains('mat-button-disabled') &&
+        !b.classList.contains('mdc-button--disabled')
     );
 
-    const canEdit = enabledEditBtns.length === 1 && !missingAdminText;
+    const canEdit = enabledEditBtns.length >= 1 && !missingAdminText;
 
-    // 检测复杂继承、条件表达式（CEL Condition）或多条冲突规则
-    let isComplex = false;
-    let complexReason = null;
-    if (/condition\\s*:|条件\\s*[:：]|條件\\s*[:：]|cel\\s*expression|conditional rule|条件规则/i.test(bodyText)) {
-      isComplex = true;
-      complexReason = '检测到条件策略规则（Condition / CEL）';
-    } else if (/dry[- ]?run|试运行|試運行/i.test(bodyText) && /merge with parent|与父级合并|與父層合併/i.test(bodyText)) {
-      isComplex = true;
-      complexReason = '检测到复杂父级合并与试运行策略';
-    }
+    // 关键：严格在「限制条件详情 / Constraint details」之前截取有效/已配置策略正文，
+    // 避免把内置托管限制条件的 CEL 说明（条件 !(size(resource.targets)...)）和顶部「试运行」标签误判为复杂规则！
+    const detailsSplitRe = /限制条件详情|限制條件詳情|constraint\\s*details/i;
+    const detailsIdx = bodyText.search(detailsSplitRe);
+    const policyMainText = detailsIdx > 0 ? bodyText.slice(0, detailsIdx) : bodyText;
+    const detailsText = detailsIdx > 0 ? bodyText.slice(detailsIdx) : '';
 
-    // 抽取已确认的 allowedServices (*.googleapis.com)
-    const svcMatches = bodyText.match(/\\b[a-z0-9-]+\\.googleapis\\.com\\b/gi) || [];
-    const existingAllowedServices = [...new Set(svcMatches.map((s) => s.toLowerCase()))];
-    const alreadyAllowsTarget = existingAllowedServices.includes(targetService);
+    // 抽取已配置的 allowedServices（排除约束资源类型 iam.googleapis.com）
+    const extractServices = (txt) => {
+      const hits = txt.match(/\\b[a-z0-9-]+\\.googleapis\\.com\\b/gi) || [];
+      return [...new Set(hits.map((s) => s.toLowerCase()).filter((s) => s !== 'iam.googleapis.com'))];
+    };
+
+    const configuredAllowedServices = extractServices(policyMainText);
+    const defaultSplitRe = /默认参数|預設參數|default\\s*parameters/i;
+    const defIdx = detailsText.search(defaultSplitRe);
+    const defaultAllowedServices = defIdx >= 0 ? extractServices(detailsText.slice(defIdx)) : [];
+    const existingAllowedServices =
+      configuredAllowedServices.length > 0 ? configuredAllowedServices : defaultAllowedServices;
 
     let enforcementState = 'unknown';
-    if (/not enforced|未强制执行|未強制執行|inactive|未生效/i.test(bodyText)) {
+    if (/not enforced|未强制执行|未強制執行|未实施|未實施|inactive/i.test(policyMainText)) {
       enforcementState = 'not_enforced';
-    } else if (/enforced|已强制执行|已強制執行|强制执行|強制執行|active/i.test(bodyText)) {
+    } else if (/enforced|已强制执行|已強制執行|强制执行|強制執行|已实施|已實施|active/i.test(policyMainText)) {
       enforcementState = 'enforced';
+    }
+
+    const alreadyAllowsTarget =
+      enforcementState === 'not_enforced' ||
+      configuredAllowedServices.includes(targetService);
+
+    // 仅检测已配置规则中的真实复杂条件（Rule 2 / 非空条件表达式 / 父级合并）
+    let isComplex = false;
+    let complexReason = null;
+    if (/\\brule\\s*2\\b|规则\\s*2|規則\\s*2/i.test(policyMainText)) {
+      isComplex = true;
+      complexReason = '检测到多条策略规则（Rule 2+），为避免覆盖已停止自动写入';
+    } else if (/merge with parent|与父级合并|與父層合併/i.test(policyMainText)) {
+      isComplex = true;
+      complexReason = '检测到与父级合并的复杂策略继承';
+    } else {
+      const condMatch = policyMainText.match(/(?:^|\\n)\\s*(?:condition|条件|條件)\\s*[:：]?\\s*([^\\n]{2,120})/i);
+      if (
+        condMatch &&
+        !/^(?:[-—–]+|none|无|無|此政策未设置条件|no condition)$/i.test(condMatch[1].trim()) &&
+        !/限制条件|constraint/i.test(condMatch[1])
+      ) {
+        isComplex = true;
+        complexReason = '检测到已配置的条件规则：' + condMatch[1].trim().slice(0, 60);
+      }
     }
 
     const accessDenied =
       !canEdit &&
-      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限/.test(lowerBody);
+      (/you do not have sufficient permissions|permission denied|orgpolicy\\.policies\\.|orgpolicy\\.policy\\.get|您没有足够的权限|您沒有足夠的權限|无权查看|无权访问/.test(
+        lowerBody
+      ) ||
+        (editBtns.length === 0 &&
+          configuredAllowedServices.length === 0 &&
+          enforcementState === 'unknown' &&
+          /权限|permission|forbidden/i.test(bodyText)));
 
     const loading =
+      !needLogin &&
+      !needMfa &&
+      !needTos &&
       editBtns.length === 0 &&
       !missingAdminText &&
       !accessDenied &&
+      enforcementState === 'unknown' &&
       Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
 
     return {
       href,
+      loggedInEmail,
       needLogin,
       needMfa,
+      needTos,
       accessDenied,
       loading,
       canEdit,
@@ -704,6 +1043,707 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       editButtonCount: editBtns.length
     };
   })()`)) as OrgPolicyInspectionSnapshot
+
+  return {
+    ...raw,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null
+  }
+}
+
+/**
+ * 2026 企业实测跑通入口只读探测：检查「API 和服务 → 凭证」（/apis/credentials?project=<pid>）
+ * - 核对「创建凭证 / Create credentials」按钮状态与 IAM 提示；
+ * - 读取 API 密钥列表全部行（名称、resourceId、Bound account、创建日期、限制、detailHref）；
+ * - 顺带读取页面下方「服务账号」列表，快速判断 Service Account Viewer 权限与 vertex-express 存在性。
+ */
+export async function inspectApisCredentialsPage(
+  wc: WebContents
+): Promise<ApisCredentialsPageSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      loggedInEmail: null,
+      needLogin: false,
+      needMfa: false,
+      needTos: false,
+      accessDenied: false,
+      billingRestricted: false,
+      loading: false,
+      createCredentialsButtonState: 'not_found',
+      createCredentialsHint: '',
+      policyBlocked: false,
+      policyConstraintFound: false,
+      keys: [],
+      visibleServiceAccounts: []
+    }
+  }
+
+  const constraint = JSON.stringify(VT_API_CONSTRAINT_NAME)
+  const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
+    const href = location.href || '';
+    const bodyText = (document.body?.innerText || '').slice(0, 22000);
+    const lowerBody = bodyText.toLowerCase();
+    const constraintName = ${constraint}.toLowerCase();
+    const { loggedInEmail } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
+
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问/.test(lowerBody);
+    const billingRestricted =
+      /billing must be enabled|enable billing|billing account.*suspended|需要启用结算|必须启用结算|结算账号已停用/.test(lowerBody);
+
+    const isVisible = (el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const labelOf = (el) =>
+      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+
+    const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const createCredBtns = buttons.filter((el) => {
+      const combined = labelOf(el) + ' ' + (el.getAttribute('aria-label') || '');
+      return /(?:^|\\s)(?:\\+?\\s*)?(?:创建凭[证据]|建立憑證|create\\s*credentials)(?:\\s|$)/i.test(combined);
+    });
+    const topCreateBtns = createCredBtns.filter((b) => !createCredBtns.some((o) => o !== b && o.contains(b)));
+
+    const policyConstraintFound =
+      lowerBody.includes(constraintName) ||
+      lowerBody.includes('disableserviceaccountapikeycreation') ||
+      lowerBody.includes('disableapikeycreation');
+    const policyBlocked =
+      policyConstraintFound ||
+      /组织政策不允许使用\\s*api\\s*密钥|組織政策不允許使用\\s*api\\s*金鑰|organization policy does not allow api keys/i.test(
+        bodyText
+      );
+
+    let createCredentialsButtonState = 'not_found';
+    let createCredentialsHint = '';
+    if (topCreateBtns.length > 1) {
+      createCredentialsButtonState = 'ambiguous';
+    } else if (topCreateBtns.length === 1) {
+      const btn = topCreateBtns[0];
+      const disabled = Boolean(
+        btn.disabled ||
+          btn.getAttribute('aria-disabled') === 'true' ||
+          btn.classList.contains('mat-button-disabled') ||
+          btn.classList.contains('mdc-button--disabled')
+      );
+      const iamCheck = btn.getAttribute('cfciamcheck') || '';
+      const iamTooltip = btn.getAttribute('cfciamnopermissiontooltip') || btn.getAttribute('title') || '';
+      if (!disabled) {
+        createCredentialsButtonState = 'enabled';
+      } else if (iamCheck || iamTooltip || /权限|permission/i.test(iamTooltip)) {
+        createCredentialsButtonState = 'disabled_iam';
+        createCredentialsHint = (iamTooltip || iamCheck).trim();
+      } else {
+        createCredentialsButtonState = 'disabled_other';
+        createCredentialsHint = iamTooltip.trim();
+      }
+    }
+
+    const secretRe = /\\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\\.[0-9A-Za-z._-]{20,})\\b/g;
+    const scrub = (s) => (s || '').replace(secretRe, '[REDACTED]').replace(/\\s+/g, ' ').trim();
+    const saEmailRe = /[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\\.(?:iam\\.)?gserviceaccount\\.com/i;
+
+    const keys = [];
+    const visibleServiceAccounts = [];
+    const tables = [...document.querySelectorAll('table')];
+    for (const table of tables) {
+      const rows = [...table.querySelectorAll('tbody tr, tr')];
+      for (const row of rows) {
+        const keyLink = row.querySelector('a[href*="/apis/credentials/key/"], a[href*="/credentials/key/"]');
+        if (keyLink) {
+          const cells = [...row.querySelectorAll('td')].map((c) => scrub(c.innerText || c.textContent || ''));
+          const rowText = scrub(row.innerText || row.textContent || '');
+          let detailHref = null;
+          let resourceId = null;
+          try {
+            const u = new URL(keyLink.getAttribute('href') || '', location.origin);
+            detailHref = u.href;
+            const m = /\\/credentials\\/key\\/([A-Za-z0-9._-]+)/.exec(u.pathname);
+            if (m) resourceId = m[1];
+          } catch {}
+
+          const displayName = scrub(keyLink.innerText || keyLink.textContent || '') || 'API Key';
+          const saMatch = rowText.match(saEmailRe);
+          const createdCell =
+            cells.find((c) => /\\d{4}[-/年]\\d{1,2}|\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\b|刚刚|just now|ago|前/i.test(c)) ||
+            '';
+          const restrictionCell =
+            cells.find(
+              (c) =>
+                c !== displayName &&
+                !/gserviceaccount\\.com/i.test(c) &&
+                !/^(?:显示密钥|顯示金鑰|show key)$/i.test(c) &&
+                /agent\\s*platform\\s*api|vertex\\s*ai\\s*api|aiplatform\\.googleapis\\.com|gemini\\s*platform|gemini\\s*平台/i.test(
+                  c
+                )
+            ) ||
+            cells.find(
+              (c) =>
+                c !== displayName &&
+                !/gserviceaccount\\.com/i.test(c) &&
+                !/^(?:显示密钥|顯示金鑰|show key)$/i.test(c) &&
+                /限制|restrict|无|none/i.test(c)
+            ) ||
+            '';
+          const isVertexRestricted =
+            /agent\\s*platform\\s*api|vertex\\s*ai\\s*api|aiplatform\\.googleapis\\.com|gemini\\s*platform/i.test(
+              restrictionCell
+            );
+          const isSyncing = /creating|pending|syncing|正在创建|创建中|同步中/i.test(rowText);
+
+          keys.push({
+            displayName: displayName.slice(0, 120),
+            resourceId,
+            maskedId: null,
+            serviceAccountEmail: saMatch ? saMatch[0].toLowerCase() : null,
+            restrictionText: restrictionCell.slice(0, 160),
+            createdText: createdCell.slice(0, 80),
+            detailHref,
+            isVertexRestricted,
+            isSyncing
+          });
+        } else {
+          // 服务账号表行线索（用于只读观察 Service Account Viewer 是否可见 vertex-express）
+          const rowText = scrub(row.textContent || '');
+          const saMatch = rowText.match(saEmailRe);
+          if (saMatch) {
+            const sa = saMatch[0].toLowerCase();
+            if (!visibleServiceAccounts.includes(sa)) visibleServiceAccounts.push(sa);
+          }
+        }
+      }
+    }
+
+    const loading =
+      !needLogin &&
+      !needMfa &&
+      !needTos &&
+      topCreateBtns.length === 0 &&
+      keys.length === 0 &&
+      !accessDenied &&
+      !billingRestricted &&
+      Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+
+    return {
+      href,
+      loggedInEmail,
+      needLogin,
+      needMfa,
+      needTos,
+      accessDenied,
+      billingRestricted,
+      loading,
+      createCredentialsButtonState,
+      createCredentialsHint,
+      policyBlocked,
+      policyConstraintFound,
+      keys,
+      visibleServiceAccounts
+    };
+  })()`)) as ApisCredentialsPageSnapshot
+
+  return {
+    ...raw,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null,
+    createCredentialsHint: redactSensitiveText(raw.createCredentialsHint || ''),
+    keys: (raw.keys || []).map((k) => ({
+      ...k,
+      displayName: redactSensitiveText(k.displayName),
+      resourceId: k.resourceId ? redactSensitiveText(k.resourceId) : null,
+      maskedId: k.maskedId ? redactSensitiveText(k.maskedId) : null,
+      serviceAccountEmail: isValidServiceAccountEmail(k.serviceAccountEmail)
+        ? k.serviceAccountEmail.trim().toLowerCase()
+        : null,
+      restrictionText: redactSensitiveText(k.restrictionText),
+      createdText: redactSensitiveText(k.createdText)
+    })),
+    visibleServiceAccounts: (raw.visibleServiceAccounts || [])
+      .filter((s) => isValidServiceAccountEmail(s))
+      .map((s) => s.trim().toLowerCase())
+  }
+}
+
+/**
+ * 2026 经企业账号与子邮箱实测跑通的创建入口：
+ * 「API 和服务 → 凭证 → 创建凭据 → API 密钥」
+ * 1. 填写唯一名称（displayName）；
+ * 2. 在「选择 API 限制」中勾选 Agent Platform API（aiplatform.googleapis.com）并点「确定」；
+ * 3. 在动态展开的「服务账号 *」中点「选择服务账号」→ 选中目标项目的 vertex-express 服务账号单选框 → 点「选择」；
+ * 4. 核对表单就绪后仅提交一次「创建」，严禁读取或回传任何 API Key 明文正文；
+ * 5. 遇组织策略拦截或任一建 Key IAM 角色缺失时精准分类并返回，自动收起未提交抽屉。
+ */
+export async function createVertexApiKeyViaCredentialsOnce(
+  wc: WebContents,
+  opts: {
+    projectId: string
+    targetServiceAccount: string
+    displayName: string
+  }
+): Promise<CredentialsCreateKeyOutcome> {
+  if (wc.isDestroyed()) {
+    return {
+      ok: false,
+      writeSubmitted: false,
+      submittedDisplayName: opts.displayName,
+      outcome: 'error',
+      detail: '任务标签页已销毁'
+    }
+  }
+
+  const nameLit = JSON.stringify(opts.displayName.trim().slice(0, 60) || 'Vertex API Key')
+  const saLit = JSON.stringify(opts.targetServiceAccount.trim().toLowerCase())
+
+  const raw = (await wc.executeJavaScript(`(async () => {
+    const targetName = ${nameLit};
+    const targetSa = ${saLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVis = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled') ||
+          el.classList.contains('mdc-list-item--disabled')
+      );
+    const labelOf = (el) =>
+      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    const setInputVal = (input, val) => {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const closeOpenDrawersCleanly = async () => {
+      for (let i = 0; i < 2; i += 1) {
+        const cancelBtn = [...document.querySelectorAll('.cdk-overlay-container button, cfc-panel button')]
+          .filter(isVis)
+          .reverse()
+          .find((b) => /^(?:取消|cancel|关闭|close)$/i.test(labelOf(b)));
+        if (cancelBtn && !isDisabled(cancelBtn)) {
+          cancelBtn.click();
+          await sleep(400);
+        } else {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          await sleep(300);
+        }
+      }
+    };
+    const classifyErrorText = (text) => {
+      const t = (text || '').toLowerCase();
+      // 严禁把表单自带的静态说明「受组织政策约束 / subject to organization policies」误判为报错！
+      if (
+        t.includes('disableserviceaccountapikeycreation') ||
+        /组织政策不允许|組織政策不允許|违反.*组织政策|違反.*組織政策|organization policy does not allow|violates.*organization policy|blocked by.*organization policy|block service account api key bindings|allowedservices/.test(
+          t
+        )
+      ) {
+        return 'policy_blocked';
+      }
+      if (
+        /bindapikey|serviceaccountapikeybinding|iam\\.serviceaccounts\\.bind|service account.*binding|绑定.*服务账号.*权限|无法绑定服务账号/.test(t)
+      ) {
+        return 'iam_missing_sa_binding';
+      }
+      if (/iam\\.serviceaccounts\\.list|查看.*服务账号|list service accounts/.test(t)) {
+        return 'iam_missing_sa_viewer';
+      }
+      if (/serviceusage\\.services\\.list|list.*services|服务使用/.test(t)) {
+        return 'iam_missing_service_usage_viewer';
+      }
+      if (/apikeys\\.keys\\.create|api\\s*keys\\s*admin|创建.*api\\s*密钥.*权限/.test(t)) {
+        return 'iam_missing_api_keys_admin';
+      }
+      if (/permission_denied|permission denied|does not have permission|没有足够的权限|您无权|無權/.test(t)) {
+        return 'iam_missing_generic';
+      }
+      return null;
+    };
+
+    // 1. 点击顶部「创建凭证 / Create credentials」
+    const createCredBtns = [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
+      .filter(isVis)
+      .filter((el) => /(?:^|\\s)(?:\\+?\\s*)?(?:创建凭[证据]|建立憑證|create\\s*credentials)(?:\\s|$)/i.test(labelOf(el) + ' ' + (el.getAttribute('aria-label') || '')));
+    const topCredBtns = createCredBtns.filter((b) => !createCredBtns.some((o) => o !== b && o.contains(b)));
+    if (topCredBtns.length === 0) {
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '凭证页未找到「创建凭证 / Create credentials」按钮' };
+    }
+    if (topCredBtns.length > 1) {
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'ambiguous', detail: '凭证页匹配到多个「创建凭证」按钮' };
+    }
+    if (isDisabled(topCredBtns[0])) {
+      const tip = topCredBtns[0].getAttribute('cfciamnopermissiontooltip') || topCredBtns[0].getAttribute('cfciamcheck') || '「创建凭证」按钮被禁用（可能缺少 API Keys Admin）';
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'iam_missing_api_keys_admin', detail: tip };
+    }
+
+    topCredBtns[0].click();
+    await sleep(950);
+
+    // 2. 在下拉菜单中选择「API 密钥 / API key」
+    const menuItems = [...document.querySelectorAll('a.mat-mdc-menu-item, button.mat-mdc-menu-item, [role="menuitem"]')]
+      .filter(isVis)
+      .filter((el) => /^api\\s*(?:密钥|金鑰|key)(?:\\s|\\.|·|$)/i.test(labelOf(el)));
+    if (menuItems.length === 0) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '「创建凭证」菜单中未找到「API 密钥」入口' };
+    }
+    const apiKeyItem = menuItems[0];
+    if (isDisabled(apiKeyItem)) {
+      const tip = (apiKeyItem.getAttribute('cfciamnopermissiontooltip') || apiKeyItem.getAttribute('title') || labelOf(apiKeyItem)).trim();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const cls = classifyErrorText(tip) || 'iam_missing_api_keys_admin';
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: cls, detail: tip || '「API 密钥」菜单项不可点击' };
+    }
+
+    apiKeyItem.click();
+
+    // 等待「创建 API 密钥」侧滑表单挂载（最多 5.5 秒）
+    let nameInput = null;
+    let apiSelect = null;
+    for (let w = 0; w < 14; w += 1) {
+      await sleep(400);
+      nameInput = [...document.querySelectorAll('input[name="displayName"]')].find(isVis) || null;
+      apiSelect = [...document.querySelectorAll('cfc-select')].filter(isVis).find((s) =>
+        /api/i.test((s.getAttribute('aria-label') || '') + ' ' + labelOf(s))
+      ) || null;
+      if (nameInput && apiSelect) break;
+    }
+    if (!nameInput || !apiSelect) {
+      const pageErr = classifyErrorText((document.body?.innerText || '').slice(0, 8000));
+      if (pageErr) {
+        return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: pageErr, detail: '点击「API 密钥」后受权限或组织策略拦截' };
+      }
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '未检测到「创建 API 密钥」表单（缺少名称输入框或 API 限制选择器）' };
+    }
+
+    // 3. 填写唯一名称（Google 2026 表单必填项）
+    setInputVal(nameInput, targetName);
+    await sleep(450);
+
+    // 4. 打开「选择 API 限制」并选中 Agent Platform API（aiplatform.googleapis.com）
+    const apiTrigger = apiSelect.querySelector('[role="combobox"], button, .cfc-select-trigger') || apiSelect;
+    if (isDisabled(apiSelect) || isDisabled(apiTrigger)) {
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'iam_missing_service_usage_viewer', detail: '「选择 API 限制」控件不可用（请核对 Service Usage Viewer 权限）' };
+    }
+    apiTrigger.click();
+
+    // 等待选项浮层加载（最多 4.5 秒）
+    let allOptions = [];
+    for (let w = 0; w < 11; w += 1) {
+      await sleep(400);
+      allOptions = [...document.querySelectorAll('.cdk-overlay-container mat-option, .cdk-overlay-container cfc-option, .cdk-overlay-container [role="option"]')].filter(isVis);
+      if (allOptions.length > 0) break;
+    }
+
+    const overlayTextBefore = (document.querySelector('.cdk-overlay-container')?.innerText || '').slice(0, 4000);
+    if (allOptions.length === 0) {
+      const errCls = classifyErrorText(overlayTextBefore) || 'iam_missing_service_usage_viewer';
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: errCls, detail: '「选择 API 限制」未能加载已启用 API 列表（通常缺少 Service Usage Viewer 权限）' };
+    }
+
+    const findAgentApiOption = () => {
+      const opts = [...document.querySelectorAll('.cdk-overlay-container mat-option, .cdk-overlay-container cfc-option, .cdk-overlay-container [role="option"]')].filter(isVis);
+      return (
+        opts.find((el) => /^agent\\s*platform\\s*api$/i.test(labelOf(el))) ||
+        opts.find((el) => /^vertex\\s*ai\\s*api$/i.test(labelOf(el))) ||
+        opts.find((el) => /agent\\s*platform\\s*api|aiplatform\\.googleapis\\.com/i.test(labelOf(el))) ||
+        null
+      );
+    };
+
+    let agentOpt = findAgentApiOption();
+    if (!agentOpt) {
+      const filterInput = [...document.querySelectorAll('.cdk-overlay-container input')].filter(isVis).find((i) => {
+        const meta = ((i.getAttribute('placeholder') || '') + ' ' + (i.getAttribute('aria-label') || '')).toLowerCase();
+        return /过滤|篩選|filter|search/.test(meta);
+      });
+      if (filterInput) {
+        setInputVal(filterInput, 'Agent Platform API');
+        await sleep(800);
+        agentOpt = findAgentApiOption();
+        if (!agentOpt) {
+          setInputVal(filterInput, 'Vertex AI API');
+          await sleep(800);
+          agentOpt = findAgentApiOption();
+        }
+      }
+    }
+
+    if (!agentOpt) {
+      await closeOpenDrawersCleanly();
+      return {
+        ok: false,
+        writeSubmitted: false,
+        submittedDisplayName: targetName,
+        outcome: 'api_not_enabled',
+        detail: '已启用 API 列表中未找到 Agent Platform API（aiplatform.googleapis.com），请确认项目已启用该 API 且当前账号具备 Service Usage Viewer'
+      };
+    }
+
+    if (isDisabled(agentOpt)) {
+      const optTip = (agentOpt.getAttribute('title') || agentOpt.getAttribute('cfciamnopermissiontooltip') || '').trim();
+      await closeOpenDrawersCleanly();
+      const cls = classifyErrorText(optTip + ' ' + overlayTextBefore) || 'policy_blocked';
+      return {
+        ok: false,
+        writeSubmitted: false,
+        submittedDisplayName: targetName,
+        outcome: cls,
+        detail: optTip || 'Agent Platform API 选项处于禁用态（可能受组织策略或权限限制）'
+      };
+    }
+
+    agentOpt.click();
+    await sleep(600);
+
+    // 点击 API 限制浮层里的「确定 / OK」
+    const okBtn = [...document.querySelectorAll('.cdk-overlay-container button')]
+      .filter(isVis)
+      .find((b) => /^(?:确定|確定|ok|apply|应用)$/i.test(labelOf(b)));
+    if (!okBtn || isDisabled(okBtn)) {
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '选择 Agent Platform API 后未找到可用的「确定 / OK」按钮' };
+    }
+    okBtn.click();
+
+    // 5. 等待动态展开的「服务账号 *」（apis-service-account-selector）
+    let saSelector = null;
+    let chooseSaBtn = null;
+    for (let w = 0; w < 12; w += 1) {
+      await sleep(350);
+      saSelector = document.querySelector('apis-service-account-selector');
+      if (saSelector && isVis(saSelector)) {
+        chooseSaBtn = [...saSelector.querySelectorAll('button, [role="button"]')]
+          .filter(isVis)
+          .find((b) => /选择服务账号|選取服務帳戶|select\\s*(?:a\\s*)?service\\s*account|更改|change/i.test(labelOf(b))) || null;
+        if (chooseSaBtn) break;
+      }
+    }
+
+    if (!saSelector || !chooseSaBtn) {
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '选择 Agent Platform API 后未出现「选择服务账号」控件' };
+    }
+
+    // 检查按钮是否因缺少 iam.serviceAccounts.list（Service Account Viewer）被禁用
+    if (isDisabled(chooseSaBtn)) {
+      const tip =
+        chooseSaBtn.getAttribute('cfciamnopermissiontooltip') ||
+        chooseSaBtn.getAttribute('cfciamcheck') ||
+        '「选择服务账号」按钮已禁用（缺少 iam.serviceAccounts.list / Service Account Viewer）';
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'iam_missing_sa_viewer', detail: tip };
+    }
+
+    chooseSaBtn.click();
+
+    // 等待嵌套服务账号选择器表格加载目标 vertex-express 行（最多 5 秒）
+    let targetSaRow = null;
+    let saPickerRows = [];
+    for (let w = 0; w < 12; w += 1) {
+      await sleep(420);
+      saPickerRows = [...document.querySelectorAll('.cdk-overlay-container tr[role="row"], .cdk-overlay-container tr')].filter(isVis);
+      targetSaRow = saPickerRows.find((tr) => (tr.innerText || '').toLowerCase().includes(targetSa)) || null;
+      if (targetSaRow) break;
+    }
+
+    if (!targetSaRow) {
+      const pickerText = (document.querySelector('.cdk-overlay-container')?.innerText || '').slice(0, 4000);
+      const errCls = classifyErrorText(pickerText);
+      await closeOpenDrawersCleanly();
+      if (errCls) {
+        return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: errCls, detail: '无法列出项目服务账号（请检查 Service Account Viewer 权限）' };
+      }
+      return {
+        ok: false,
+        writeSubmitted: false,
+        submittedDisplayName: targetName,
+        outcome: 'vertex_express_sa_missing',
+        detail: '服务账号选择器中未找到目标服务账号 ' + targetSa
+      };
+    }
+
+    // 选中目标 vertex-express 行的单选框并点击「选择 / Select」
+    const rowRadio =
+      targetSaRow.querySelector('input[type="radio"]') ||
+      targetSaRow.querySelector('mat-radio-button, [role="radio"], .mdc-radio');
+    if (rowRadio && isDisabled(rowRadio)) {
+      await closeOpenDrawersCleanly();
+      return {
+        ok: false,
+        writeSubmitted: false,
+        submittedDisplayName: targetName,
+        outcome: 'iam_missing_sa_binding',
+        detail: '目标服务账号 ' + targetSa + ' 不可选（请核对该服务账号上的 Service Account API Key Binding Admin 权限）'
+      };
+    }
+    if (rowRadio) rowRadio.click();
+    else (targetSaRow.querySelector('td') || targetSaRow).click();
+
+    let selectConfirmBtn = null;
+    for (let w = 0; w < 6; w += 1) {
+      await sleep(300);
+      const btns = [...document.querySelectorAll('.cdk-overlay-container button')]
+        .filter(isVis)
+        .filter((b) => /^(?:选择|選取|select)$/i.test(labelOf(b)));
+      selectConfirmBtn = btns[btns.length - 1] || null;
+      if (selectConfirmBtn && !isDisabled(selectConfirmBtn)) break;
+    }
+    if (!selectConfirmBtn || isDisabled(selectConfirmBtn)) {
+      await closeOpenDrawersCleanly();
+      return {
+        ok: false,
+        writeSubmitted: false,
+        submittedDisplayName: targetName,
+        outcome: 'iam_missing_sa_binding',
+        detail: '选中 ' + targetSa + ' 后「选择」按钮未变为可用（请检查该服务账号绑定权限）'
+      };
+    }
+    selectConfirmBtn.click();
+    await sleep(1000);
+
+    // 核对服务账号确实已绑定到表单
+    const saCompText = (document.querySelector('apis-service-account-selector')?.innerText || '').toLowerCase();
+    if (!saCompText.includes(targetSa)) {
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '确认服务账号后表单未显示已绑定 ' + targetSa };
+    }
+
+    // 6. 定位唯一的「创建 / Create」提交按钮（严格检查表单就绪后再点一次）
+    const drawerRoot =
+      saSelector.closest('.cdk-overlay-pane, cfc-panel, mat-drawer, form') || document.body;
+    const submitBtns = [...drawerRoot.querySelectorAll('button')]
+      .filter(isVis)
+      .filter((b) => /^(?:创建|建立|create)$/i.test(labelOf(b)));
+    const topSubmitBtns = submitBtns.filter((b) => !submitBtns.some((o) => o !== b && o.contains(b)));
+    if (topSubmitBtns.length === 0) {
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'dom_changed', detail: '「创建 API 密钥」表单中未找到「创建 / Create」提交按钮' };
+    }
+    if (topSubmitBtns.length > 1) {
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: 'ambiguous', detail: '表单中匹配到多个「创建」按钮' };
+    }
+    const submitBtn = topSubmitBtns[0];
+    if (isDisabled(submitBtn)) {
+      const drawerErrText = (drawerRoot.innerText || '').slice(0, 3000);
+      const cls = classifyErrorText(drawerErrText) || 'iam_missing_sa_binding';
+      await closeOpenDrawersCleanly();
+      return { ok: false, writeSubmitted: false, submittedDisplayName: targetName, outcome: cls, detail: '「创建」按钮不可点击（请核对组织策略或服务账号绑定权限）' };
+    }
+
+    // 7. 严格单次点击「创建」（此后 writeSubmitted = true，严禁自动重复点击）
+    submitBtn.click();
+
+    // 等待 Google 返回创建结果（最多 15 秒）：严禁读取弹窗内的 API Key 明文正文
+    let dialogSeen = false;
+    for (let poll = 0; poll < 30; poll += 1) {
+      await sleep(500);
+
+      // 优先检测「API 密钥已创建 / API key created」结果弹窗（绝不读明文，只识标题）
+      const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVis);
+      const createdDlg = dialogs.find((d) =>
+        /api\\s*密钥已创建|api\\s*金鑰已建立|api\\s*key\\s*created|已创建\\s*api\\s*密钥/i.test(d.innerText || '')
+      );
+      if (createdDlg) {
+        dialogSeen = true;
+        const closeBtn = [...createdDlg.querySelectorAll('button')]
+          .filter(isVis)
+          .find((b) => /^(?:关闭|關閉|close|完成|done|ok)$/i.test(labelOf(b)));
+        if (closeBtn && !isDisabled(closeBtn)) {
+          closeBtn.click();
+          await sleep(600);
+        }
+        return {
+          ok: true,
+          writeSubmitted: true,
+          submittedDisplayName: targetName,
+          outcome: 'submitted_ok',
+          detail: 'Google 控制台已返回「API 密钥已创建」确认',
+          dialogSeen
+        };
+      }
+
+      // 仅检测真正的错误告警元素（alert / snackbar / mat-error / error callout / 错误弹窗），绝不误扫静态说明文字
+      const errorEls = [
+        ...document.querySelectorAll(
+          '[role="alert"], .cfc-error-message, mat-error, .mat-mdc-form-field-error, .mat-mdc-snack-bar-container, cfc-callout[type="error"], cfc-callout.cfc-callout-error, cfc-notification-bar'
+        ),
+        ...dialogs.filter(
+          (d) =>
+            !/api\\s*密钥已创建|api\\s*key\\s*created|选择服务账号|select.*service\\s*account/i.test(
+              d.innerText || ''
+            ) &&
+            /error|failed|denied|不允许|不允許|失败|失敗|无法|無法|权限|權限|policy|政策/i.test(
+              d.innerText || ''
+            )
+        )
+      ].filter(isVis);
+      const errBlob = errorEls
+        .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
+        .filter(Boolean)
+        .join(' | ');
+
+      if (errBlob) {
+        const errOutcome = classifyErrorText(errBlob);
+        if (errOutcome) {
+          return {
+            ok: false,
+            writeSubmitted: true,
+            submittedDisplayName: targetName,
+            outcome: errOutcome,
+            detail: errBlob.slice(0, 220)
+          };
+        }
+      }
+
+      // 若创建抽屉已自动关闭且未见报错 → 已提交完成，交由凭证列表回读核对
+      const stillOpen = Boolean(document.querySelector('apis-service-account-selector') && isVis(document.querySelector('apis-service-account-selector')));
+      if (!stillOpen && poll >= 3) {
+        return {
+          ok: true,
+          writeSubmitted: true,
+          submittedDisplayName: targetName,
+          outcome: 'submitted_ok',
+          detail: '创建表单已关闭，正在凭证列表核对新密钥',
+          dialogSeen: false
+        };
+      }
+    }
+
+    // 超时未见弹窗或报错：由调用方先回读凭证列表防重，严禁自动重试创建
+    return {
+      ok: true,
+      writeSubmitted: true,
+      submittedDisplayName: targetName,
+      outcome: 'submitted_ok',
+      detail: '提交已发出但等待创建弹窗超时，先回读凭证列表核对避免重复创建',
+      dialogSeen: false
+    };
+  })()`)) as CredentialsCreateKeyOutcome
+
+  return {
+    ...raw,
+    submittedDisplayName: redactSensitiveText(raw.submittedDisplayName || opts.displayName),
+    detail: redactSensitiveText(raw.detail || '')
+  }
 }
 
 /** Step 4 写入原语：用户通过原生策略变更确认 Sheet 后，在项目级组织策略编辑页追加目标服务并提交一次 */
@@ -727,9 +1767,9 @@ export async function applyOrgPolicyServiceAppendOnce(
         .replace(/\\s+/g, ' ')
         .trim();
 
-    // 1. 若还在详情页，点击唯一「管理政策 / Manage policy」按钮进入编辑页
+    // 1. 若还在详情页，点击唯一「管理政策 / Manage policy」按钮或链接进入编辑页
     const findButtons = () =>
-      [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+      [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
 
     const editBtns = findButtons().filter((el) =>
       /^(?:管理政策|管理策略|编辑政策|编辑策略|manage policy|edit policy)$/i.test(labelOf(el))
@@ -1025,8 +2065,8 @@ export async function inspectApiKeyDetailPage(
       if (!bucket.includes(email)) bucket.push(email);
     };
 
-    // 1. 优先从带「服务账号 / Service account」语义标签的容器、表单字段、描述项或表格行提取
-    const saLabelRe = /service\\s*account|服务账号|服務帳戶|服務帳號|bound\\s*service|关联.*服务账号|绑定.*服务账号/i;
+    // 1. 优先从带「服务账号 / 已绑定的账号 / Bound account」语义标签的容器、表单字段、描述项或表格行提取
+    const saLabelRe = /service\\s*account|服务账号|服務帳戶|服務帳號|bound\\s*(?:service|account)|已绑定的账号|已綁定的帳號|关联.*服务账号|绑定.*服务账号/i;
     const sections = document.querySelectorAll(
       'tr, [role="row"], dl, mat-form-field, .cfc-form-field, section, cfc-panel, [role="dialog"], mat-dialog-container, div'
     );
@@ -1106,10 +2146,14 @@ export async function inspectApiKeyDetailPage(
       /(?:(?:AIza|AQ\\.)[A-Za-z0-9._-]{0,6}[•*…]{2,}[A-Za-z0-9_-]{2,6}|[•*]{4,}[A-Za-z0-9_-]{3,6})/
     );
     const isVertexRestricted =
-      /gemini\\s*platform|gemini\\s*平台|vertex\\s*ai|aiplatform\\.googleapis\\.com|generative\\s*language/i.test(
+      /agent\\s*platform\\s*api|gemini\\s*platform|gemini\\s*平台|vertex\\s*ai|aiplatform\\.googleapis\\.com|generative\\s*language/i.test(
         bodyText
       );
-    const restrictionText = isVertexRestricted ? 'Vertex AI API / aiplatform.googleapis.com' : '';
+    const restrictionText = /agent\\s*platform\\s*api/i.test(bodyText)
+      ? 'Agent Platform API'
+      : isVertexRestricted
+        ? 'Vertex AI API / aiplatform.googleapis.com'
+        : '';
 
     const loading =
       !boundServiceAccount &&
@@ -1211,10 +2255,14 @@ export async function findKeyDetailOnCredentialsPage(
         resourceId,
         maskedId: maskedMatch ? maskedMatch[0] : null,
         serviceAccountEmail: saMatch ? saMatch[0].toLowerCase() : null,
-        restrictionText: /vertex|gemini|aiplatform/i.test(rowText) ? 'Vertex AI API' : '',
+        restrictionText: /agent\\s*platform\\s*api/i.test(rowText)
+          ? 'Agent Platform API'
+          : /vertex|gemini|aiplatform/i.test(rowText)
+            ? 'Vertex AI API'
+            : '',
         createdText: '',
         detailHref,
-        isVertexRestricted: /vertex|gemini|aiplatform/i.test(rowText),
+        isVertexRestricted: /agent\\s*platform\\s*api|vertex|gemini|aiplatform/i.test(rowText),
         isSyncing: false
       });
     }

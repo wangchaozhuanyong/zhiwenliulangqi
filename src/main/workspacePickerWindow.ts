@@ -399,7 +399,7 @@ export function showUpdateDetailsWindow(
 /** VT API 自动化：多项目原生选择 Sheet（仅主进程任务域直调，不经渲染层 show 通道，不隐藏右区浏览视图） */
 export function showVtProjectPickerSheet(
   parent: BrowserWindow,
-  data: { accountName: string; projects: VtApiProjectOption[] },
+  data: { accountName: string; loggedInEmail?: string | null; projects: VtApiProjectOption[] },
   deps: { getResolvedTheme: () => ResolvedTheme }
 ): Promise<WorkspacePickerResult> {
   if (pending || managedImport || parent.isDestroyed() || data.projects.length === 0) {
@@ -411,6 +411,7 @@ export function showVtProjectPickerSheet(
       requestId,
       kind: 'vt-project-select',
       sessionName: data.accountName,
+      vtLoggedInEmail: data.loggedInEmail ?? null,
       options: [],
       showMoveOut: false,
       vtProjects: data.projects.map((p) => ({ ...p }))

@@ -54,6 +54,25 @@ export function VtProjectPickerSheet({
         <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.78, lineHeight: 1.45 }}>
           {t('vtApi.dialogs.projectPickerDesc', { account: context.sessionName ?? '' })}
         </p>
+        {context.vtLoggedInEmail && (
+          <div
+            style={{
+              marginTop: 6,
+              padding: '4px 8px',
+              borderRadius: 6,
+              background: 'rgba(59,130,246,0.14)',
+              border: '1px solid rgba(59,130,246,0.32)',
+              fontSize: 11.5,
+              fontFamily: 'SF Mono, Menlo, monospace',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8
+            }}
+          >
+            <span>Google 登录邮箱：{context.vtLoggedInEmail}</span>
+          </div>
+        )}
       </header>
 
       <input
@@ -116,7 +135,9 @@ export function VtProjectPickerSheet({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <strong style={{ fontSize: 12.5 }}>{proj.name}</strong>
+                <strong style={{ fontSize: 12.5, fontFamily: 'SF Mono, Menlo, monospace' }}>
+                  {proj.projectId}
+                </strong>
                 {proj.isCurrent && (
                   <span
                     style={{
@@ -131,8 +152,8 @@ export function VtProjectPickerSheet({
                   </span>
                 )}
               </div>
-              <div style={{ fontSize: 11.5, opacity: 0.72, fontFamily: 'SF Mono, Menlo, monospace' }}>
-                {proj.projectId}
+              <div style={{ fontSize: 11.5, opacity: 0.72 }}>
+                {proj.name}
                 {proj.projectNumber ? ` · #${proj.projectNumber}` : ''}
               </div>
             </button>
