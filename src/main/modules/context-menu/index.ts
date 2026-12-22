@@ -11,6 +11,7 @@ import {
   type WebContents
 } from 'electron'
 import { CLOUDDOCK_CHANNELS } from '../../../shared/modules'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 import type { CloudDockSettingsModule } from '../settings'
 import {
@@ -100,7 +101,8 @@ export function attachBrowserContextMenuHook(deps: ContextMenuModuleDeps): () =>
     }
   }
 
-  ipcMain.handle(CLOUDDOCK_CHANNELS.translateActiveToggle, async () => {
+  ipcMain.handle(CLOUDDOCK_CHANNELS.translateActiveToggle, async (event) => {
+    assertMainWindowSender(event.sender, deps.getHostWindow)
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) return { ok: false, mode: 'original' as const }
     const mode = await togglePageTranslation(wc, translateDeps)

@@ -26,6 +26,7 @@ import {
 import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../shared/sessions'
 import { partitionFor } from '../../browser/registry'
 import { loadSnapshot } from '../../store'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyPoolModule } from '../proxy-pool'
 import type { ProxyBridgeService } from '../proxy-bridge'
@@ -1172,19 +1173,34 @@ export function createCollectorModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(COLLECTOR_CHANNELS.getConfig, () => getConfig())
-    ipcMain.handle(COLLECTOR_CHANNELS.updateConfig, (_e, patch: Partial<CollectorConfig>) =>
-      updateConfig(patch)
-    )
-    ipcMain.handle(COLLECTOR_CHANNELS.getState, () => getState())
-    ipcMain.handle(COLLECTOR_CHANNELS.startNow, (_e, payload?: CollectorStartPayload) =>
-      startNow(payload)
-    )
-    ipcMain.handle(COLLECTOR_CHANNELS.stop, () => stop())
-    ipcMain.handle(COLLECTOR_CHANNELS.clearLogs, () => clearLogs())
-    ipcMain.handle(COLLECTOR_CHANNELS.testWebhook, (_e, urlOverride?: string) =>
-      testWebhook(urlOverride)
-    )
+    ipcMain.handle(COLLECTOR_CHANNELS.getConfig, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return getConfig()
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.updateConfig, (e, patch: Partial<CollectorConfig>) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return updateConfig(patch)
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.getState, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return getState()
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.startNow, (e, payload?: CollectorStartPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return startNow(payload)
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.stop, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return stop()
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.clearLogs, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return clearLogs()
+    })
+    ipcMain.handle(COLLECTOR_CHANNELS.testWebhook, (e, urlOverride?: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return testWebhook(urlOverride)
+    })
   }
 
   function dispose(): void {

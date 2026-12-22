@@ -5,6 +5,7 @@
 import { BrowserWindow, ipcMain } from 'electron'
 import { CLOUDDOCK_CHANNELS, type LruLifecycleSnapshot } from '../../../shared/modules'
 import type { SessionBrowserRegistry } from '../../browser/registry'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 
 export interface CloudDockLruModule {
@@ -132,11 +133,18 @@ export function createCloudDockLruModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(CLOUDDOCK_CHANNELS.lruGetSnapshot, () => getSnapshot())
-    ipcMain.handle(CLOUDDOCK_CHANNELS.lruSleepInactive, () => sleepInactive())
-    ipcMain.handle(CLOUDDOCK_CHANNELS.lruSleepSession, (_event, sessionId: string) =>
-      sleepSession(sessionId)
-    )
+    ipcMain.handle(CLOUDDOCK_CHANNELS.lruGetSnapshot, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return getSnapshot()
+    })
+    ipcMain.handle(CLOUDDOCK_CHANNELS.lruSleepInactive, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return sleepInactive()
+    })
+    ipcMain.handle(CLOUDDOCK_CHANNELS.lruSleepSession, (event, sessionId: string) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return sleepSession(sessionId)
+    })
   }
 
   return {

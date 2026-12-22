@@ -5,6 +5,7 @@ import {
   type CloudDockSettings,
   type QuickLinkItem
 } from '../../../shared/modules'
+import { assertMainWindowSender } from '../ipc-guard'
 import { normalizeQuickLinks, type CloudDockStorage } from '../storage'
 
 export interface CloudDockSettingsModule {
@@ -113,12 +114,17 @@ export function createCloudDockSettingsModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(CLOUDDOCK_CHANNELS.settingsGet, () => get())
-    ipcMain.handle(CLOUDDOCK_CHANNELS.settingsUpdate, (_event, patch: Partial<CloudDockSettings>) => {
+    ipcMain.handle(CLOUDDOCK_CHANNELS.settingsGet, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return get()
+    })
+    ipcMain.handle(CLOUDDOCK_CHANNELS.settingsUpdate, (event, patch: Partial<CloudDockSettings>) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
       if (!patch || typeof patch !== 'object') return get()
       return update(patch)
     })
-    ipcMain.handle(CLOUDDOCK_CHANNELS.windowFullscreenGet, () => {
+    ipcMain.handle(CLOUDDOCK_CHANNELS.windowFullscreenGet, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
       const win = deps.getMainWindow()
       return Boolean(win && !win.isDestroyed() && win.isFullScreen())
     })
@@ -145,7 +151,7 @@ export function createCloudDockSettingsModule(deps: {
     ipcMain.handle(
       CLOUDDOCK_CHANNELS.showQuickLinksMenu,
       (
-        _event,
+        event,
         payload: {
           items: QuickLinkItem[]
           x?: number
@@ -157,6 +163,7 @@ export function createCloudDockSettingsModule(deps: {
         | { action: 'manage' }
         | null
       > => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
         const win = deps.getMainWindow()
         const items = Array.isArray(payload?.items) ? payload.items : []
         return new Promise((resolve) => {

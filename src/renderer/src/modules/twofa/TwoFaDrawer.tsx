@@ -637,28 +637,47 @@ export default function TwoFaDrawer(): React.JSX.Element {
         </div>
       </div>
 
-      {/* 顶部即时查码区：打开抽屉直接粘贴即可查码，无需先添加 */}
+      {/* 顶部即时查码区：全宽 2 行舒展粘贴框 + 单行不折行出码与保存卡片 */}
       {formMode === 'closed' && (
         <div className="cd-twofa-instant">
-          <div className="cd-twofa-instant-row">
-            <Input
-              size="small"
-              allowClear
-              value={instantInput}
-              onChange={(e) => setInstantInput(e.target.value)}
-              placeholder="直接粘贴 2FA 密钥或 otpauth:// 即时查码..."
-              style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
-            />
-            <button
-              type="button"
-              className="cd-btn"
-              style={{ height: 24, padding: '0 8px', fontSize: 11, flexShrink: 0 }}
-              title="从剪贴板一键粘贴密钥并查询验证码"
-              onClick={() => void handlePasteInstant()}
-            >
-              粘贴
-            </button>
+          <div className="cd-twofa-instant-head">
+            <span className="cd-twofa-instant-label">
+              <span>即时查码</span>
+              <span className="cd-twofa-instant-sub">粘贴密钥或 otpauth://</span>
+            </span>
+            <div className="cd-twofa-instant-head-actions">
+              {instantInput.trim() && (
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                  onClick={() => {
+                    setInstantInput('')
+                    setInstantNote('')
+                  }}
+                >
+                  清空
+                </button>
+              )}
+              <button
+                type="button"
+                className="cd-btn cd-btn-soft"
+                style={{ height: 24, padding: '0 9px', fontSize: 11, fontWeight: 600 }}
+                title="从剪贴板一键粘贴密钥并查询验证码"
+                onClick={() => void handlePasteInstant()}
+              >
+                粘贴
+              </button>
+            </div>
           </div>
+
+          <Input.TextArea
+            className="cd-twofa-instant-textarea"
+            autoSize={{ minRows: 2, maxRows: 3 }}
+            value={instantInput}
+            onChange={(e) => setInstantInput(e.target.value)}
+            placeholder="直接粘贴 2FA 密钥或 otpauth:// 链接，即时生成 6 位动态验证码..."
+          />
 
           {activeInstant &&
             activeInstant.ok &&
@@ -666,25 +685,26 @@ export default function TwoFaDrawer(): React.JSX.Element {
               const otp = getInstantDisplayOtp()
               if (!otp) return null
               const isInstantCopied = copiedId === '__instant__'
+              const periodMs = activeInstant.period * 1000
+              const pct = Math.max(0, Math.min(100, (otp.remainingMs / periodMs) * 100))
+              const isUrgent = Math.ceil(otp.remainingMs / 1000) <= 5
               return (
                 <div className="cd-twofa-instant-result">
-                  <div className="cd-twofa-code-row">
+                  <div className="cd-twofa-instant-code-row">
                     <button
                       type="button"
-                      className={`cd-twofa-code-btn compact cd-mono ${isInstantCopied ? 'copied' : ''}`}
+                      className={`cd-twofa-instant-code-btn cd-mono ${isInstantCopied ? 'copied' : ''}`}
                       title="点击复制验证码"
                       onClick={() => void handleCopyInstantCode()}
                     >
                       {formatOtpCode(otp.code)}
                     </button>
-                    <div className="cd-twofa-code-right">
-                      <CountdownRing
-                        remainingMs={otp.remainingMs}
-                        periodMs={activeInstant.period * 1000}
-                      />
+                    <div className="cd-twofa-instant-code-actions">
+                      <CountdownRing remainingMs={otp.remainingMs} periodMs={periodMs} />
                       <button
                         type="button"
-                        className={`cd-twofa-act-btn compact ${isInstantCopied ? 'copied' : ''}`}
+                        className={`cd-twofa-act-btn ${isInstantCopied ? 'copied' : ''}`}
+                        style={{ height: 28, padding: '0 10px', whiteSpace: 'nowrap' }}
                         onClick={() => void handleCopyInstantCode()}
                       >
                         {isInstantCopied ? '✓ 已复制' : '复制'}
@@ -692,7 +712,8 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       {canFill && (
                         <button
                           type="button"
-                          className="cd-twofa-act-btn compact primary"
+                          className="cd-twofa-act-btn primary"
+                          style={{ height: 28, padding: '0 10px', whiteSpace: 'nowrap' }}
                           title="直接填入当前网页焦点输入框并复制"
                           onClick={() => void handleFillInstantCode()}
                         >
@@ -701,14 +722,21 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       )}
                     </div>
                   </div>
+
+                  <div className="cd-twofa-instant-progress" aria-hidden="true">
+                    <div
+                      className={`cd-twofa-instant-progress-bar ${isUrgent ? 'urgent' : ''}`}
+                      style={{ width: `${pct.toFixed(1)}%` }}
+                    />
+                  </div>
+
                   <div className="cd-twofa-instant-save-row">
                     <Input
-                      size="small"
                       maxLength={80}
                       value={instantNote}
                       onChange={(e) => setInstantNote(e.target.value)}
                       onPressEnter={() => void handleSaveInstantToVault()}
-                      placeholder="写个备注即可保存（可选）..."
+                      placeholder="写备注（可选，回车保存）..."
                     />
                     <button
                       type="button"
@@ -724,7 +752,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
             })()}
 
           {activeInstant && !activeInstant.ok && (
-            <div className="cd-twofa-preview err" style={{ marginTop: 6 }}>
+            <div className="cd-twofa-preview err" style={{ marginTop: 8 }}>
               <span>{activeInstant.error}</span>
             </div>
           )}

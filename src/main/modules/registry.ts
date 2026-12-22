@@ -16,6 +16,7 @@ import { createVtApiModule } from './vt-api'
 import { createTwoFaModule } from './twofa'
 import { createAddressModule } from './address'
 import { attachBrowserContextMenuHook } from './context-menu'
+import { assertMainWindowSender } from './ipc-guard'
 
 export interface CloudDockMainRuntime {
   getAppDisplayName(): string
@@ -65,6 +66,9 @@ export async function registerCloudDockModules(deps: {
     getMainWindow: deps.getMainWindow,
     onPinChanged: () => {
       void lruRef?.enforceLimit()
+    },
+    onDirectBypassChanged: (sessionId) => {
+      void proxyBridge.refreshSessions([sessionId])
     }
   })
 
@@ -144,7 +148,8 @@ export async function registerCloudDockModules(deps: {
   address.registerIpc()
   await collector.initScheduler()
 
-  ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (): Promise<CloudDockBootstrapSnapshot> => {
+  ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (event): Promise<CloudDockBootstrapSnapshot> => {
+    assertMainWindowSender(event.sender, deps.getMainWindow)
     const db = await storage.load()
     const proxies = await proxyPool.list()
     return {

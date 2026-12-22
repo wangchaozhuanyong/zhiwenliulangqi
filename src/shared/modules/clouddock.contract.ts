@@ -94,6 +94,8 @@ export interface AccountMeta {
   preferredCountry: string
   pinned: boolean
   proxyId: string | null
+  /** 仅针对当前窗口放行本机直连（豁免全局断连硬熔断拦截；默认为 false） */
+  allowDirectBypass?: boolean
   fingerprintSeed: string
   accountStatus: AccountHealthStatus
   createdAt: number
@@ -187,6 +189,7 @@ export interface UpdateAccountMetaPayload {
   email?: string
   preferredCountry?: string
   pinned?: boolean
+  allowDirectBypass?: boolean
   accountStatus?: AccountHealthStatus
 }
 

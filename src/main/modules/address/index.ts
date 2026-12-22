@@ -31,6 +31,7 @@ import {
   type SavedAddressRecord,
   type UpdateSavedAddressPayload
 } from '../../../shared/modules'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 
 interface InternalCityPreset extends AddressCityPreset {
@@ -700,7 +701,7 @@ export function createAddressModule(deps: {
 
     const card = pickOne(SANDBOX_TEST_CARDS)
     const expMonth = String(randomInt(1, 13)).padStart(2, '0')
-    const expYear = String(new Date().getFullYear() + randomInt(2, 6))
+    const expYear = String((new Date().getFullYear() + randomInt(2, 6)) % 100).padStart(2, '0')
 
     return {
       countryCode: country.code,
@@ -918,26 +919,33 @@ export function createAddressModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(ADDRESS_CHANNELS.listCountries, (_) => {
+    ipcMain.handle(ADDRESS_CHANNELS.listCountries, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return listCountries()
     })
-    ipcMain.handle(ADDRESS_CHANNELS.generate, (_, payload?: GenerateAddressPayload) => {
+    ipcMain.handle(ADDRESS_CHANNELS.generate, (e, payload?: GenerateAddressPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return generate(payload)
     })
-    ipcMain.handle(ADDRESS_CHANNELS.listSaved, async (_) => {
+    ipcMain.handle(ADDRESS_CHANNELS.listSaved, async (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       await deps.storage.load()
       return listSaved()
     })
-    ipcMain.handle(ADDRESS_CHANNELS.createSaved, (_, payload: CreateSavedAddressPayload) => {
+    ipcMain.handle(ADDRESS_CHANNELS.createSaved, (e, payload: CreateSavedAddressPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return createSaved(payload)
     })
-    ipcMain.handle(ADDRESS_CHANNELS.updateSaved, (_, payload: UpdateSavedAddressPayload) => {
+    ipcMain.handle(ADDRESS_CHANNELS.updateSaved, (e, payload: UpdateSavedAddressPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return updateSaved(payload)
     })
-    ipcMain.handle(ADDRESS_CHANNELS.deleteSaved, (_, id: string) => {
+    ipcMain.handle(ADDRESS_CHANNELS.deleteSaved, (e, id: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return deleteSaved(id)
     })
-    ipcMain.handle(ADDRESS_CHANNELS.fillText, (_, text: string) => {
+    ipcMain.handle(ADDRESS_CHANNELS.fillText, (e, text: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return fillText(text)
     })
   }

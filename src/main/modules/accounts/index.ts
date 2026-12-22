@@ -17,6 +17,7 @@ import {
   type StoredWorkspace
 } from '../../../shared/sessions'
 import { mutateSnapshot } from '../../store'
+import { assertMainWindowSender } from '../ipc-guard'
 import { generateFingerprintSeed, type CloudDockStorage } from '../storage'
 
 let importSeq = 0
@@ -58,6 +59,7 @@ export function createCloudDockAccountsModule(deps: {
   getMainWindow: () => BrowserWindow | null
   onSessionsChanged?: (snapshot: SessionsSnapshot) => void
   onPinChanged?: () => void
+  onDirectBypassChanged?: (sessionId: string) => void
 }): CloudDockAccountsModule {
   function pushMetaChanged(metaMap: Record<string, AccountMeta>): void {
     const win = deps.getMainWindow()
@@ -101,6 +103,9 @@ export function createCloudDockAccountsModule(deps: {
         entry.preferredCountry = payload.preferredCountry.trim().toUpperCase().slice(0, 12)
       }
       if (typeof payload.pinned === 'boolean') entry.pinned = payload.pinned
+      if (typeof payload.allowDirectBypass === 'boolean') {
+        entry.allowDirectBypass = payload.allowDirectBypass
+      }
       if (
         payload.accountStatus === 'active' ||
         payload.accountStatus === 'need_login' ||
@@ -114,6 +119,9 @@ export function createCloudDockAccountsModule(deps: {
     })
     pushMetaChanged(all)
     if (typeof payload.pinned === 'boolean') deps.onPinChanged?.()
+    if (typeof payload.allowDirectBypass === 'boolean') {
+      deps.onDirectBypassChanged?.(payload.sessionId)
+    }
     return item
   }
 
@@ -272,17 +280,27 @@ export function createCloudDockAccountsModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(CLOUDDOCK_CHANNELS.accountsListMeta, () => listMeta())
+    ipcMain.handle(CLOUDDOCK_CHANNELS.accountsListMeta, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return listMeta()
+    })
     ipcMain.handle(
       CLOUDDOCK_CHANNELS.accountsUpdateMeta,
-      (_event, payload: UpdateAccountMetaPayload) => updateMeta(payload)
+      (event, payload: UpdateAccountMetaPayload) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return updateMeta(payload)
+      }
     )
-    ipcMain.handle(CLOUDDOCK_CHANNELS.accountsTogglePin, (_event, sessionId: string) =>
-      togglePin(sessionId)
-    )
+    ipcMain.handle(CLOUDDOCK_CHANNELS.accountsTogglePin, (event, sessionId: string) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return togglePin(sessionId)
+    })
     ipcMain.handle(
       CLOUDDOCK_CHANNELS.accountsBatchImport,
-      (_event, payload: BatchImportAccountsPayload) => batchImport(payload)
+      (event, payload: BatchImportAccountsPayload) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return batchImport(payload)
+      }
     )
   }
 

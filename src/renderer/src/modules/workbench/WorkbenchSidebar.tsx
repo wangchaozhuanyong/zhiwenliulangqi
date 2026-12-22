@@ -578,7 +578,9 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                     }}
                   >
                     {!boundPx
-                      ? '未绑代理'
+                      ? meta?.allowDirectBypass
+                        ? '直连·免熔断'
+                        : '未绑代理'
                       : pxOffline
                         ? `⚠ ${boundPx.country} 离线`
                         : pxOver

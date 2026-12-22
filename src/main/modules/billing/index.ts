@@ -27,6 +27,7 @@ import {
 import { WINDOW_ID_MAIN } from '../../../shared/browser'
 import type { SessionBrowserRegistry } from '../../browser/registry'
 import { loadSnapshot } from '../../store'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 import {
   matchBillingProviderByUrl,
@@ -603,22 +604,38 @@ export function createBillingLedgerModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(BILLING_CHANNELS.listLatest, () => listLatest())
-    ipcMain.handle(BILLING_CHANNELS.listHistory, (_e, sessionId?: string) =>
-      listHistory(sessionId)
-    )
-    ipcMain.handle(BILLING_CHANNELS.readActivePage, (_e, sessionId: string) =>
-      readActivePage(sessionId)
-    )
-    ipcMain.handle(BILLING_CHANNELS.manualUpsert, (_e, payload: ManualUpsertBillingPayload) =>
-      manualUpsert(payload)
-    )
-    ipcMain.handle(BILLING_CHANNELS.exportCsv, () => exportCsv())
-    ipcMain.handle(BILLING_CHANNELS.getExchangeRates, () => getExchangeRates())
-    ipcMain.handle(BILLING_CHANNELS.refreshExchangeRates, () => refreshExchangeRates())
-    ipcMain.handle(BILLING_CHANNELS.updateExchangeRates, (_e, patch: Record<string, number>) =>
-      updateExchangeRates(patch)
-    )
+    ipcMain.handle(BILLING_CHANNELS.listLatest, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return listLatest()
+    })
+    ipcMain.handle(BILLING_CHANNELS.listHistory, (e, sessionId?: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return listHistory(sessionId)
+    })
+    ipcMain.handle(BILLING_CHANNELS.readActivePage, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return readActivePage(sessionId)
+    })
+    ipcMain.handle(BILLING_CHANNELS.manualUpsert, (e, payload: ManualUpsertBillingPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return manualUpsert(payload)
+    })
+    ipcMain.handle(BILLING_CHANNELS.exportCsv, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return exportCsv()
+    })
+    ipcMain.handle(BILLING_CHANNELS.getExchangeRates, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return getExchangeRates()
+    })
+    ipcMain.handle(BILLING_CHANNELS.refreshExchangeRates, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return refreshExchangeRates()
+    })
+    ipcMain.handle(BILLING_CHANNELS.updateExchangeRates, (e, patch: Record<string, number>) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return updateExchangeRates(patch)
+    })
   }
 
   return {

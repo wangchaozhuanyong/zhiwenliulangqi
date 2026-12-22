@@ -19,6 +19,7 @@ import {
   type UpdateProxyPayload
 } from '../../../shared/modules'
 import { loadSnapshot } from '../../store'
+import { assertMainWindowSender } from '../ipc-guard'
 import {
   decryptSecret,
   encryptSecret,
@@ -254,8 +255,9 @@ export function createProxyPoolModule(deps: {
     killSwitchEnabled: boolean
   } {
     const db = deps.storage.getCached()
-    const killSwitchEnabled = db.settings.killSwitchEnabled
     const meta = db.accountMeta[sessionId]
+    // 支持按单窗口豁免硬熔断：当该窗口开启 allowDirectBypass 且未绑定代理（或代理不可用）时允许直连，不影响其余窗口熔断保护
+    const killSwitchEnabled = Boolean(db.settings.killSwitchEnabled && !meta?.allowDirectBypass)
     if (!meta?.proxyId) {
       return { proxy: null, killSwitchEnabled }
     }
@@ -543,6 +545,10 @@ export function createProxyPoolModule(deps: {
       const existing = db.accountMeta[payload.sessionId]
       if (existing) {
         existing.proxyId = payload.proxyId
+        // 一旦为窗口显式绑定了真实代理 IP，自动收回单窗口直连豁免，确保代理掉线时立刻恢复硬熔断保护
+        if (payload.proxyId !== null) {
+          existing.allowDirectBypass = false
+        }
         existing.updatedAt = now
       } else {
         db.accountMeta[payload.sessionId] = {
@@ -551,6 +557,7 @@ export function createProxyPoolModule(deps: {
           preferredCountry: 'US',
           pinned: false,
           proxyId: payload.proxyId,
+          allowDirectBypass: false,
           fingerprintSeed: generateFingerprintSeed(),
           accountStatus: 'active',
           createdAt: now,
@@ -609,6 +616,13 @@ export function createProxyPoolModule(deps: {
           db.accountMeta[sessionId] = meta
         }
 
+        // 批量一键自动匹配时，尊重用户显式标记为「本窗口直连（免熔断）」的窗口，不强行覆盖；
+        // 若用户在该窗口自己的代理选择器内点「自动匹配」，则明确传入 sessionIds，为其绑定代理并恢复熔断保护
+        if (!payload?.sessionIds && meta.allowDirectBypass) {
+          skippedCount += 1
+          continue
+        }
+
         const currentPx = meta.proxyId ? proxyById.get(meta.proxyId) : undefined
         const needsMatch =
           !onlyUnboundOrOffline ||
@@ -653,6 +667,7 @@ export function createProxyPoolModule(deps: {
           counts.set(meta.proxyId, Math.max(0, (counts.get(meta.proxyId) ?? 1) - 1))
         }
         meta.proxyId = chosen.id
+        meta.allowDirectBypass = false
         meta.updatedAt = now
         counts.set(chosen.id, (counts.get(chosen.id) ?? 0) + 1)
         assignments.push({ sessionId, proxyId: chosen.id, proxyName: chosen.name })
@@ -797,21 +812,48 @@ export function createProxyPoolModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(PROXY_POOL_CHANNELS.list, () => list())
-    ipcMain.handle(PROXY_POOL_CHANNELS.batchImport, (_e, p: BatchImportProxiesPayload) =>
-      batchImport(p)
-    )
-    ipcMain.handle(PROXY_POOL_CHANNELS.update, (_e, p: UpdateProxyPayload) => update(p))
-    ipcMain.handle(PROXY_POOL_CHANNELS.delete, (_e, proxyId: string) => remove(proxyId))
-    ipcMain.handle(PROXY_POOL_CHANNELS.batchDelete, (_e, proxyIds: string[]) => batchRemove(proxyIds))
-    ipcMain.handle(PROXY_POOL_CHANNELS.bindSession, (_e, p: BindProxyPayload) => bindSession(p))
-    ipcMain.handle(PROXY_POOL_CHANNELS.autoMatch, (_e, p?: AutoMatchProxiesPayload) => autoMatch(p))
-    ipcMain.handle(PROXY_POOL_CHANNELS.testOne, (_e, proxyId: string) => testOne(proxyId))
-    ipcMain.handle(PROXY_POOL_CHANNELS.testAll, () => testAll())
+    ipcMain.handle(PROXY_POOL_CHANNELS.list, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return list()
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.batchImport, (e, p: BatchImportProxiesPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return batchImport(p)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.update, (e, p: UpdateProxyPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return update(p)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.delete, (e, proxyId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return remove(proxyId)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.batchDelete, (e, proxyIds: string[]) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return batchRemove(proxyIds)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.bindSession, (e, p: BindProxyPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return bindSession(p)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.autoMatch, (e, p?: AutoMatchProxiesPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return autoMatch(p)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.testOne, (e, proxyId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return testOne(proxyId)
+    })
+    ipcMain.handle(PROXY_POOL_CHANNELS.testAll, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return testAll()
+    })
     ipcMain.handle(
       PROXY_POOL_CHANNELS.simulateStatus,
-      (_e, payload: { proxyId: string; status: ProxyHealthStatus }) =>
-        simulateStatus(payload.proxyId, payload.status)
+      (e, payload: { proxyId: string; status: ProxyHealthStatus }) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return simulateStatus(payload.proxyId, payload.status)
+      }
     )
   }
 

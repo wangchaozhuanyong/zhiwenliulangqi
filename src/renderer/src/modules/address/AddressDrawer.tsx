@@ -791,9 +791,6 @@ export default function AddressDrawer(): React.JSX.Element {
                   </button>
                   {showTestCard && (
                     <>
-                      <div className="cd-addr-test-hint">
-                        以下为公开文档标准沙盒测试号段（非真实银行卡，无法用于实际扣款或实名绑卡）。
-                      </div>
                       <FieldRow
                         fieldKey="gen-card-brand"
                         label="卡类型"
@@ -816,7 +813,7 @@ export default function AddressDrawer(): React.JSX.Element {
                       <FieldRow
                         fieldKey="gen-card-exp"
                         label="有效期"
-                        value={profile.testCardExpiry}
+                        value={profile.testCardExpiry.replace(/^(\d{2})\/\d{2}(\d{2})$/, '$1/$2')}
                         mono
                         copiedKey={copiedKey}
                         canFill={canFill}

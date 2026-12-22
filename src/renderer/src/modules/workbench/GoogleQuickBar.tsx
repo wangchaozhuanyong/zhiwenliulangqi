@@ -128,7 +128,9 @@ export default function GoogleQuickBar(): React.JSX.Element {
     }
   }, [quickLinks, leftBarWidth])
 
-  const activeProxyId = activeSession ? (accountMeta[activeSession.id]?.proxyId ?? null) : null
+  const activeMeta = activeSession ? accountMeta[activeSession.id] : undefined
+  const activeProxyId = activeMeta?.proxyId ?? null
+  const activeDirectBypass = Boolean(activeMeta?.allowDirectBypass)
   const activeProxy = activeProxyId ? (proxies.find((p) => p.id === activeProxyId) ?? null) : null
   const isProxyOffline = Boolean(
     activeProxy && (!activeProxy.enabled || activeProxy.status === 'offline')
@@ -536,16 +538,42 @@ export default function GoogleQuickBar(): React.JSX.Element {
           {activeSession && (
             <button
               type="button"
-              className={`cd-proxy-capsule cd-mono ${!activeProxy || isProxyOffline ? 'offline' : isOverbound ? 'overbound' : ''}`}
-              title="点击切换当前账号代理 IP（支持自动匹配与手动查看每条 IP 已绑数）"
+              className={`cd-proxy-capsule cd-mono ${
+                !activeProxy
+                  ? activeDirectBypass
+                    ? 'overbound'
+                    : 'offline'
+                  : isProxyOffline
+                    ? 'offline'
+                    : isOverbound
+                      ? 'overbound'
+                      : ''
+              }`}
+              title={
+                !activeProxy && activeDirectBypass
+                  ? '当前窗口已单独放行本机直连（豁免全局硬熔断，不影响其他账号）；点击可切换代理 IP 或收回直连豁免'
+                  : '点击切换当前账号代理 IP（支持自动匹配、手动选 IP 或仅本窗口直连免熔断）'
+              }
               onClick={() => openProxyPicker(activeSession.id)}
             >
               <span
-                className={`cd-dot ${!activeProxy || isProxyOffline ? 'cd-dot-red' : isOverbound ? 'cd-dot-amber' : 'cd-dot-green'}`}
+                className={`cd-dot ${
+                  !activeProxy
+                    ? activeDirectBypass
+                      ? 'cd-dot-amber'
+                      : 'cd-dot-red'
+                    : isProxyOffline
+                      ? 'cd-dot-red'
+                      : isOverbound
+                        ? 'cd-dot-amber'
+                        : 'cd-dot-green'
+                }`}
               />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {!activeProxy
-                  ? '未绑代理 · 点击选 IP'
+                  ? activeDirectBypass
+                    ? '直连（已免熔断） · 点击选 IP'
+                    : '未绑代理 · 点击选 IP'
                   : isProxyOffline
                     ? `⚠ ${activeProxy.country} 离线 · 点击换绑`
                     : `${activeProxy.country} · ${activeProxy.host} · ${activeProxy.boundCount}/${activeProxy.maxBindings}${activeProxy.latencyMs ? ` · ${activeProxy.latencyMs}ms` : ''}`}

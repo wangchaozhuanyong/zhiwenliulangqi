@@ -53,6 +53,10 @@ export default function CloudDockShell(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
+    document.documentElement.dataset.cdTheme = resolvedTheme
+  }, [resolvedTheme])
+
+  useEffect(() => {
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', stopDrag)
     window.addEventListener('pointercancel', stopDrag)
@@ -86,6 +90,7 @@ export default function CloudDockShell(): React.JSX.Element {
   const killSwitchTriggered = Boolean(
     activeSession &&
       settings.killSwitchEnabled &&
+      !activeMeta?.allowDirectBypass &&
       (!activeProxy || !activeProxy.enabled || activeProxy.status === 'offline')
   )
 

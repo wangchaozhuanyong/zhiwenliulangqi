@@ -16,6 +16,7 @@ export default function KillSwitchOverlay({
   const { message } = AntdApp.useApp()
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
+  const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const updateSettings = useCloudDockStore((s) => s.updateSettings)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
@@ -90,6 +91,25 @@ export default function KillSwitchOverlay({
           <button
             type="button"
             className="cd-btn"
+            style={{
+              height: 32,
+              padding: '0 12px',
+              borderColor: 'var(--cd-amber)',
+              color: 'var(--cd-amber)'
+            }}
+            onClick={() => {
+              void updateAccountMeta({ sessionId: session.id, allowDirectBypass: true }).then(() =>
+                message.warning(
+                  `已仅对「${session.name}」放行本机直连（其他账号的断连硬熔断保护依然保持开启）`
+                )
+              )
+            }}
+          >
+            仅此窗口直连（免熔断）
+          </button>
+          <button
+            type="button"
+            className="cd-btn"
             style={{ height: 32, padding: '0 12px' }}
             onClick={() => setActiveView('proxies')}
           >
@@ -98,17 +118,17 @@ export default function KillSwitchOverlay({
         </div>
 
         <div style={{ marginTop: 14, fontSize: 11, color: 'var(--cd-text-faint)' }}>
-          若当前仅做本地直连调试，可临时{' '}
+          推荐点上方「仅此窗口直连」单独豁免；如需放开全部窗口，也可{' '}
           <a
             href="#disable-ks"
             onClick={(e) => {
               e.preventDefault()
               void updateSettings({ killSwitchEnabled: false }).then(() =>
-                message.warning('已临时关闭断连硬熔断（可在设置页重新开启）')
+                message.warning('已关闭全局断连硬熔断（可在设置页重新开启）')
               )
             }}
           >
-            关闭硬熔断放行直连
+            关闭全局硬熔断
           </a>
         </div>
       </div>

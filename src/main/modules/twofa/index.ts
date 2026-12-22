@@ -20,6 +20,7 @@ import {
   type TwoFaLiveItem,
   type UpdateTwoFaPayload
 } from '../../../shared/modules'
+import { assertMainWindowSender } from '../ipc-guard'
 import {
   decryptSecret,
   encryptSecret,
@@ -639,29 +640,37 @@ export function createTwoFaModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(TWO_FA_CHANNELS.list, async (_) => {
+    ipcMain.handle(TWO_FA_CHANNELS.list, async (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       await deps.storage.load()
       return listLive()
     })
-    ipcMain.handle(TWO_FA_CHANNELS.preview, (_, payload: PreviewTwoFaPayload) => {
+    ipcMain.handle(TWO_FA_CHANNELS.preview, (e, payload: PreviewTwoFaPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return preview(payload)
     })
-    ipcMain.handle(TWO_FA_CHANNELS.create, (_, payload: CreateTwoFaPayload) => {
+    ipcMain.handle(TWO_FA_CHANNELS.create, (e, payload: CreateTwoFaPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return create(payload)
     })
-    ipcMain.handle(TWO_FA_CHANNELS.update, (_, payload: UpdateTwoFaPayload) => {
+    ipcMain.handle(TWO_FA_CHANNELS.update, (e, payload: UpdateTwoFaPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return update(payload)
     })
-    ipcMain.handle(TWO_FA_CHANNELS.delete, (_, id: string) => {
+    ipcMain.handle(TWO_FA_CHANNELS.delete, (e, id: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return remove(id)
     })
-    ipcMain.handle(TWO_FA_CHANNELS.batchImport, (_, payload: BatchImportTwoFaPayload) => {
+    ipcMain.handle(TWO_FA_CHANNELS.batchImport, (e, payload: BatchImportTwoFaPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return batchImport(payload)
     })
-    ipcMain.handle(TWO_FA_CHANNELS.exportUris, (_) => {
+    ipcMain.handle(TWO_FA_CHANNELS.exportUris, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return exportUris()
     })
-    ipcMain.handle(TWO_FA_CHANNELS.fillActive, (_, id: string) => {
+    ipcMain.handle(TWO_FA_CHANNELS.fillActive, (e, id: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
       return fillActive(id)
     })
   }

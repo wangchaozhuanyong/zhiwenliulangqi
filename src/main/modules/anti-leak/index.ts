@@ -35,6 +35,7 @@ import {
   type SyncExternalCookiesResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
+import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { ProxyPoolModule } from '../proxy-pool'
@@ -870,7 +871,6 @@ export function createAntiLeakModule(deps: {
           [
             `--user-data-dir=${tempProfile}`,
             `--remote-debugging-port=${port}`,
-            '--remote-allow-origins=*',
             '--headless=new',
             '--no-first-run',
             '--no-default-browser-check',
@@ -1439,7 +1439,6 @@ export function createAntiLeakModule(deps: {
     const args: string[] = [
       `--user-data-dir=${profileDir}`,
       `--remote-debugging-port=${cdpPort}`,
-      '--remote-allow-origins=*',
       `--lang=${env.locale}`,
       '--no-first-run',
       '--no-default-browser-check'
@@ -1574,22 +1573,31 @@ export function createAntiLeakModule(deps: {
   }
 
   function registerIpc(): void {
-    ipcMain.handle(ANTI_LEAK_CHANNELS.getSessionEnv, (_e, sessionId: string) =>
-      getSessionEnv(sessionId)
-    )
-    ipcMain.handle(ANTI_LEAK_CHANNELS.inspectKernel, (_e, customPath?: string) =>
-      inspectKernel(customPath)
-    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.getSessionEnv, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return getSessionEnv(sessionId)
+    })
+    ipcMain.handle(ANTI_LEAK_CHANNELS.inspectKernel, (e, customPath?: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return inspectKernel(customPath)
+    })
     ipcMain.handle(
       ANTI_LEAK_CHANNELS.launchExternal,
-      (_e, payload: LaunchExternalBrowserPayload) => launchExternal(payload)
+      (e, payload: LaunchExternalBrowserPayload) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return launchExternal(payload)
+      }
     )
-    ipcMain.handle(ANTI_LEAK_CHANNELS.syncExternalCookies, (_e, sessionId: string) =>
-      syncExternalCookies(sessionId)
-    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.syncExternalCookies, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return syncExternalCookies(sessionId)
+    })
     ipcMain.handle(
       ANTI_LEAK_CHANNELS.importRawCookies,
-      (_e, payload: ImportRawCookiesPayload) => importRawCookies(payload)
+      (e, payload: ImportRawCookiesPayload) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return importRawCookies(payload)
+      }
     )
   }
 
