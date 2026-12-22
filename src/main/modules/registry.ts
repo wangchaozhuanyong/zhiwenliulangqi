@@ -208,8 +208,9 @@ export async function registerCloudDockModules(deps: {
   const detachContextMenu = attachBrowserContextMenuHook({
     storage,
     settings,
-    openInNewTab: (url) => {
-      deps.registry.newTab(url)
+    openInNewTab: (url, sourceWc) => {
+      const targetWindowId = sourceWc ? deps.registry.findWindowIdByWebContents(sourceWc) : undefined
+      deps.registry.newTab(url, targetWindowId)
     },
     getActiveWebContents: () => deps.registry.getActiveWebContents(),
     getHostWindow: deps.getMainWindow

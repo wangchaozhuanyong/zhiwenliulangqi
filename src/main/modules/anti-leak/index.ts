@@ -618,6 +618,21 @@ export function createAntiLeakModule(deps: {
 
     targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = { ...details.requestHeaders }
+      const methodUpper = (details.method || '').toUpperCase()
+      const isPreflight =
+        methodUpper === 'OPTIONS' || (details.resourceType as string) === 'preflight'
+
+      // CORS 预检（OPTIONS）严禁注入 Accept-Language 或 Sec-CH-UA 头，仅清除 Electron UA 字样后原样放行
+      if (isPreflight) {
+        for (const k of Object.keys(headers)) {
+          if (k.toLowerCase() === 'user-agent' && typeof headers[k] === 'string') {
+            headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
+          }
+        }
+        callback({ requestHeaders: headers })
+        return
+      }
+
       const sid = sessionIdByElectronSession.get(targetSession)
       const acceptLang = sid
         ? getSessionEnv(sid).acceptLanguage
@@ -762,7 +777,8 @@ export function createAntiLeakModule(deps: {
   }
 
   function attachGlobalWebContentsHook(): () => void {
-    const listener = (_event: Electron.Event, wc: WebContents): void => {
+    const applyToWc = (wc: WebContents): void => {
+      if (wc.isDestroyed()) return
       const storagePath = wc.session.storagePath || ''
       if (sessionIdByElectronSession.has(wc.session) || storagePath.includes('sess-')) {
         if (!sessionIdByElectronSession.has(wc.session)) {
@@ -780,6 +796,12 @@ export function createAntiLeakModule(deps: {
         applyWebRtcToWebContents(wc)
         ensureChromeHeaderHook(wc.session)
       }
+    }
+    for (const existingWc of webContents.getAllWebContents()) {
+      applyToWc(existingWc)
+    }
+    const listener = (_event: Electron.Event, wc: WebContents): void => {
+      applyToWc(wc)
     }
     app.on('web-contents-created', listener)
     return () => {

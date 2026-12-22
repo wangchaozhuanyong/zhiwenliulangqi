@@ -887,6 +887,10 @@ export function createProxyBridgeService(deps: {
             upstreamSocket.destroy()
             return
           }
+          upstreamSocket.setNoDelay(true)
+          if ('setNoDelay' in clientSocket && typeof clientSocket.setNoDelay === 'function') {
+            clientSocket.setNoDelay(true)
+          }
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
           if (trailing.length > 0) clientSocket.write(trailing)
           if (head && head.length > 0) upstreamSocket.write(head)

@@ -1333,26 +1333,79 @@ export function createTabManager(
     })
 
     // 原生 Chrome 风格弹窗与新标签分流：
-    // 1. 显式弹窗（disposition === 'new-window' 或 features 含 width/height/popup，如 Google OAuth 登录弹窗、
-    //    银行 3DS 验卡弹窗、Cloud Shell 独立窗）：放行同分区独立子窗，保留 window.opener.postMessage 通信能力，
-    //    并自动继承同一会话 partition / 代理桥 / WebRTC 防泄漏策略（严禁跨账号串联）；
-    // 2. 普通 <a target="_blank"> 与无特征 window.open：继续在本浏览器同窗格开新 Tab，零弹窗打扰。
+    // 1. 显式弹窗（disposition === 'new-window' 或 features 含 width/height/popup）、
+    //    空白同步弹窗（window.open('', '_blank') / window.open('about:blank', '_blank')，常见于云控制台先开窗再异步写 location）、
+    //    blob: 预览/PDF 发票弹窗、命名目标窗口（保留 window.opener / postMessage / 窗口复用语义）、
+    //    以及未带 noopener 的 OAuth/MSAL 登录与支付认证弹窗：
+    //    一律放行同分区独立子窗，保留完整 window.opener.postMessage 通信能力，严禁跨账号串联；
+    // 2. 普通 <a target="_blank"> 与独立网页外链：继续在本浏览器同窗格开新 Tab，零弹窗打扰。
+    const isBlobWebUrl = (u: string): boolean => /^blob:https?:\/\//i.test(u)
+    const isAuthOrPaymentPopupUrl = (u: string): boolean => {
+      try {
+        const parsed = new URL(u)
+        const host = parsed.hostname.toLowerCase()
+        const pathLower = parsed.pathname.toLowerCase()
+        if (
+          host === 'accounts.google.com' ||
+          host === 'accounts.youtube.com' ||
+          host === 'login.microsoftonline.com' ||
+          host === 'login.live.com' ||
+          host === 'login.windows.net' ||
+          host === 'payments.google.com' ||
+          host === 'checkout.stripe.com'
+        ) {
+          return true
+        }
+        return (
+          pathLower.includes('/oauth2/') ||
+          pathLower.includes('/oauth/') ||
+          pathLower.endsWith('/authorize')
+        )
+      } catch {
+        return false
+      }
+    }
+
     wc.setWindowOpenHandler((details) => {
       if (isUpdatePreparing()) return { action: 'deny' }
       const openUrl = details.url || ''
       const isBlankPopupTarget = openUrl === '' || openUrl === 'about:blank'
+      const isBlobTarget = isBlobWebUrl(openUrl)
       const urlAllowed = isOpenableUrl(openUrl)
       const feat = (details.features || '').toLowerCase()
-      const wantsPopupWindow =
+      const hasNoopener = /\bnoopener\b/.test(feat)
+      const frameName = (details.frameName || '').trim()
+      const isNamedWindowTarget = Boolean(
+        frameName &&
+          frameName !== '_blank' &&
+          frameName !== '_self' &&
+          frameName !== '_top' &&
+          frameName !== '_parent'
+      )
+      const explicitPopupFeatures =
         details.disposition === 'new-window' ||
         /(?:^|,|\s)(?:width|height|popup)\s*=/.test(feat) ||
         /\bpopup\b/.test(feat)
+      const isAuthPopup = !hasNoopener && urlAllowed && isAuthOrPaymentPopupUrl(openUrl)
 
-      if (wantsPopupWindow && (urlAllowed || isBlankPopupTarget)) {
+      const wantsPopupWindow =
+        explicitPopupFeatures ||
+        isBlankPopupTarget ||
+        isBlobTarget ||
+        isNamedWindowTarget ||
+        isAuthPopup
+
+      if (wantsPopupWindow && (urlAllowed || isBlankPopupTarget || isBlobTarget)) {
         const widthMatch = /\bwidth\s*=\s*(\d+)/.exec(feat)
         const heightMatch = /\bheight\s*=\s*(\d+)/.exec(feat)
-        const popupW = Math.min(1280, Math.max(420, widthMatch ? Number(widthMatch[1]) : 540))
-        const popupH = Math.min(960, Math.max(480, heightMatch ? Number(heightMatch[1]) : 680))
+        const preferWideWindow =
+          !widthMatch &&
+          !heightMatch &&
+          (isBlankPopupTarget || isBlobTarget || (isNamedWindowTarget && !isAuthPopup))
+        const defaultW = preferWideWindow ? 1080 : 560
+        const defaultH = preferWideWindow ? 760 : 700
+        const popupW = Math.min(1360, Math.max(420, widthMatch ? Number(widthMatch[1]) : defaultW))
+        const popupH = Math.min(960, Math.max(480, heightMatch ? Number(heightMatch[1]) : defaultH))
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -1377,18 +1430,34 @@ export function createTabManager(
       return { action: 'deny' }
     })
 
-    // 对放行的 OAuth / 3DS 子弹窗补齐嵌套跳转白名单保护，禁止打开非 http(s) 危险协议
+    // 对放行的 OAuth / 3DS / 空白重定向 / blob 子弹窗补齐嵌套跳转白名单保护，禁止打开非 web 危险协议
     wc.on('did-create-window', (childWin) => {
       const childWc = childWin.webContents
+      childWc.on('will-navigate', (event, targetUrl) => {
+        if (isUpdatePreparing()) {
+          event.preventDefault()
+          return
+        }
+        if (targetUrl && !isOpenableUrl(targetUrl) && !isBlobWebUrl(targetUrl)) {
+          event.preventDefault()
+        }
+      })
       childWc.setWindowOpenHandler((nested) => {
         if (isUpdatePreparing()) return { action: 'deny' }
         const nestedUrl = nested.url || ''
-        if (nestedUrl === '' || nestedUrl === 'about:blank' || isOpenableUrl(nestedUrl)) {
+        if (
+          nestedUrl === '' ||
+          nestedUrl === 'about:blank' ||
+          isOpenableUrl(nestedUrl) ||
+          isBlobWebUrl(nestedUrl)
+        ) {
           return {
             action: 'allow',
             overrideBrowserWindowOptions: {
-              width: 520,
-              height: 660,
+              width: 960,
+              height: 720,
+              minWidth: 360,
+              minHeight: 420,
               autoHideMenuBar: true,
               webPreferences: {
                 partition: opts.partition,

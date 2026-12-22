@@ -80,6 +80,7 @@ type PermissionKind = 'camera' | 'microphone' | 'media_av' | 'clipboard-read' | 
 
 const AUTO_ALLOW_PERMISSIONS = new Set<string>([
   'clipboard-sanitized-write',
+  'clipboard-write',
   'fullscreen',
   'display-capture',
   'pointerLock',
@@ -87,7 +88,16 @@ const AUTO_ALLOW_PERMISSIONS = new Set<string>([
   'storage-access',
   'top-level-storage-access',
   'window-management',
-  'idle-detection'
+  'idle-detection',
+  'persistent-storage',
+  'background-sync',
+  'mediaKeySystem',
+  'screen-wake-lock',
+  'local-fonts',
+  'accessibility-events',
+  'speaker-selection',
+  'fileSystem',
+  'local-network-access'
 ])
 
 function isAutoAllowPermission(permission: string): boolean {

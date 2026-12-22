@@ -216,6 +216,8 @@ export interface SessionBrowserRegistry extends TabManager {
   switchSession(id: string | null): Promise<void> | void
   /** 按精确 sessionId + tabId 取受控 WebContents（主进程内部任务锁校验用，不暴露 IPC） */
   getSessionTabWebContents(sessionId: string, tabId: string, windowId?: string): WebContents | null
+  /** 按 WebContents 反查其当前挂载的窗口作用域 ID（右键菜单跨独立窗开新标签用；未挂载时回退 'main'） */
+  findWindowIdByWebContents(wc: WebContents): string
   /** 仅当目标会话已挂载时返回其作用域快照（不触发跨会话读取） */
   getSessionSnapshot(sessionId: string, windowId?: string): BrowserSnapshot | null
   /** 销毁该会话全部 webContents 并彻底清分区数据（销毁 → clearStorageData → 删分区目录，顺序不可颠倒） */
@@ -1575,6 +1577,19 @@ export function createSessionBrowserRegistry(deps: {
     for (const manager of managers.values()) manager.applyFallbackBackground(color)
   }
 
+  function findWindowIdByWebContents(target: WebContents): string {
+    const main = getWindow(WINDOW_ID_MAIN)
+    if (main && !main.isDestroyed() && containsWebContents(main.contentView, target)) {
+      return WINDOW_ID_MAIN
+    }
+    for (const entry of windows.listAll()) {
+      if (!entry.win.isDestroyed() && containsWebContents(entry.win.contentView, target)) {
+        return entry.windowId
+      }
+    }
+    return WINDOW_ID_MAIN
+  }
+
   return {
     newTab,
     newUserTab,
@@ -1612,6 +1627,7 @@ export function createSessionBrowserRegistry(deps: {
     getActiveWebContents,
     getTabWebContents,
     getSessionTabWebContents,
+    findWindowIdByWebContents,
     getSessionSnapshot,
     attachToWindow,
     detachFromWindow,
