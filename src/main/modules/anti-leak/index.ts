@@ -324,6 +324,286 @@ function normalizeCdpCookies(rawList: CdpRawCookie[]): NormalizedTransferCookie[
   return out
 }
 
+interface CdpCookieParam {
+  name: string
+  value: string
+  url?: string
+  domain?: string
+  path?: string
+  secure?: boolean
+  httpOnly?: boolean
+  sameSite?: 'Strict' | 'Lax' | 'None'
+  expires?: number
+}
+
+function mapElectronSameSiteToCdp(
+  sameSite: Electron.Cookie['sameSite']
+): 'Strict' | 'Lax' | 'None' | undefined {
+  if (sameSite === 'no_restriction') return 'None'
+  if (sameSite === 'lax') return 'Lax'
+  if (sameSite === 'strict') return 'Strict'
+  return undefined
+}
+
+function convertElectronCookiesToCdp(
+  rawList: Electron.Cookie[],
+  opts?: { skipGoogleDomains?: boolean }
+): CdpCookieParam[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const out: CdpCookieParam[] = []
+  for (const c of rawList) {
+    if (!c || !c.name || !c.domain) continue
+    if (opts?.skipGoogleDomains && isGoogleDomain(c.domain)) continue
+    const isSession = Boolean(c.session) || typeof c.expirationDate !== 'number'
+    let expires: number | undefined
+    if (!isSession && typeof c.expirationDate === 'number' && Number.isFinite(c.expirationDate)) {
+      if (c.expirationDate <= nowSec) continue
+      expires = c.expirationDate
+    }
+    const cleanHost = c.domain.replace(/^\.+/, '')
+    if (!cleanHost) continue
+    const isHostPrefix = c.name.startsWith('__Host-')
+    const isSecurePrefix = c.name.startsWith('__Secure-')
+    const sameSite = mapElectronSameSiteToCdp(c.sameSite)
+    const secure =
+      isHostPrefix || isSecurePrefix || sameSite === 'None' ? true : Boolean(c.secure)
+    const cookiePath = isHostPrefix ? '/' : c.path || '/'
+    const isHostOnly = Boolean(c.hostOnly) || isHostPrefix || !c.domain.startsWith('.')
+    const scheme = secure ? 'https' : 'http'
+    const param: CdpCookieParam = {
+      name: c.name,
+      value: typeof c.value === 'string' ? c.value : String(c.value ?? ''),
+      url: `${scheme}://${cleanHost}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`,
+      path: cookiePath,
+      secure,
+      httpOnly: Boolean(c.httpOnly)
+    }
+    // hostOnly 或 __Host- Cookie 严禁带 domain 字段，否则 Chromium 会转为子域 Cookie 或直接拒绝
+    if (!isHostOnly) {
+      param.domain = c.domain
+    }
+    if (sameSite) param.sameSite = sameSite
+    if (expires !== undefined) param.expires = expires
+    out.push(param)
+  }
+  return out
+}
+
+async function waitForBrowserCdpWsUrl(port: number, maxWaitMs = 5000): Promise<string | null> {
+  const deadline = Date.now() + maxWaitMs
+  while (Date.now() < deadline) {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 800)
+      try {
+        const resp = await fetch(`http://127.0.0.1:${port}/json/version`, {
+          signal: controller.signal
+        })
+        if (resp.ok) {
+          const info = (await resp.json()) as { webSocketDebuggerUrl?: string }
+          if (info.webSocketDebuggerUrl) return info.webSocketDebuggerUrl
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      // 浏览器进程尚未就绪，短暂轮询
+    }
+    await new Promise((r) => setTimeout(r, 90))
+  }
+  return null
+}
+
+/**
+ * 浏览器级 CDP 会话（仅连 /devtools/browser/<id>，绝不附加页面 Target / V8 Runtime，
+ * 对 Google / Azure / 风控系统 100% 隐形）：支持 Storage.getCookies / Storage.setCookies /
+ * Target.getTargets / Target.createTarget / Target.activateTarget / Target.closeTarget。
+ */
+async function withBrowserCdp<T>(
+  port: number,
+  fn: (send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+  timeoutMs = 8000
+): Promise<T | null> {
+  const wsUrl = await waitForBrowserCdpWsUrl(port, Math.min(timeoutMs, 5000))
+  if (!wsUrl) return null
+  return await new Promise<T | null>((resolve) => {
+    let settled = false
+    let nextId = 1
+    const pending = new Map<
+      number,
+      { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+    >()
+    const ws = new WebSocket(wsUrl)
+    const done = (val: T | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(overallTimer)
+      for (const p of pending.values()) {
+        p.reject(new Error('CDP socket closed'))
+      }
+      pending.clear()
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+      resolve(val)
+    }
+    const overallTimer = setTimeout(() => done(null), timeoutMs)
+    const send = (
+      method: string,
+      params: Record<string, unknown> = {}
+    ): Promise<Record<string, unknown>> =>
+      new Promise((res, rej) => {
+        if (settled || ws.readyState !== WebSocket.OPEN) {
+          rej(new Error('CDP socket not open'))
+          return
+        }
+        const id = nextId++
+        pending.set(id, { resolve: res, reject: rej })
+        try {
+          ws.send(JSON.stringify({ id, method, params }))
+        } catch (err) {
+          pending.delete(id)
+          rej(err instanceof Error ? err : new Error(String(err)))
+        }
+      })
+
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          id?: number
+          result?: Record<string, unknown>
+          error?: { message?: string }
+        }
+        if (typeof msg.id === 'number') {
+          const slot = pending.get(msg.id)
+          if (slot) {
+            pending.delete(msg.id)
+            if (msg.error) slot.reject(new Error(msg.error.message || 'CDP error'))
+            else slot.resolve(msg.result ?? {})
+          }
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    })
+    ws.addEventListener('open', () => {
+      void fn(send)
+        .then((res) => done(res))
+        .catch(() => done(null))
+    })
+    ws.addEventListener('error', () => done(null))
+    ws.addEventListener('close', () => done(null))
+  })
+}
+
+/**
+ * 将右侧工作台分区内的登录 Cookie 经浏览器级 CDP Storage.setCookies 静默写入外置浏览器，
+ * 并按需打开目标网址、关闭占位空白页。若外置浏览器已有 Google 登录态而右侧尚未登录 Google，
+ * 自动跳过 Google 域覆盖，避免反向冲掉外置已有登录态。
+ */
+async function pushCookiesAndOpenUrlsViaBrowserCdp(opts: {
+  port: number
+  workbenchCookies: Electron.Cookie[]
+  urlsToOpen: string[]
+  closeInitialBlank: boolean
+}): Promise<{ pushedCount: number; openedUrls: number } | null> {
+  const { port, workbenchCookies, urlsToOpen, closeInitialBlank } = opts
+  return await withBrowserCdp(
+    port,
+    async (send) => {
+      // 1. 先检查外置浏览器现有 Cookie，防止空 Google 态覆盖外置已登录态
+      let skipGoogleDomains = false
+      try {
+        const wbGoogleAuthCount = workbenchCookies.filter(
+          (c) => Boolean(c.domain) && isGoogleDomain(c.domain!) && GOOGLE_AUTH_COOKIE_NAMES.has(c.name) && c.value.length > 0
+        ).length
+        if (wbGoogleAuthCount === 0) {
+          const existingRes = await send('Storage.getCookies', {})
+          const existingRaw = Array.isArray(existingRes.cookies)
+            ? (existingRes.cookies as CdpRawCookie[])
+            : []
+          const existingNorm = normalizeCdpCookies(existingRaw)
+          if (countGoogleAuthCookies(existingNorm) > 0) {
+            skipGoogleDomains = true
+          }
+        }
+      } catch {
+        // 读取失败时不阻塞写入
+      }
+
+      // 2. 分批写入（50 条/批），单批遇异常条目时自动降级逐条写入，保证 1 条怪异 Cookie 不连累整批
+      const params = convertElectronCookiesToCdp(workbenchCookies, { skipGoogleDomains })
+      let pushedCount = 0
+      const CHUNK_SIZE = 50
+      for (let i = 0; i < params.length; i += CHUNK_SIZE) {
+        const chunk = params.slice(i, i + CHUNK_SIZE)
+        try {
+          await send('Storage.setCookies', { cookies: chunk })
+          pushedCount += chunk.length
+        } catch {
+          for (const one of chunk) {
+            try {
+              await send('Storage.setCookies', { cookies: [one] })
+              pushedCount += 1
+            } catch {
+              // 跳过单条无法写入的特殊 Cookie
+            }
+          }
+        }
+      }
+
+      // 3. 记录打开前的空白占位标签，写入完 Cookie 后再打开目标页面并清理占位页
+      let blankTargetIds: string[] = []
+      if (closeInitialBlank && urlsToOpen.length > 0) {
+        try {
+          const tRes = await send('Target.getTargets', {})
+          const infos = Array.isArray(tRes.targetInfos)
+            ? (tRes.targetInfos as Array<{ targetId?: string; type?: string; url?: string }>)
+            : []
+          blankTargetIds = infos
+            .filter(
+              (t) =>
+                t.type === 'page' &&
+                typeof t.targetId === 'string' &&
+                (!t.url || t.url === 'about:blank' || t.url.startsWith('chrome://newtab'))
+            )
+            .map((t) => t.targetId!)
+        } catch {
+          blankTargetIds = []
+        }
+      }
+
+      let openedUrls = 0
+      let firstCreatedTargetId: string | null = null
+      for (const u of urlsToOpen) {
+        try {
+          const created = await send('Target.createTarget', { url: u })
+          if (typeof created.targetId === 'string' && !firstCreatedTargetId) {
+            firstCreatedTargetId = created.targetId
+          }
+          openedUrls += 1
+        } catch {
+          // 忽略单个打开失败
+        }
+      }
+
+      if (firstCreatedTargetId) {
+        await send('Target.activateTarget', { targetId: firstCreatedTargetId }).catch(() => undefined)
+      }
+      if (closeInitialBlank && openedUrls > 0) {
+        for (const bid of blankTargetIds) {
+          await send('Target.closeTarget', { targetId: bid }).catch(() => undefined)
+        }
+      }
+
+      return { pushedCount, openedUrls }
+    },
+    10_000
+  )
+}
+
 /**
  * 仅连接浏览器级 CDP 端口（ver.webSocketDebuggerUrl）调用 Storage.getCookies：
  * - 绝不附加任何页面 Target 或 V8 Runtime 域（对 Google 网页 100% 隐形）；
@@ -1454,10 +1734,59 @@ export function createAntiLeakModule(deps: {
     mkdirSync(profileDir, { recursive: true })
     writeProfileEngineMeta(profileDir, { binaryPath, engineName, mode })
 
-    // 分配本地回环 CDP 端口，供工作台无弹窗实时拉取 Cookie（不附加网页 Runtime，对站点 100% 隐形）
+    const env = getSessionEnv(sessionId)
+
+    // 先读取右侧工作台当前账号隔离分区的全部 Cookie，准备在页面加载前同步推送到外置浏览器
+    let workbenchCookies: Electron.Cookie[] = []
+    try {
+      const targetSes = session.fromPartition(partitionFor(sessionId))
+      workbenchCookies = await targetSes.cookies.get({})
+    } catch {
+      workbenchCookies = []
+    }
+
+    const defaultUrls =
+      mode === 'google_login'
+        ? [
+            'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fbilling'
+          ]
+        : [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
+    const urls = Array.isArray(payload.urls) && payload.urls.length > 0 ? payload.urls : defaultUrls
+
+    // 若同一账号同一内核的外置窗口当前仍在运行，直接复用其 CDP 端口同步右侧最新 Cookie 并打开目标页，
+    // 避免重复拉起同目录进程导致新 --remote-debugging-port 失效
+    const liveSameProfile = (activeExternalInstances.get(sessionId) ?? []).find(
+      (x) => x.profileDir === profileDir && x.child.exitCode === null && !x.child.killed
+    )
+    if (liveSameProfile) {
+      const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
+        port: liveSameProfile.cdpPort,
+        workbenchCookies,
+        urlsToOpen: urls,
+        closeInitialBlank: false
+      })
+      if (pushed) {
+        let localProxyPort: number | undefined
+        if (proxy || killSwitchEnabled) {
+          localProxyPort = await deps.proxyBridge.ensureLocalPort(sessionId)
+        }
+        return {
+          ok: true,
+          pid: liveSameProfile.child.pid,
+          localProxyPort,
+          profileDir,
+          fingerprintSeedInt: env.fingerprintSeedInt,
+          engineName,
+          autoSyncOnExit: true,
+          pushedCookieCount: pushed.pushedCount,
+          reusedExisting: true
+        }
+      }
+    }
+
+    // 分配本地回环 CDP 端口，供工作台无弹窗双向同步 Cookie（不附加网页 Runtime，对站点 100% 隐形）
     const cdpPort = await findFreeLocalPort()
 
-    const env = getSessionEnv(sessionId)
     const args: string[] = [
       `--user-data-dir=${profileDir}`,
       `--remote-debugging-port=${cdpPort}`,
@@ -1493,17 +1822,17 @@ export function createAntiLeakModule(deps: {
       )
     }
 
-    const defaultUrls =
-      mode === 'google_login'
-        ? [
-            'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fbilling'
-          ]
-        : [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
-    const urls = Array.isArray(payload.urls) && payload.urls.length > 0 ? payload.urls : defaultUrls
-    args.push(...urls)
+    // 当右侧工作台已有 Cookie 时，先以 about:blank 冷启动外置浏览器，等 CDP 就绪（~250ms）
+    // 注入完右侧全部登录 Cookie 后再跳转目标 URL，确保首次打开页面即处于已登录状态！
+    const shouldPreloadCookies = workbenchCookies.length > 0
+    if (shouldPreloadCookies) {
+      args.push('about:blank')
+    } else {
+      args.push(...urls)
+    }
 
     try {
-      // C++ 指纹内核与正版 Chrome 均支持运行期实时同步 + 关闭窗口自动同步回工作台
+      // C++ 指纹内核与正版 Chrome 均支持双向同步：启动时自动带入右侧登录态，运行期/关闭时自动回传
       const autoSyncOnExit = true
       const child = spawn(binaryPath, args, {
         detached: false,
@@ -1522,6 +1851,19 @@ export function createAntiLeakModule(deps: {
         pollTimer: null,
         lastSnapshot: [],
         lastSnapshotAt: 0
+      }
+
+      let pushedCookieCount = 0
+      if (shouldPreloadCookies) {
+        const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
+          port: cdpPort,
+          workbenchCookies,
+          urlsToOpen: urls,
+          closeInitialBlank: true
+        })
+        if (pushed) {
+          pushedCookieCount = pushed.pushedCount
+        }
       }
 
       // 每 3.5 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS）
@@ -1584,7 +1926,8 @@ export function createAntiLeakModule(deps: {
         profileDir,
         fingerprintSeedInt: env.fingerprintSeedInt,
         engineName,
-        autoSyncOnExit
+        autoSyncOnExit,
+        pushedCookieCount
       }
     } catch (error) {
       return {

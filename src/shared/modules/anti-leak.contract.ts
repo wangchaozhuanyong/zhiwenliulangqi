@@ -35,6 +35,10 @@ export interface LaunchExternalBrowserResult {
   fingerprintSeedInt?: number
   engineName?: string
   autoSyncOnExit?: boolean
+  /** 启动或复用外置浏览器时从右侧工作台同步推送过去的 Cookie 数量 */
+  pushedCookieCount?: number
+  /** 是否直接复用了已打开的同账号外置浏览器窗口 */
+  reusedExisting?: boolean
   error?: string
   needKernelSetup?: boolean
 }

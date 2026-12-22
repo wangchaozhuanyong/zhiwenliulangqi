@@ -292,21 +292,36 @@ export default function GoogleQuickBar(): React.JSX.Element {
     }
   }
 
+  /** 若右侧当前标签页是真实网页（如 Azure / GCP / AI Studio），打开外置浏览器时直接带过去继续操作 */
+  const resolveActiveHttpUrl = (): string[] | undefined => {
+    const cur = tabs.find((tab) => tab.id === activeTabId)?.url ?? ''
+    if (/^https?:\/\//i.test(cur)) {
+      return [cur]
+    }
+    return undefined
+  }
+
   const handleLaunchFingerprintKernel = async (): Promise<void> => {
     if (!activeSession) return
     setLaunchingFp(true)
     try {
       const res = await launchExternalBrowser({
         sessionId: activeSession.id,
-        mode: 'external_kernel'
+        mode: 'external_kernel',
+        urls: resolveActiveHttpUrl()
       })
       if (res.ok) {
         setLaunchedLoginSessions((prev) => ({ ...prev, [activeSession.id]: true }))
         const proxyHint = res.localProxyPort
           ? `代理桥 127.0.0.1:${res.localProxyPort}`
           : '当前直连（绑代理后自动切换）'
+        const pushHint =
+          res.pushedCookieCount && res.pushedCookieCount > 0
+            ? `已自动同步右侧 ${res.pushedCookieCount} 条 Cookie · `
+            : ''
+        const actionWord = res.reusedExisting ? '已同步到已打开的' : '已启动'
         message.success(
-          `已启动 ${res.engineName || 'C++ 指纹内核'}（独立指纹种子 #${res.fingerprintSeedInt} · ${proxyHint}）。完成谷歌登录后可直接点「🔄 同步登录态」或关闭窗口自动免登回工作台！`,
+          `${actionWord} ${res.engineName || 'C++ 指纹内核'}（${pushHint}独立指纹种子 #${res.fingerprintSeedInt} · ${proxyHint}）。关窗或点「同步登录态」也会自动回传！`,
           7
         )
       } else if (res.needKernelSetup) {
@@ -324,17 +339,24 @@ export default function GoogleQuickBar(): React.JSX.Element {
     if (!activeSession) return
     setLaunchingLogin(true)
     try {
+      const curUrls = resolveActiveHttpUrl()
       const res = await launchExternalBrowser({
         sessionId: activeSession.id,
-        mode: 'google_login'
+        mode: 'google_login',
+        urls: curUrls
       })
       if (res.ok) {
         setLaunchedLoginSessions((prev) => ({ ...prev, [activeSession.id]: true }))
         const proxyHint = res.localProxyPort
-          ? `已自动挂载当前账号代理桥 (127.0.0.1:${res.localProxyPort})`
-          : '当前未绑代理（建议先绑定住宅 IP 防关联）'
+          ? `已挂载当前代理桥 127.0.0.1:${res.localProxyPort}`
+          : '当前未绑代理'
+        const pushHint =
+          res.pushedCookieCount && res.pushedCookieCount > 0
+            ? `已自动带入右侧 ${res.pushedCookieCount} 条登录 Cookie · `
+            : ''
+        const actionWord = res.reusedExisting ? '已同步到已打开的' : '已启动'
         message.success(
-          `已启动「${res.engineName || '正版 Chrome'}」隔离登录窗口（${proxyHint}）。完成谷歌登录后关闭该 Chrome 窗口，或点击上方「同步登录态」即可免登回本工作台！`,
+          `${actionWord}「${res.engineName || '正版 Chrome'}」（${pushHint}${proxyHint}）。操作完关闭窗口或点「同步登录态」即可自动回传工作台！`,
           7
         )
       } else if (res.needKernelSetup) {
@@ -596,7 +618,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
                 background: 'var(--cd-purple-soft)'
               }}
               disabled={launchingFp}
-              title="高危起号 / 首次绑卡专用：使用本机 C++ 级 fingerprint-chromium 内核打开当前账号（Canvas/WebGL/Audio/字体/时区独立硬件指纹 + 共享本地代理桥）"
+              title="高危起号 / 首次绑卡专用：自动带入右侧已登录 Cookie 并用 C++ 指纹内核打开当前页面（独立硬件指纹 + 共享本地代理桥，关闭或点同步登录态自动回传）"
               onClick={() => void handleLaunchFingerprintKernel()}
             >
               <span>{launchingFp ? '启动中...' : '🧬 C++指纹内核'}</span>
@@ -609,7 +631,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
               className="cd-btn cd-btn-primary"
               style={{ height: 24, padding: '0 8px', fontSize: 11 }}
               disabled={launchingLogin}
-              title="绕过 Google「此浏览器可能不安全」风控：用本机正版 Chrome + 该窗口绑定代理隔离登录，关闭后自动同步登录态回左侧工作台"
+              title="用本机正版 Chrome 隔离打开：自动带入右侧已登录 Cookie，也可用于绕过 Google 登录校验，关闭或点同步登录态自动回传工作台"
               onClick={() => void handleGoogleSafeLogin()}
             >
               <span>{launchingLogin ? '启动中...' : '🔑 正版Chrome登录'}</span>
