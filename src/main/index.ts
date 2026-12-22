@@ -131,7 +131,6 @@ if (isolatedUserData) {
 // 在任何 Session/窗口创建前固定网络 UA 与底层 Chromium 纯英文语言环境；app.setName 仍只负责产品展示名。
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
 app.commandLine.appendSwitch('lang', 'en-US')
-app.commandLine.appendSwitch('accept-lang', 'en-US,en')
 app.userAgentFallback = buildDefaultUserAgent(app.userAgentFallback, process.versions.chrome)
 
 // Agent 无焦点调试通道（2026-11-12）：`npm run dev:agent` 经 electron-vite 的 `--`

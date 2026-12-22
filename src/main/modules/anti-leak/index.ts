@@ -565,6 +565,15 @@ export function createAntiLeakModule(deps: {
    * 2. 对 GCP / Vertex AI / AI Studio / Gmail 等所有业务域保留完整现代 Chrome UA 并补齐
    *    "Google Chrome" Client Hints 品牌头，确保控制台 UI 与安全策略全功能正常。
    */
+  /** 将 HTTP Accept-Language 头转为 Electron session.setUserAgent 所需的纯语言列表（去除 ;q= 权重，避免双权重畸形头） */
+  function toSessionAcceptLanguages(acceptLanguageHeader: string): string {
+    return acceptLanguageHeader
+      .split(',')
+      .map((part) => part.split(';')[0].trim())
+      .filter(Boolean)
+      .join(',')
+  }
+
   function applyAcceptLanguageHeader(
     headers: Record<string, string>,
     acceptLang: string
@@ -713,7 +722,7 @@ export function createAntiLeakModule(deps: {
       const env = getSessionEnv(sessionId)
 
       // 1. 原生 HTTP Accept-Language、User-Agent 与拼写检查语言对齐（默认纯英文 en-US，可选跟随代理国家或简体中文）
-      targetSession.setUserAgent(baseUserAgent, env.acceptLanguage)
+      targetSession.setUserAgent(baseUserAgent, toSessionAcceptLanguages(env.acceptLanguage))
       applySpellCheckerLocale(targetSession, env.locale)
       ensureChromeHeaderHook(targetSession)
 
@@ -746,7 +755,7 @@ export function createAntiLeakModule(deps: {
             const langMode = deps.storage.getCached().settings.browserLanguage ?? 'en-US'
             const defaultAccept =
               langMode === 'zh-CN' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9'
-            wc.session.setUserAgent(baseUserAgent, defaultAccept)
+            wc.session.setUserAgent(baseUserAgent, toSessionAcceptLanguages(defaultAccept))
             applySpellCheckerLocale(wc.session, langMode === 'zh-CN' ? 'zh-CN' : 'en-US')
           }
         }
