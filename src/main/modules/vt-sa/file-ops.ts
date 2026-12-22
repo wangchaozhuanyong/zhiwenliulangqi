@@ -1,0 +1,712 @@
+// Vertex 服务账号 JSON：敏感脱敏、路径/权限校验、下载 JSON 结构校验、原子非覆盖提交与单次 Vertex 测通
+// 红线：private_key 仅在主进程校验与单次签发 JWT 期间短暂读取，绝不返回渲染层、绝不写入 IPC/日志/数据库。
+
+import { createPrivateKey, createSign, randomBytes } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { access, chmod, constants, link, mkdir, open, readFile, stat, unlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
+import { promisify } from 'node:util'
+import {
+  VT_SA_DEFAULT_CALL_MODEL,
+  VT_SA_DEFAULT_CALL_REGION,
+  type VtSaCallErrorCategory,
+  type VtSaCallTestRecord,
+  type VtSaCredentialRecord
+} from '../../../shared/modules'
+import { isOfficialGoogleConsoleUrl, isValidProjectId, redactSensitiveText } from '../vt-api/redaction'
+
+const execFileAsync = promisify(execFile)
+
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+const JSON_PRIVATE_KEY_FIELD_RE = /"private_key"\s*:\s*"(?:\\.|[^"\\])*"/gi
+const SA_ACCOUNT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/
+const SA_EMAIL_LOCAL_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
+const VERTEX_REGION_RE = /^(?:global|[a-z]{2,12}-[a-z]{2,14}\d{1,2})$/
+const VERTEX_MODEL_RE = /^[a-zA-Z0-9._-]{2,80}$/
+const MAX_SA_JSON_BYTES = 262_144
+
+export function redactSaText(input: string): string {
+  if (!input) return ''
+  return redactSensitiveText(
+    input
+      .replace(PEM_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]')
+      .replace(JSON_PRIVATE_KEY_FIELD_RE, '"private_key":"[REDACTED]"')
+  )
+}
+
+export function isValidServiceAccountId(accountId: string | null | undefined): accountId is string {
+  if (typeof accountId !== 'string') return false
+  return SA_ACCOUNT_ID_RE.test(accountId.trim())
+}
+
+export function buildServiceAccountEmail(accountId: string, projectId: string): string {
+  return `${accountId.trim().toLowerCase()}@${projectId.trim().toLowerCase()}.iam.gserviceaccount.com`
+}
+
+export function isServiceAccountEmailForProject(
+  email: string | null | undefined,
+  projectId: string | null | undefined
+): boolean {
+  if (typeof email !== 'string' || !isValidProjectId(projectId)) return false
+  const cleanEmail = email.trim().toLowerCase()
+  const cleanPid = projectId.trim().toLowerCase()
+  const suffix = `@${cleanPid}.iam.gserviceaccount.com`
+  if (!cleanEmail.endsWith(suffix)) return false
+  const localPart = cleanEmail.slice(0, -suffix.length)
+  return SA_EMAIL_LOCAL_RE.test(localPart)
+}
+
+export function extractAccountIdFromEmail(email: string): string {
+  const idx = email.indexOf('@')
+  return idx > 0 ? email.slice(0, idx).trim().toLowerCase() : email.trim().toLowerCase()
+}
+
+/** 构造服务账号相关官方 Google Cloud Console HTTPS 地址（绝不接收渲染层任意 URL） */
+export const VT_SA_OFFICIAL_URLS = {
+  billingProjects: (): string => 'https://console.cloud.google.com/billing/projects?hl=zh-CN',
+  projectCreate: (): string => 'https://console.cloud.google.com/projectcreate?hl=zh-CN',
+  billingLinkedAccount: (projectId: string): string =>
+    `https://console.cloud.google.com/billing/linkedaccount?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  serviceAccountsList: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  serviceAccountCreate: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  serviceAccountKeys: (projectId: string, saEmailOrId: string): string =>
+    `https://console.cloud.google.com/iam-admin/serviceaccounts/details/${encodeURIComponent(saEmailOrId)}/keys?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  orgPolicyManagedDisableSaKey: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-managed-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  orgPolicyLegacyDisableSaKey: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`
+} as const
+
+/** 为全自动批处理生成按账号隔离的桌面输出目录（安全清洗目录名，防路径穿越） */
+export function sanitizeAccountDirSegment(accountName: string, fallbackId: string): string {
+  const noCtrl = Array.from((accountName || '').trim())
+    .filter((ch) => ch.charCodeAt(0) >= 32)
+    .join('')
+  const cleaned = noCtrl
+    .replace(/[/\\:*?"<>|]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 64)
+  return cleaned || fallbackId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'account'
+}
+
+export async function ensureAutoOutputDir(
+  desktopDir: string,
+  accountName: string,
+  sessionId: string
+): Promise<string> {
+  const root = join(desktopDir, 'Vertex-JSON')
+  const folder = join(root, sanitizeAccountDirSegment(accountName, sessionId))
+  await mkdir(folder, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    await chmod(folder, 0o700).catch(() => undefined)
+  }
+  return folder
+}
+
+/** 在指定输出目录中分配唯一、无覆盖冲突的 JSON 目标路径（用于零弹窗全自动下载） */
+export async function prepareAutoUniqueTargetPath(
+  outputDir: string,
+  indexOneBased: number,
+  projectId: string,
+  saId: string
+): Promise<TargetPathPreparation | { ok: false; error: string }> {
+  const prefix = String(indexOneBased).padStart(2, '0')
+  const safePid = projectId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const safeSa = saId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const baseName = `${prefix}-${safePid}-${safeSa}`
+
+  for (let suffix = 0; suffix < 30; suffix += 1) {
+    const candidateName =
+      suffix === 0
+        ? `${baseName}.json`
+        : suffix < 10
+          ? `${baseName}-${suffix + 1}.json`
+          : `${baseName}-${Date.now().toString(36)}.json`
+    const candidatePath = join(outputDir, candidateName)
+    try {
+      await access(candidatePath, constants.F_OK)
+      continue
+    } catch {
+      return prepareVerifiedTargetPath(candidatePath)
+    }
+  }
+  return { ok: false, error: '无法在输出目录分配不冲突的 JSON 文件名' }
+}
+
+export function sanitizeVtSaRecord(rec: VtSaCredentialRecord): VtSaCredentialRecord {
+  const safeConsoleUrl = isOfficialGoogleConsoleUrl(rec.consoleKeysUrl)
+    ? rec.consoleKeysUrl
+    : VT_SA_OFFICIAL_URLS.serviceAccountKeys(rec.projectId, rec.serviceAccountEmail)
+
+  let safeCallTest: VtSaCallTestRecord | undefined
+  if (rec.callTest) {
+    safeCallTest = {
+      model: redactSaText(rec.callTest.model).slice(0, 80) || VT_SA_DEFAULT_CALL_MODEL,
+      region: redactSaText(rec.callTest.region).slice(0, 40) || VT_SA_DEFAULT_CALL_REGION,
+      httpStatus: Number.isFinite(rec.callTest.httpStatus) ? rec.callTest.httpStatus : 0,
+      latencyMs: Number.isFinite(rec.callTest.latencyMs) ? Math.max(0, Math.round(rec.callTest.latencyMs)) : 0,
+      returnedText: Boolean(rec.callTest.returnedText),
+      passed: Boolean(rec.callTest.passed),
+      category: rec.callTest.category,
+      summary: redactSaText(rec.callTest.summary).slice(0, 260),
+      testedAt: Number.isFinite(rec.callTest.testedAt) ? rec.callTest.testedAt : Date.now()
+    }
+  }
+
+  return {
+    type: 'service_account',
+    sessionId: rec.sessionId,
+    projectId: rec.projectId.trim(),
+    serviceAccountEmail: rec.serviceAccountEmail.trim().toLowerCase(),
+    serviceAccountName: redactSaText(rec.serviceAccountName).slice(0, 120) || rec.serviceAccountEmail,
+    keyId: rec.keyId ? redactSaText(rec.keyId).slice(0, 96) : null,
+    fileName: basename(rec.filePath || rec.fileName || 'vertex-sa.json').slice(0, 180),
+    filePath: normalize(rec.filePath),
+    consoleKeysUrl: safeConsoleUrl,
+    createdAt: Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
+    deliveryStatus: rec.deliveryStatus === 'verified_call' ? 'verified_call' : 'downloaded',
+    ...(safeCallTest ? { callTest: safeCallTest } : {})
+  }
+}
+
+export interface TargetPathPreparation {
+  ok: true
+  finalPath: string
+  fileName: string
+  tempPath: string
+}
+
+/** 校验用户通过原生保存框选定的目标路径：绝对路径、.json 后缀、目录可写、无覆盖冲突 */
+export async function prepareVerifiedTargetPath(
+  rawPath: string
+): Promise<TargetPathPreparation | { ok: false; error: string }> {
+  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) {
+    return { ok: false, error: '保存路径非法' }
+  }
+  const normalized = normalize(rawPath.trim())
+  if (!isAbsolute(normalized)) {
+    return { ok: false, error: '必须选择本机绝对路径' }
+  }
+  if (!normalized.toLowerCase().endsWith('.json')) {
+    return { ok: false, error: '目标文件必须以 .json 结尾' }
+  }
+
+  const parentDir = dirname(normalized)
+  try {
+    const dirStat = await stat(parentDir)
+    if (!dirStat.isDirectory()) {
+      return { ok: false, error: '所选保存目录无效' }
+    }
+    await access(parentDir, constants.W_OK)
+  } catch {
+    return { ok: false, error: '所选保存目录不存在或当前用户无写入权限' }
+  }
+
+  // 严格拒绝覆盖已有文件（防覆盖用户已有凭证）
+  try {
+    await access(normalized, constants.F_OK)
+    return { ok: false, error: `目标文件已存在（${basename(normalized)}），为避免覆盖请选择新的文件名` }
+  } catch {
+    // ENOENT 正常，目标尚不存在
+  }
+
+  const token = randomBytes(6).toString('hex')
+  const fileName = basename(normalized)
+  const tempPath = join(parentDir, `.${fileName}.vtsa-${token}.tmp`)
+  return { ok: true, finalPath: normalized, fileName, tempPath }
+}
+
+export interface ValidatedSaJsonSummary {
+  ok: true
+  keyId: string
+  projectId: string
+  clientEmail: string
+}
+
+/** 在主进程短暂读取下载的临时文件并核验 Google 原始服务账号 JSON 结构；绝不返回私钥正文 */
+export async function validateDownloadedSaJson(
+  tempPath: string,
+  expected: {
+    projectId: string
+    serviceAccountEmail: string
+    consoleKeyId?: string | null
+  }
+): Promise<ValidatedSaJsonSummary | { ok: false; error: string }> {
+  let fileStat
+  try {
+    fileStat = await stat(tempPath)
+  } catch {
+    return { ok: false, error: '临时下载文件不存在或无法读取' }
+  }
+  if (!fileStat.isFile() || fileStat.size < 32 || fileStat.size > MAX_SA_JSON_BYTES) {
+    return { ok: false, error: `下载文件大小异常（${fileStat.size} bytes），不像是有效的服务账号 JSON` }
+  }
+
+  let rawText = ''
+  try {
+    rawText = await readFile(tempPath, 'utf8')
+  } catch {
+    return { ok: false, error: '读取下载文件失败' }
+  }
+
+  let parsed: Record<string, unknown>
+  try {
+    const data = JSON.parse(rawText) as unknown
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, error: '下载文件不是合法 JSON 对象' }
+    }
+    parsed = data as Record<string, unknown>
+  } catch {
+    return { ok: false, error: '下载文件 JSON 解析失败（可能文件未完整下载或内容损坏）' }
+  }
+
+  if (parsed.type !== 'service_account') {
+    return {
+      ok: false,
+      error: `JSON 的 type 字段不匹配（期望 service_account，实际 ${String(parsed.type ?? '空').slice(0, 40)}）`
+    }
+  }
+
+  const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : ''
+  if (!projectId || projectId !== expected.projectId.trim()) {
+    return {
+      ok: false,
+      error: `JSON 的 project_id 不匹配（期望 ${expected.projectId}，实际 ${projectId || '空'}）`
+    }
+  }
+
+  const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim().toLowerCase() : ''
+  if (!clientEmail || clientEmail !== expected.serviceAccountEmail.trim().toLowerCase()) {
+    return {
+      ok: false,
+      error: `JSON 的 client_email 不匹配（期望 ${expected.serviceAccountEmail}，实际 ${clientEmail || '空'}）`
+    }
+  }
+
+  const keyId = typeof parsed.private_key_id === 'string' ? parsed.private_key_id.trim() : ''
+  if (keyId.length < 8) {
+    return { ok: false, error: 'JSON 缺少有效的 private_key_id 字段' }
+  }
+
+  if (expected.consoleKeyId && keyId.toLowerCase() !== expected.consoleKeyId.trim().toLowerCase()) {
+    return {
+      ok: false,
+      error: `下载文件中的密钥 ID（${keyId.slice(0, 12)}…）与控制台新建密钥 ID 不一致，拒绝交付`
+    }
+  }
+
+  const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key : ''
+  if (!privateKey.includes('BEGIN PRIVATE KEY') || !privateKey.includes('END PRIVATE KEY')) {
+    return { ok: false, error: 'JSON 缺少有效的 private_key 私钥字段' }
+  }
+
+  try {
+    createPrivateKey(privateKey)
+  } catch {
+    return { ok: false, error: 'JSON 中的 private_key 无法被标准 PEM 解析器识别，文件可能已损坏' }
+  }
+
+  return {
+    ok: true,
+    keyId,
+    projectId,
+    clientEmail
+  }
+}
+
+/** 以不覆盖、仅当前用户可读写（POSIX 0600 / Windows 当前用户 ACL）的方式原子提交最终 JSON 文件 */
+export async function commitSaJsonAtomically(
+  tempPath: string,
+  finalPath: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    if (process.platform !== 'win32') {
+      await chmod(tempPath, 0o600).catch(() => undefined)
+    }
+
+    try {
+      // link 为原子操作且目标已存在时会直接以 EEXIST 失败，天然不覆盖已有文件
+      await link(tempPath, finalPath)
+      await unlink(tempPath).catch(() => undefined)
+    } catch (linkErr) {
+      const code = (linkErr as { code?: string })?.code
+      if (code === 'EEXIST') {
+        await unlink(tempPath).catch(() => undefined)
+        return { ok: false, error: '目标路径已存在同名文件，已拒绝覆盖并清理临时文件' }
+      }
+      // 跨卷或文件系统不支持 hardlink 时，使用 O_CREAT | O_EXCL 独占创建写入
+      const bytes = await readFile(tempPath)
+      const handle = await open(
+        finalPath,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+        0o600
+      )
+      try {
+        await handle.writeFile(bytes)
+        await handle.sync().catch(() => undefined)
+      } finally {
+        await handle.close()
+      }
+      await unlink(tempPath).catch(() => undefined)
+    }
+
+    if (process.platform !== 'win32') {
+      await chmod(finalPath, 0o600)
+    } else {
+      // Windows 尽力收窄为当前用户专属 ACL
+      const user = process.env.USERNAME
+      if (user) {
+        await execFileAsync('icacls', [
+          finalPath,
+          '/inheritance:r',
+          '/grant:r',
+          `${user}:(R,W)`
+        ]).catch(() => undefined)
+      }
+    }
+
+    const finalStat = await stat(finalPath)
+    if (!finalStat.isFile() || finalStat.size < 32) {
+      return { ok: false, error: '提交后核验最终文件失败（文件不存在或为空）' }
+    }
+    return { ok: true }
+  } catch (err) {
+    await unlink(tempPath).catch(() => undefined)
+    const code = (err as { code?: string })?.code
+    if (code === 'EEXIST') {
+      return { ok: false, error: '目标文件已存在，已拒绝覆盖' }
+    }
+    return {
+      ok: false,
+      error: redactSaText(err instanceof Error ? err.message : String(err)) || '提交文件到目标路径失败'
+    }
+  }
+}
+
+export async function safeCleanupTempFile(tempPath: string | null | undefined): Promise<void> {
+  if (!tempPath) return
+  await unlink(tempPath).catch(() => undefined)
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+}
+
+function classifyVertexError(httpStatus: number, rawMessage: string): VtSaCallErrorCategory {
+  const lower = rawMessage.toLowerCase()
+  if (httpStatus === 402 || /billing|settlement|delinquent|payment|quota.*billing|结算/.test(lower)) {
+    return 'billing'
+  }
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    /permission_denied|permission denied|iam|unauthenticated|forbidden|invalid_grant/.test(lower)
+  ) {
+    return 'permission'
+  }
+  if (
+    httpStatus === 404 ||
+    /not_found|not found|publisher model|location|region|unsupported.*region/.test(lower)
+  ) {
+    return 'region_model'
+  }
+  if (httpStatus === 0) return 'network'
+  return 'other'
+}
+
+/** 步骤 6：使用已交付的同一份服务账号 JSON 发起单次 Vertex generateContent 实测（不泄露私钥） */
+export async function runSingleVertexCallTest(opts: {
+  filePath: string
+  expectedProjectId: string
+  expectedEmail: string
+  region?: string
+  model?: string
+  fetcher: (input: string, init?: RequestInit) => Promise<Response>
+}): Promise<VtSaCallTestRecord> {
+  const region = (opts.region?.trim() || VT_SA_DEFAULT_CALL_REGION).toLowerCase()
+  const model = opts.model?.trim() || VT_SA_DEFAULT_CALL_MODEL
+  const startedAt = Date.now()
+
+  if (!VERTEX_REGION_RE.test(region)) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: 0,
+      returnedText: false,
+      passed: false,
+      category: 'region_model',
+      summary: `区域格式非法：${region}`,
+      testedAt: Date.now()
+    }
+  }
+  if (!VERTEX_MODEL_RE.test(model)) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: 0,
+      returnedText: false,
+      passed: false,
+      category: 'region_model',
+      summary: `模型名称格式非法：${model}`,
+      testedAt: Date.now()
+    }
+  }
+
+  let rawJson: string
+  try {
+    rawJson = await readFile(opts.filePath, 'utf8')
+  } catch {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'file_error',
+      summary: '无法读取本地 JSON 文件（可能已被移动或删除）',
+      testedAt: Date.now()
+    }
+  }
+
+  let creds: {
+    type?: string
+    project_id?: string
+    client_email?: string
+    private_key_id?: string
+    private_key?: string
+    token_uri?: string
+  }
+  try {
+    creds = JSON.parse(rawJson) as typeof creds
+  } catch {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'file_error',
+      summary: '本地 JSON 文件解析失败',
+      testedAt: Date.now()
+    }
+  }
+
+  if (
+    creds.type !== 'service_account' ||
+    !creds.project_id ||
+    creds.project_id !== opts.expectedProjectId ||
+    !creds.client_email ||
+    creds.client_email.toLowerCase() !== opts.expectedEmail.toLowerCase() ||
+    !creds.private_key
+  ) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'file_error',
+      summary: '本地 JSON 文件与当前交付记录的项目/服务账号不匹配',
+      testedAt: Date.now()
+    }
+  }
+
+  // 1. 主进程本地签发 RS256 JWT（私钥仅停留在本地函数栈）
+  const tokenUri =
+    creds.token_uri && /^https:\/\/oauth2\.googleapis\.com\/token$/i.test(creds.token_uri)
+      ? creds.token_uri
+      : 'https://oauth2.googleapis.com/token'
+
+  let assertion: string
+  try {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const header = base64UrlEncode(
+      JSON.stringify({
+        alg: 'RS256',
+        typ: 'JWT',
+        ...(creds.private_key_id ? { kid: creds.private_key_id } : {})
+      })
+    )
+    const claim = base64UrlEncode(
+      JSON.stringify({
+        iss: creds.client_email,
+        scope: 'https://www.googleapis.com/auth/cloud-platform',
+        aud: tokenUri,
+        iat: nowSec,
+        exp: nowSec + 300
+      })
+    )
+    const unsigned = `${header}.${claim}`
+    const signer = createSign('RSA-SHA256')
+    signer.update(unsigned)
+    signer.end()
+    const signature = base64UrlEncode(signer.sign(creds.private_key))
+    assertion = `${unsigned}.${signature}`
+  } catch (err) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'file_error',
+      summary: `签发 OAuth JWT 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
+      testedAt: Date.now()
+    }
+  }
+
+  // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路）
+  let accessToken = ''
+  try {
+    const tokenRes = await opts.fetcher(tokenUri, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion
+      }).toString()
+    })
+    const tokenText = await tokenRes.text()
+    if (!tokenRes.ok) {
+      const cat = classifyVertexError(tokenRes.status, tokenText)
+      return {
+        model,
+        region,
+        httpStatus: tokenRes.status,
+        latencyMs: Date.now() - startedAt,
+        returnedText: false,
+        passed: false,
+        category: cat,
+        summary: `换取 OAuth Token 失败（HTTP ${tokenRes.status}）：${redactSaText(tokenText).slice(0, 180)}`,
+        testedAt: Date.now()
+      }
+    }
+    const tokenJson = JSON.parse(tokenText) as { access_token?: string }
+    accessToken = tokenJson.access_token || ''
+    if (!accessToken) {
+      return {
+        model,
+        region,
+        httpStatus: tokenRes.status,
+        latencyMs: Date.now() - startedAt,
+        returnedText: false,
+        passed: false,
+        category: 'permission',
+        summary: 'OAuth 响应缺少 access_token',
+        testedAt: Date.now()
+      }
+    }
+  } catch (err) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'network',
+      summary: `连接 Google OAuth 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
+      testedAt: Date.now()
+    }
+  }
+
+  // 3. 发起单次 Vertex generateContent（最小 Token 验证）
+  const host = region === 'global' ? 'aiplatform.googleapis.com' : `${region}-aiplatform.googleapis.com`
+  const endpoint = `https://${host}/v1/projects/${encodeURIComponent(creds.project_id)}/locations/${encodeURIComponent(region)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`
+
+  try {
+    const apiRes = await opts.fetcher(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: 'Reply with OK only.' }] }],
+        generationConfig: { maxOutputTokens: 512, temperature: 0 }
+      })
+    })
+    const latencyMs = Date.now() - startedAt
+    const bodyText = await apiRes.text()
+
+    if (!apiRes.ok) {
+      let errDetail = bodyText
+      try {
+        const parsedErr = JSON.parse(bodyText) as { error?: { message?: string; status?: string } }
+        if (parsedErr.error?.message) {
+          errDetail = `${parsedErr.error.status ? `${parsedErr.error.status}: ` : ''}${parsedErr.error.message}`
+        }
+      } catch {
+        // keep raw text
+      }
+      const cat = classifyVertexError(apiRes.status, errDetail)
+      return {
+        model,
+        region,
+        httpStatus: apiRes.status,
+        latencyMs,
+        returnedText: false,
+        passed: false,
+        category: cat,
+        summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 200)}`,
+        testedAt: Date.now()
+      }
+    }
+
+    let returnedText = false
+    try {
+      const okJson = JSON.parse(bodyText) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+      }
+      const parts = okJson.candidates?.[0]?.content?.parts ?? []
+      const firstText = parts
+        .filter((p) => p?.thought !== true)
+        .map((p) => (typeof p.text === 'string' ? p.text : ''))
+        .join('')
+        .trim()
+      returnedText = Boolean(firstText)
+    } catch {
+      returnedText = false
+    }
+
+    return {
+      model,
+      region,
+      httpStatus: apiRes.status,
+      latencyMs,
+      returnedText,
+      passed: apiRes.status >= 200 && apiRes.status < 300 && returnedText,
+      category: 'ok',
+      summary: returnedText
+        ? `HTTP ${apiRes.status} · ${latencyMs}ms · 已返回文本`
+        : `HTTP ${apiRes.status} · ${latencyMs}ms · 响应成功但未提取到文本片段`,
+      testedAt: Date.now()
+    }
+  } catch (err) {
+    return {
+      model,
+      region,
+      httpStatus: 0,
+      latencyMs: Date.now() - startedAt,
+      returnedText: false,
+      passed: false,
+      category: 'network',
+      summary: `调用 Vertex 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
+      testedAt: Date.now()
+    }
+  }
+}

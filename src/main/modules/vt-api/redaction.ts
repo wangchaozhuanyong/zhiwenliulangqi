@@ -1,15 +1,24 @@
 // Vertex API Key 自动化：敏感信息脱敏守卫 + Google 官方 HTTPS 域/项目 ID 严格校验
 // 红线：绝不允许任何完整 API Key（AIza...）或访问令牌进入状态对象、IPC、日志或本地数据库。
 
-import type { VtApiCredentialRecord, VtApiManualTestRecord } from '../../../shared/modules'
+import type {
+  VtApiCallTestRecord,
+  VtApiCredentialRecord,
+  VtApiManualTestRecord
+} from '../../../shared/modules'
 
-const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}\b/g
+/** 同时拦截传统 Google API Key（AIza...）与 Vertex Express / 服务账号绑定授权密钥（AQ....） */
+const GOOGLE_API_KEY_RE = /\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{20,})\b/g
 const GOOGLE_OAUTH_TOKEN_RE = /\bya29\.[0-9A-Za-z._-]{16,}\b/g
 const BEARER_TOKEN_RE = /\bBearer\s+[0-9A-Za-z._~+/=-]{12,}/gi
 const COOKIE_SECRET_RE = /\b(?:SID|HSID|SSID|APISID|SAPISID|__Secure-1PSID|__Secure-3PSID)=[^;\s]+/g
 
 /** 合法 Google Cloud 项目 ID 格式（小写字母/数字/连字符，6~30 字符，部分旧域项目可能含冒号前缀） */
 const GCP_PROJECT_ID_RE = /^(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,30}[a-z0-9]$/
+
+/** 合法 Google Cloud 服务账号邮箱（含项目服务账号 *.iam.gserviceaccount.com 及系统服务代理 *.gserviceaccount.com） */
+const GCP_SERVICE_ACCOUNT_EMAIL_RE =
+  /^[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\.(?:iam\.)?gserviceaccount\.com$/i
 
 /** 允许自动化脚本导航与交互的 Google 官方控制台 HTTPS 域名白名单 */
 const ALLOWED_GOOGLE_CONSOLE_HOSTS = new Set(['console.cloud.google.com'])
@@ -36,6 +45,19 @@ export function isValidProjectId(projectId: string | null | undefined): projectI
   const clean = projectId.trim()
   if (!clean || clean.length > 64) return false
   return GCP_PROJECT_ID_RE.test(clean)
+}
+
+export function isValidServiceAccountEmail(email: string | null | undefined): email is string {
+  if (typeof email !== 'string') return false
+  const clean = email.trim()
+  if (!clean || clean.length > 160) return false
+  return GCP_SERVICE_ACCOUNT_EMAIL_RE.test(clean)
+}
+
+export function maskApiKeyValue(rawKey: string): string | null {
+  const clean = (rawKey || '').trim()
+  if (clean.length < 14) return null
+  return `${clean.slice(0, 6)}••••${clean.slice(-4)}`
 }
 
 export function isOfficialGoogleConsoleUrl(rawUrl: string): boolean {
@@ -94,7 +116,11 @@ export const VT_OFFICIAL_URLS = {
   orgPolicyEditDisableSaApiKey: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/orgpolicies/iam-managed-disableServiceAccountApiKeyCreation/edit?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   credentialsKeyDetail: (projectId: string, keyUid: string): string =>
-    `https://console.cloud.google.com/apis/credentials/key/${encodeURIComponent(keyUid)}?project=${encodeURIComponent(projectId)}&hl=zh-CN`
+    `https://console.cloud.google.com/apis/credentials/key/${encodeURIComponent(keyUid)}?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  apisCredentials: (projectId: string): string =>
+    `https://console.cloud.google.com/apis/credentials?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  projectIam: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=zh-CN`
 } as const
 
 /** 强制清洗交付元数据对象：确保脱敏且详情 URL 严格落于 Google 官方 HTTPS 控制台 */
@@ -102,6 +128,23 @@ export function sanitizeCredentialRecord(rec: VtApiCredentialRecord): VtApiCrede
   const safeUrl = isOfficialGoogleConsoleUrl(rec.detailUrl)
     ? rec.detailUrl
     : VT_OFFICIAL_URLS.geminiApiKeys(rec.projectId)
+
+  let safeCallTest: VtApiCallTestRecord | undefined
+  if (rec.callTest) {
+    safeCallTest = {
+      model: redactSensitiveText(rec.callTest.model).slice(0, 80) || 'gemini-4-carbon',
+      region: redactSensitiveText(rec.callTest.region).slice(0, 40) || 'global',
+      httpStatus: Number.isFinite(rec.callTest.httpStatus) ? rec.callTest.httpStatus : 0,
+      latencyMs: Number.isFinite(rec.callTest.latencyMs)
+        ? Math.max(0, Math.round(rec.callTest.latencyMs))
+        : 0,
+      returnedText: Boolean(rec.callTest.returnedText),
+      passed: Boolean(rec.callTest.passed && rec.callTest.httpStatus === 200 && rec.callTest.returnedText),
+      category: rec.callTest.category,
+      summary: redactSensitiveText(rec.callTest.summary).slice(0, 260),
+      testedAt: Number.isFinite(rec.callTest.testedAt) ? rec.callTest.testedAt : Date.now()
+    }
+  }
 
   let safeManual: VtApiManualTestRecord | undefined
   if (rec.manualTest) {
@@ -116,17 +159,23 @@ export function sanitizeCredentialRecord(rec: VtApiCredentialRecord): VtApiCrede
     }
   }
 
+  const safeBoundSa = isValidServiceAccountEmail(rec.boundServiceAccount)
+    ? rec.boundServiceAccount.trim().toLowerCase()
+    : null
+
   return {
     sessionId: rec.sessionId,
     projectId: rec.projectId.trim(),
     displayName: redactSensitiveText(rec.displayName).slice(0, 140) || 'Vertex API Key',
     resourceId: rec.resourceId ? redactSensitiveText(rec.resourceId).slice(0, 140) : null,
     maskedId: rec.maskedId ? redactSensitiveText(rec.maskedId).slice(0, 40) : null,
+    ...(safeBoundSa ? { boundServiceAccount: safeBoundSa } : {}),
     restrictionSummary:
       redactSensitiveText(rec.restrictionSummary).slice(0, 180) || 'Gemini platform API',
     detailUrl: safeUrl,
     createdAt: Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
     verificationStatus: rec.verificationStatus,
+    ...(safeCallTest ? { callTest: safeCallTest } : {}),
     ...(safeManual ? { manualTest: safeManual } : {})
   }
 }

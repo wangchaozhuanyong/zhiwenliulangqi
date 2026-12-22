@@ -437,6 +437,8 @@ export type RowMenuActionKey =
   | 'importChrome'
   | 'proxy'
   | 'runVtApi'
+  | 'runVtSaJson'
+  | 'runVtSaAuto3'
   | 'delete'
 
 /** 主进程 → renderer：菜单项点击结论，定向推回发起 popup 的 webContents */

@@ -38,7 +38,13 @@ import {
   type WorkspacePickerKind,
   type WorkspacePickerResult
 } from '../shared/dialog'
-import type { VtApiPolicyChangeSummary, VtApiProjectOption } from '../shared/modules/vt-api.contract'
+import type {
+  VtApiPolicyChangeSummary,
+  VtApiProjectOption,
+  VtApiSaRoleGrantSummary
+} from '../shared/modules/vt-api.contract'
+import type { VtSaPickerChoice, VtSaPickerContextData } from '../shared/modules/vt-sa.contract'
+import { isServiceAccountEmailForProject, isValidServiceAccountId } from './modules/vt-sa/file-ops'
 import {
   normalizeProxyConfig,
   SESSION_ID_RE,
@@ -72,7 +78,7 @@ import type { ResolvedTheme } from '../shared/appearance'
  * workspace-move-batch 已于 2026-10-23 随批量多选退役删除 */
 const PICKER_KINDS: readonly Exclude<
   WorkspacePickerKind,
-  'app-update' | 'vt-project-select' | 'vt-policy-confirm'
+  'app-update' | 'vt-project-select' | 'vt-policy-confirm' | 'vt-sa-role-confirm' | 'vt-sa-select'
 >[] = [
   'workspace-move-single',
   'workspace-rename',
@@ -83,7 +89,10 @@ const PICKER_KINDS: readonly Exclude<
 
 function isPickerKind(
   value: string
-): value is Exclude<WorkspacePickerKind, 'app-update' | 'vt-project-select' | 'vt-policy-confirm'> {
+): value is Exclude<
+  WorkspacePickerKind,
+  'app-update' | 'vt-project-select' | 'vt-policy-confirm' | 'vt-sa-role-confirm' | 'vt-sa-select'
+> {
   return (PICKER_KINDS as readonly string[]).includes(value)
 }
 
@@ -448,6 +457,66 @@ export function showVtPolicyConfirmSheet(
   })
 }
 
+/** VT API 自动化：绑定服务账号缺少 Vertex 调用权限时的原生补授 roles/aiplatform.user 确认 Sheet */
+export function showVtSaRoleConfirmSheet(
+  parent: BrowserWindow,
+  summary: VtApiSaRoleGrantSummary,
+  deps: { getResolvedTheme: () => ResolvedTheme }
+): Promise<WorkspacePickerResult> {
+  if (pending || managedImport || parent.isDestroyed()) {
+    return Promise.resolve({ status: 'cancelled' })
+  }
+  return new Promise((resolve) => {
+    const requestId = randomUUID()
+    const context: WorkspacePickerContext = {
+      requestId,
+      kind: 'vt-sa-role-confirm',
+      options: [],
+      showMoveOut: false,
+      vtSaRoleGrant: { ...summary }
+    }
+    pending = { requestId, context, resolve, sheet: null }
+    try {
+      openSheet(parent, deps, context)
+    } catch (error) {
+      console.warn('[vt-api] 原生服务账号补权确认窗口打开失败:', error)
+      resolveCancelled('服务账号补权确认窗口打开失败')
+    }
+  })
+}
+
+/** Vertex 服务账号 JSON：原生服务账号选择与新建权限确认 Sheet（仅主进程任务域直调） */
+export function showVtSaPickerSheet(
+  parent: BrowserWindow,
+  data: VtSaPickerContextData,
+  deps: { getResolvedTheme: () => ResolvedTheme }
+): Promise<WorkspacePickerResult> {
+  if (pending || managedImport || parent.isDestroyed()) {
+    return Promise.resolve({ status: 'cancelled' })
+  }
+  return new Promise((resolve) => {
+    const requestId = randomUUID()
+    const context: WorkspacePickerContext = {
+      requestId,
+      kind: 'vt-sa-select',
+      sessionName: data.accountName,
+      options: [],
+      showMoveOut: false,
+      vtSaPicker: {
+        ...data,
+        existingAccounts: data.existingAccounts.map((a) => ({ ...a }))
+      }
+    }
+    pending = { requestId, context, resolve, sheet: null }
+    try {
+      openSheet(parent, deps, context)
+    } catch (error) {
+      console.warn('[vt-sa] 原生服务账号选择窗口打开失败:', error)
+      resolveCancelled('服务账号选择窗口打开失败')
+    }
+  })
+}
+
 export function registerWorkspacePickerIpc(deps: {
   /** 主窗口解析（parent 归属 + sender 白名单判据；macOS 关窗期间为 null → cancelled） */
   getMainWindow: () => BrowserWindow | null
@@ -530,7 +599,9 @@ export function registerWorkspacePickerIpc(deps: {
     if (
       (pending.context.kind === 'app-update' ||
         pending.context.kind === 'vt-project-select' ||
-        pending.context.kind === 'vt-policy-confirm') &&
+        pending.context.kind === 'vt-policy-confirm' ||
+        pending.context.kind === 'vt-sa-role-confirm' ||
+        pending.context.kind === 'vt-sa-select') &&
       event.senderFrame !== event.sender.mainFrame
     ) {
       return null
@@ -569,6 +640,12 @@ export function registerWorkspacePickerIpc(deps: {
     if (pending.context?.kind !== 'vt-policy-confirm' && payload.vtPolicyConfirmed !== undefined) {
       throw invalidParams()
     }
+    if (pending.context?.kind !== 'vt-sa-role-confirm' && payload.vtSaRoleConfirmed !== undefined) {
+      throw invalidParams()
+    }
+    if (pending.context?.kind !== 'vt-sa-select' && payload.vtSaChoice !== undefined) {
+      throw invalidParams()
+    }
     let result: WorkspacePickerResult
     if (pending.context?.kind === 'vt-project-select') {
       if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
@@ -582,6 +659,39 @@ export function registerWorkspacePickerIpc(deps: {
       if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
       if (payload.vtPolicyConfirmed !== true) throw invalidParams()
       result = { status: 'vt-policy-confirmed', confirmed: true }
+    } else if (pending.context?.kind === 'vt-sa-role-confirm') {
+      if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
+      if (payload.vtSaRoleConfirmed !== true) throw invalidParams()
+      result = { status: 'vt-sa-role-confirmed', confirmed: true }
+    } else if (pending.context?.kind === 'vt-sa-select') {
+      if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
+      const pickerData = pending.context.vtSaPicker
+      const rawChoice = payload.vtSaChoice as Partial<VtSaPickerChoice> | undefined
+      if (!pickerData || !rawChoice || typeof rawChoice !== 'object') throw invalidParams()
+      if (rawChoice.mode === 'existing') {
+        const email = typeof rawChoice.email === 'string' ? rawChoice.email.trim().toLowerCase() : ''
+        if (
+          !email ||
+          !isServiceAccountEmailForProject(email, pickerData.projectId) ||
+          !pickerData.existingAccounts.some((a) => a.email === email && !a.disabled)
+        ) {
+          throw invalidParams()
+        }
+        result = { status: 'vt-sa-picked', choice: { mode: 'existing', email } }
+      } else if (rawChoice.mode === 'create') {
+        const accountId = typeof rawChoice.accountId === 'string' ? rawChoice.accountId.trim().toLowerCase() : ''
+        if (!isValidServiceAccountId(accountId)) throw invalidParams()
+        const displayName =
+          typeof rawChoice.displayName === 'string' && rawChoice.displayName.trim()
+            ? rawChoice.displayName.trim().slice(0, 80)
+            : accountId
+        result = {
+          status: 'vt-sa-picked',
+          choice: { mode: 'create', accountId, displayName }
+        }
+      } else {
+        throw invalidParams()
+      }
     } else if (pending.context?.kind === 'app-update') {
       if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
       const details = pending.context.updateDetails
@@ -735,7 +845,10 @@ function openSheet(
   const width =
     context.kind === 'app-update'
       ? UPDATE_DETAILS_WIDTH
-      : context.kind === 'vt-project-select' || context.kind === 'vt-policy-confirm'
+      : context.kind === 'vt-project-select' ||
+          context.kind === 'vt-policy-confirm' ||
+          context.kind === 'vt-sa-role-confirm' ||
+          context.kind === 'vt-sa-select'
         ? VT_SHEET_WIDTH
         : context.kind === 'session-proxy'
           ? SHEET_FORM_WIDTH
@@ -760,7 +873,11 @@ function openSheet(
           ? t('vtApi.dialogs.projectPickerTitle')
           : context.kind === 'vt-policy-confirm'
             ? t('vtApi.dialogs.policySheetTitle')
-            : context.kind === 'workspace-rename'
+            : context.kind === 'vt-sa-role-confirm'
+              ? t('vtApi.dialogs.saRoleSheetTitle')
+              : context.kind === 'vt-sa-select'
+              ? t('vtSa.dialogs.saSheetTitle')
+              : context.kind === 'workspace-rename'
               ? t('sessions.workspaceSwitcher.renameModalTitle')
               : context.kind === 'chrome-import-select' || context.kind === 'chrome-import-conflict'
                 ? t('chromeImport.dialog.title')

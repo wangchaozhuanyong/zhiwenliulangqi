@@ -1,7 +1,7 @@
 // Vertex API Key 右键自动化工作台进度与交付条（停靠在 GoogleQuickBar 下方、WebContentsView 上方，绝不遮挡右侧浏览器画面）
 // 严守密钥红线：仅展示项目 ID、密钥名称/脱敏标识、创建时间与状态（已创建 / 已创建同步中 / 已测通），绝不展示或存储密钥明文。
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { App as AntdApp, Input, Modal, Radio } from 'antd'
 import {
   VT_API_DEFAULT_REGION_MAP,
@@ -19,6 +19,8 @@ const STEP_ORDER: readonly VtApiStepId[] = [
   'check_readiness',
   'handle_policy',
   'create_key',
+  'check_sa_permission',
+  'verify_call',
   'deliver'
 ]
 
@@ -58,13 +60,19 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
     setRegionInput(rec.manualTest?.region || VT_API_DEFAULT_REGION_MAP)
     setPassedInput(rec.manualTest ? rec.manualTest.passed : true)
     setNoteInput(rec.manualTest?.note || '')
-    setOverlayModalOpen(true)
   }
 
   const closeManualTestModal = (): void => {
     setTestTarget(null)
-    setOverlayModalOpen(false)
   }
+
+  const savedRecordForActive =
+    !vtApiState && activeSession ? (vtApiRecords[activeSession.id] ?? null) : null
+  const manualTestModalOpen = testTarget !== null && Boolean(vtApiState || savedRecordForActive)
+  useEffect(() => {
+    setOverlayModalOpen(manualTestModalOpen, 'vt-api')
+    return () => setOverlayModalOpen(false, 'vt-api')
+  }, [manualTestModalOpen, setOverlayModalOpen])
 
   const saveManualTest = async (): Promise<void> => {
     if (!testTarget) return
@@ -89,16 +97,15 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
     }
   }
 
-  const savedRecordForActive =
-    !vtApiState && activeSession ? (vtApiRecords[activeSession.id] ?? null) : null
-
   if (!vtApiState && !savedRecordForActive) {
     return null
   }
 
   // 场景 A：无进行中任务，但当前选中账号有已持久化的历史交付记录 → 展示紧凑 1 行交付快捷条
   if (!vtApiState && savedRecordForActive) {
-    const verified = savedRecordForActive.verificationStatus === 'verified_manual'
+    const verified =
+      savedRecordForActive.verificationStatus === 'verified_call' ||
+      savedRecordForActive.verificationStatus === 'verified_manual'
     const syncing = savedRecordForActive.verificationStatus === 'created_syncing'
     return (
       <>
@@ -128,7 +135,7 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
               }
             >
               {verified
-                ? t('vtApi.status.verified_manual')
+                ? t('vtApi.status.verified_call')
                 : syncing
                   ? t('vtApi.status.created_syncing')
                   : t('vtApi.status.created')}
@@ -140,14 +147,34 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
               {savedRecordForActive.displayName}
               {savedRecordForActive.maskedId ? ` (${savedRecordForActive.maskedId})` : ''}
             </span>
+            {savedRecordForActive.boundServiceAccount && (
+              <span
+                className="cd-mono"
+                style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}
+                title="绑定服务账号"
+              >
+                SA: {savedRecordForActive.boundServiceAccount}
+              </span>
+            )}
             <span className="cd-mono" style={{ fontSize: 11, color: 'var(--cd-text-faint)' }}>
               {fmtTime(savedRecordForActive.createdAt)}
             </span>
-            {savedRecordForActive.manualTest && (
+            {savedRecordForActive.callTest ? (
+              <span
+                className="cd-mono"
+                style={{
+                  fontSize: 11,
+                  color: savedRecordForActive.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
+                }}
+              >
+                · {savedRecordForActive.callTest.model} ({savedRecordForActive.callTest.region}) ·{' '}
+                {savedRecordForActive.callTest.summary}
+              </span>
+            ) : savedRecordForActive.manualTest ? (
               <span style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
                 · {savedRecordForActive.manualTest.model} ({savedRecordForActive.manualTest.region})
               </span>
-            )}
+            ) : null}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
@@ -196,17 +223,23 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
     st.status === 'checking_readiness' ||
     st.status === 'handling_policy' ||
     st.status === 'creating_key' ||
-    st.status === 'verifying_readback'
+    st.status === 'verifying_readback' ||
+    st.status === 'checking_sa_permission' ||
+    st.status === 'granting_sa_role' ||
+    st.status === 'testing_call'
   const isPaused = st.status === 'paused'
+  const isVerified = st.status === 'verified_call' || st.status === 'verified_manual'
   const isDelivered =
-    st.status === 'created' || st.status === 'created_syncing' || st.status === 'verified_manual'
+    st.status === 'created' ||
+    st.status === 'created_syncing' ||
+    isVerified
   const isError = st.status === 'failed'
 
   const borderTint = isPaused
     ? 'var(--cd-amber)'
     : isError
       ? 'var(--cd-red)'
-      : isDelivered
+      : isVerified
         ? 'var(--cd-green)'
         : 'var(--cd-brand)'
 
@@ -214,7 +247,7 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
     ? 'var(--cd-amber-soft)'
     : isError
       ? 'var(--cd-red-soft)'
-      : isDelivered
+      : isVerified
         ? 'var(--cd-green-soft)'
         : 'var(--cd-brand-soft)'
 
@@ -253,7 +286,15 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
             <strong style={{ color: borderTint }}>
-              {isRunning ? '⚡ VT API 执行中' : isPaused ? '⏸ VT API 已暂停' : isDelivered ? '✅ VT API 交付' : '⏹ VT API'}
+              {isRunning
+                ? '⚡ VT API 执行中'
+                : isPaused
+                  ? '⏸ VT API 已暂停'
+                  : isVerified
+                    ? '✅ VT API 已测通'
+                    : isDelivered
+                      ? '🔑 VT API 已创建'
+                      : '⏹ VT API'}
             </strong>
             <span className="cd-mono" style={{ fontWeight: 600 }}>
               {st.accountName}
@@ -266,15 +307,24 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
                 项目: {st.projectId}
               </span>
             )}
+            {(st.boundServiceAccount || st.credential?.boundServiceAccount) && (
+              <span
+                className="cd-mini-tag cd-mono"
+                style={{ background: 'rgba(0,0,0,0.16)', color: 'var(--cd-text)' }}
+                title="Key 实际绑定的服务账号邮箱"
+              >
+                SA: {st.boundServiceAccount || st.credential?.boundServiceAccount}
+              </span>
+            )}
             <span className="cd-mini-tag" style={{ background: 'rgba(0,0,0,0.14)' }}>
               {t(`vtApi.status.${st.status}`)}
             </span>
 
-            {/* 6 步进度节点 */}
+            {/* 8 步进度节点 */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
               {STEP_ORDER.map((stepId, idx) => {
-                const done = isDelivered ? true : idx < stepIdx
-                const current = !isDelivered && idx === stepIdx
+                const done = isVerified ? true : idx < stepIdx
+                const current = !isVerified && idx === stepIdx
                 return (
                   <span
                     key={stepId}
@@ -377,6 +427,38 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
           </div>
         </div>
 
+        {/* 绑定服务账号缺少调用权限时的显式授权对象摘要（可复制项目 ID 与服务账号邮箱交管理员处理） */}
+        {st.saPermissionCheck && !st.saPermissionCheck.hasPredictPermission && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '5px 8px',
+              borderRadius: 6,
+              background: 'rgba(0,0,0,0.16)',
+              border: '1px solid rgba(245,158,11,0.35)',
+              fontSize: 11.5,
+              userSelect: 'text'
+            }}
+          >
+            <strong style={{ color: 'var(--cd-amber)' }}>
+              Key 已创建，绑定服务账号缺少 Vertex 调用权限
+            </strong>
+            <span className="cd-mono">项目 ID: {st.saPermissionCheck.projectId}</span>
+            <span className="cd-mono">服务账号: {st.saPermissionCheck.serviceAccountEmail}</span>
+            <span className="cd-mono" style={{ color: 'var(--cd-text-muted)' }}>
+              需补授: {st.saPermissionCheck.recommendedRole}（{st.saPermissionCheck.requiredPermission}）
+            </span>
+            {st.saPermissionCheck.probeSummary && (
+              <span className="cd-mono" style={{ color: 'var(--cd-amber)' }}>
+                · {st.saPermissionCheck.probeSummary}
+              </span>
+            )}
+          </div>
+        )}
+
         {/* 进度提示 / 暂停原因 / 交付元数据（严禁展示密钥正文） */}
         <div
           style={{
@@ -389,12 +471,16 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
             flexWrap: 'wrap'
           }}
         >
-          <span>{st.statusMessage}</span>
+          <span style={{ userSelect: 'text' }}>{st.statusMessage}</span>
           {st.credential && (
             <span className="cd-mono" style={{ fontSize: 11, color: 'var(--cd-text)' }}>
               密钥名: {st.credential.displayName}
               {st.credential.maskedId ? ` · ${st.credential.maskedId}` : ''} · 限制:{' '}
-              {st.credential.restrictionSummary} · 创建于 {fmtTime(st.credential.createdAt)}
+              {st.credential.restrictionSummary}
+              {st.credential.callTest
+                ? ` · 单测: ${st.credential.callTest.model}(${st.credential.callTest.region}) ${st.credential.callTest.summary}`
+                : ''}{' '}
+              · 创建于 {fmtTime(st.credential.createdAt)}
             </span>
           )}
         </div>

@@ -223,12 +223,10 @@ export default function GoogleQuickBar(): React.JSX.Element {
 
   const openLinksModal = (): void => {
     setLinksModalOpen(true)
-    setOverlayModalOpen(true)
   }
 
   const closeLinksModal = (): void => {
     setLinksModalOpen(false)
-    setOverlayModalOpen(false)
   }
 
   const openDualSplit = async (): Promise<void> => {
@@ -373,13 +371,17 @@ export default function GoogleQuickBar(): React.JSX.Element {
   const openCookieModal = (): void => {
     setCookieText('')
     setCookieModalOpen(true)
-    setOverlayModalOpen(true)
   }
 
   const closeCookieModal = (): void => {
     setCookieModalOpen(false)
-    setOverlayModalOpen(false)
   }
+
+  const quickBarModalOpen = linksModalOpen || cookieModalOpen
+  useEffect(() => {
+    setOverlayModalOpen(quickBarModalOpen, 'quickbar')
+    return () => setOverlayModalOpen(false, 'quickbar')
+  }, [quickBarModalOpen, setOverlayModalOpen])
 
   const handleImportRawCookies = async (): Promise<void> => {
     if (!activeSession) return

@@ -9,9 +9,13 @@ export type VtApiTaskStatus =
   | 'handling_policy'
   | 'creating_key'
   | 'verifying_readback'
+  | 'checking_sa_permission'
+  | 'granting_sa_role'
+  | 'testing_call'
   | 'paused'
   | 'created'
   | 'created_syncing'
+  | 'verified_call'
   | 'verified_manual'
   | 'cancelled'
   | 'failed'
@@ -22,6 +26,8 @@ export type VtApiStepId =
   | 'check_readiness'
   | 'handle_policy'
   | 'create_key'
+  | 'check_sa_permission'
+  | 'verify_call'
   | 'deliver'
 
 export type VtApiPauseReason =
@@ -38,6 +44,10 @@ export type VtApiPauseReason =
   | 'dom_changed'
   | 'ambiguous_control'
   | 'write_unconfirmed_retryable'
+  | 'sa_binding_not_found'
+  | 'sa_permission_missing'
+  | 'sa_iam_admin_required'
+  | 'call_test_failed'
 
 export interface VtApiProjectOption {
   projectId: string
@@ -57,6 +67,53 @@ export interface VtApiPolicyChangeSummary {
   pageUrl: string
 }
 
+/** 绑定服务账号缺少 Vertex 调用权限时的原生授权确认摘要 */
+export interface VtApiSaRoleGrantSummary {
+  projectId: string
+  serviceAccountEmail: string
+  requiredPermission: string
+  roleToGrant: string
+  roleDisplayName: string
+  probeHttpStatus?: number | null
+  probeSummary?: string
+  iamPageUrl: string
+}
+
+export interface VtApiSaPermissionCheck {
+  projectId: string
+  serviceAccountEmail: string
+  requiredPermission: string
+  recommendedRole: string
+  hasPredictPermission: boolean
+  canGrantRole: boolean | null
+  detectedRoles: string[]
+  probeHttpStatus?: number | null
+  probeSummary?: string
+  checkedAt: number
+}
+
+export type VtApiCallErrorCategory =
+  | 'ok'
+  | 'permission_predict'
+  | 'permission'
+  | 'billing'
+  | 'region_model'
+  | 'network'
+  | 'other'
+
+/** 使用同一把原 API Key 在 global 单测 gemini-4-carbon 的实测结论（绝不含密钥正文） */
+export interface VtApiCallTestRecord {
+  model: string
+  region: string
+  httpStatus: number
+  latencyMs: number
+  returnedText: boolean
+  passed: boolean
+  category: VtApiCallErrorCategory
+  summary: string
+  testedAt: number
+}
+
 export interface VtApiManualTestRecord {
   model: string
   region: string
@@ -72,10 +129,13 @@ export interface VtApiCredentialRecord {
   displayName: string
   resourceId: string | null
   maskedId: string | null
+  /** 从 Key 详情页读取到的实际绑定服务账号邮箱（如 vertex-express@<project>.iam.gserviceaccount.com） */
+  boundServiceAccount?: string | null
   restrictionSummary: string
   detailUrl: string
   createdAt: number
-  verificationStatus: 'created' | 'created_syncing' | 'verified_manual'
+  verificationStatus: 'created' | 'created_syncing' | 'verified_call' | 'verified_manual'
+  callTest?: VtApiCallTestRecord
   manualTest?: VtApiManualTestRecord
 }
 
@@ -97,6 +157,10 @@ export interface VtApiTaskState {
   lockedWindowId: string | null
   projectId: string | null
   projectName: string | null
+  /** 从新建 Key 详情读取到的实际绑定服务账号邮箱 */
+  boundServiceAccount: string | null
+  /** 绑定服务账号的 aiplatform.endpoints.predict 核验状态 */
+  saPermissionCheck: VtApiSaPermissionCheck | null
   pauseReason: VtApiPauseReason | null
   /** 经脱敏过滤的人类可读进度或暂停提示 */
   statusMessage: string
@@ -149,5 +213,8 @@ export const VT_API_CHANNELS = {
 
 export const VT_API_CONSTRAINT_NAME = 'iam.managed.disableServiceAccountApiKeyCreation'
 export const VT_API_TARGET_SERVICE = 'aiplatform.googleapis.com'
+export const VT_API_REQUIRED_PREDICT_PERMISSION = 'aiplatform.endpoints.predict'
+export const VT_API_RECOMMENDED_SA_ROLE = 'roles/aiplatform.user'
 export const VT_API_DEFAULT_TEST_MODEL = 'gemini-4-carbon'
+export const VT_API_DEFAULT_TEST_REGION = 'global'
 export const VT_API_DEFAULT_REGION_MAP = '{"default":"global"}'

@@ -22,7 +22,8 @@ import {
   type QuickLinkItem,
   type SavedAddressRecord,
   type TwoFaRecord,
-  type VtApiCredentialRecord
+  type VtApiCredentialRecord,
+  type VtSaCredentialRecord
 } from '../../../shared/modules'
 
 export const CLOUDDOCK_DB_VERSION = 1
@@ -46,6 +47,8 @@ export interface CloudDockDbSchema {
   collectorConfig: CollectorConfig
   /** 各账号最近一次 Vertex API Key 非敏感交付元数据（严禁存储密钥明文） */
   vtApiRecords: Record<string, VtApiCredentialRecord>
+  /** 各账号已下载的 Vertex 服务账号 JSON 非敏感元数据（支持同一账号多项目多份 JSON，严禁存储私钥正文） */
+  vtSaRecords: Record<string, VtSaCredentialRecord[]>
   /** 2FA 验证器条目（密钥统一经 safeStorage 加密存盘） */
   twoFaEntries: StoredTwoFaRecord[]
   /** 常用地址收藏库 */
@@ -84,6 +87,7 @@ function createEmptyDb(): CloudDockDbSchema {
     exchangeRates: normalizeExchangeRates(DEFAULT_EXCHANGE_RATES_SNAPSHOT),
     collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
     vtApiRecords: {},
+    vtSaRecords: {},
     twoFaEntries: [],
     savedAddresses: []
   }
@@ -226,6 +230,10 @@ export function createCloudDockStorage(): CloudDockStorage {
         vtApiRecords:
           parsed.vtApiRecords && typeof parsed.vtApiRecords === 'object'
             ? (parsed.vtApiRecords as Record<string, VtApiCredentialRecord>)
+            : {},
+        vtSaRecords:
+          parsed.vtSaRecords && typeof parsed.vtSaRecords === 'object'
+            ? (parsed.vtSaRecords as Record<string, VtSaCredentialRecord[]>)
             : {},
         twoFaEntries: Array.isArray(parsed.twoFaEntries)
           ? (parsed.twoFaEntries as StoredTwoFaRecord[])

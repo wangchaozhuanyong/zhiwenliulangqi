@@ -9,6 +9,8 @@ export const vtApi: Dictionary['vtApi'] = {
     check_readiness: '檢查可用性',
     handle_policy: '處理策略',
     create_key: '建立並回讀',
+    check_sa_permission: '核對呼叫權限',
+    verify_call: '單測 Carbon',
     deliver: '交付金鑰'
   },
   status: {
@@ -19,9 +21,13 @@ export const vtApi: Dictionary['vtApi'] = {
     handling_policy: '正在檢查 API 金鑰建立策略…',
     creating_key: '正在點擊建立 API 金鑰…',
     verifying_readback: '正在回讀校驗新憑證與權限範圍…',
+    checking_sa_permission: '正在從金鑰詳情讀取綁定服務帳號並核對呼叫權限…',
+    granting_sa_role: '正在目前專案為綁定服務帳號補授 roles/aiplatform.user…',
+    testing_call: '正在使用原 Key 單測 global / gemini-4-carbon…',
     paused: '已暫停，等待人工處理',
     created: '已建立',
     created_syncing: '已建立（同步中）',
+    verified_call: '已測通',
     verified_manual: '已測通',
     cancelled: '已停止',
     failed: '執行失敗'
@@ -42,7 +48,15 @@ export const vtApi: Dictionary['vtApi'] = {
     dom_changed: '未能符合預期的 Google 主控台頁面結構（可能已改版），已停在目前頁面保留狀態。',
     ambiguous_control: '頁面符合多個同名操作控制項，為防誤操作已停止點擊，請人工核對。',
     write_unconfirmed_retryable:
-      '建立請求逾時或斷線，經回讀原專案確認尚未建出新金鑰。可人工點擊「重試建立」。'
+      '建立請求逾時或斷線，經回讀原專案確認尚未建出新金鑰。可人工點擊「重試建立」。',
+    sa_binding_not_found:
+      'Key 已建立，但未能從金鑰詳情頁讀取到實際綁定的服務帳號。請在右側確認金鑰詳情已完整載入後按「繼續」重新核對（沿用原 Key，不會重複建立）。',
+    sa_permission_missing:
+      'Key 已建立，綁定服務帳號缺少 Vertex 呼叫權限（aiplatform.endpoints.predict）。請確認在目前專案補授 roles/aiplatform.user 後按「繼續」沿用原 Key 測通。',
+    sa_iam_admin_required:
+      'Key 已建立，綁定服務帳號缺少 Vertex 呼叫權限（aiplatform.endpoints.predict），且目前登入帳號無權在目前專案授權。請由管理員為該服務帳號補授 roles/aiplatform.user 後按「繼續」（沿用原 Key，不會重複建立）。',
+    call_test_failed:
+      'Key 已建立，但使用原 Key 在 global 單測 gemini-4-carbon 尚未回傳 HTTP 200 與文字，暫未標記「已測通」。沿用原 Key，可稍候按「繼續」或「重新核驗」複測。'
   },
   dialogs: {
     enableApiTitle: '啟用 Vertex AI API 確認',
@@ -66,7 +80,16 @@ export const vtApi: Dictionary['vtApi'] = {
     policyExistingLabel: '目前已確認的 allowedServices',
     policyExistingEmpty: '（空清單）',
     policyAppendLabel: '本次將追加的服務',
-    policyConfirmBtn: '確認提交策略變更'
+    policyConfirmBtn: '確認提交策略變更',
+    saRoleSheetTitle: 'Key 已建立，綁定服務帳號缺少 Vertex 呼叫權限',
+    saRoleSheetDesc:
+      '已從金鑰詳情讀取到實際綁定的服務帳號，核對發現其在目前專案缺少 aiplatform.endpoints.predict 權限。確認後將僅在目前專案補授 roles/aiplatform.user，並沿用原 Key 單測 gemini-4-carbon。',
+    saRoleProjectLabel: '目標專案 ID',
+    saRoleAccountLabel: '綁定服務帳號信箱',
+    saRoleMissingPermLabel: '缺少權限與實測診斷',
+    saRoleGrantLabel: '確認後將在目前專案補授的角色',
+    saRoleGrantValue: 'roles/aiplatform.user（Vertex AI User · 僅目前專案）',
+    saRoleConfirmBtn: '確認補授 roles/aiplatform.user'
   },
   actions: {
     resume: '繼續',

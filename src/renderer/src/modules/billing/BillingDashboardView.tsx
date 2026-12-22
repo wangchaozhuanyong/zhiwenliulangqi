@@ -34,11 +34,16 @@ export default function BillingDashboardView(): React.JSX.Element {
   const proxies = useCloudDockStore((s) => s.proxies)
   const billing = useCloudDockStore((s) => s.billing)
   const exchangeRates = useCloudDockStore((s) => s.exchangeRates)
+  const collectorConfig = useCloudDockStore((s) => s.collectorConfig)
+  const collectorState = useCloudDockStore((s) => s.collectorState)
   const manualUpsertBilling = useCloudDockStore((s) => s.manualUpsertBilling)
   const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
   const exportBillingCsv = useCloudDockStore((s) => s.exportBillingCsv)
   const refreshExchangeRates = useCloudDockStore((s) => s.refreshExchangeRates)
   const updateExchangeRates = useCloudDockStore((s) => s.updateExchangeRates)
+  const updateCollectorConfig = useCloudDockStore((s) => s.updateCollectorConfig)
+  const startCollectorNow = useCloudDockStore((s) => s.startCollectorNow)
+  const stopCollector = useCloudDockStore((s) => s.stopCollector)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
   const [search, setSearch] = useState('')
@@ -48,6 +53,8 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [exporting, setExporting] = useState(false)
+  const [startingCollect, setStartingCollect] = useState(false)
+  const [dismissedFinishTs, setDismissedFinishTs] = useState<number | null>(null)
   const [readingIds, setReadingIds] = useState<Record<string, boolean>>({})
 
   // 手工校准弹窗（支持 GCP 与 AI Studio 独立选币种）
@@ -299,6 +306,73 @@ export default function BillingDashboardView(): React.JSX.Element {
     }
   }
 
+  const activeSessionIdSet = useMemo(
+    () => new Set(collectorState.activeSessionIds ?? []),
+    [collectorState.activeSessionIds]
+  )
+  const activeAccountNameSet = useMemo(
+    () => new Set(collectorState.activeAccountNames),
+    [collectorState.activeAccountNames]
+  )
+  const flaggedBySessionId = useMemo(
+    () => new Map(collectorState.flaggedAccounts.map((item) => [item.sessionId, item])),
+    [collectorState.flaggedAccounts]
+  )
+
+  const isFilteredSubset =
+    filtered.length < sessions.length &&
+    (search.trim().length > 0 ||
+      groupFilter !== 'all' ||
+      statusFilter !== 'all' ||
+      currencyFilter !== 'all')
+
+  const handleStartCollectInPlace = async (): Promise<void> => {
+    if (sessions.length === 0) {
+      message.warning('当前还没有谷歌账号窗口，请先在工作台导入或创建账号')
+      return
+    }
+    if (!collectorConfig.collectGcpVt && !collectorConfig.collectAiStudio) {
+      message.warning('尚未勾选任何采集平台（GCP / AI Studio），请先点「定时策略」开启采集平台')
+      return
+    }
+    const targetList = isFilteredSubset ? filtered : sessions
+    if (targetList.length === 0) {
+      message.warning('当前筛选条件下没有可采集的账号')
+      return
+    }
+    setStartingCollect(true)
+    setDismissedFinishTs(null)
+    try {
+      await startCollectorNow({ sessionIds: targetList.map((s) => s.id) })
+      message.info(
+        isFilteredSubset
+          ? `已在本页启动采集当前筛选的 ${targetList.length} 个账号，表格和汇总将实时刷新`
+          : `已在本页启动一键采集全部 ${targetList.length} 个账号，表格和汇总将实时刷新`
+      )
+    } finally {
+      setStartingCollect(false)
+    }
+  }
+
+  const handleStopCollectInPlace = async (): Promise<void> => {
+    await stopCollector()
+    message.info('已中止本轮采集队列')
+  }
+
+  const collectPct =
+    collectorState.totalCount > 0
+      ? Math.min(100, Math.round((collectorState.processedCount / collectorState.totalCount) * 100))
+      : 0
+  const showCollectBanner =
+    collectorState.running ||
+    (collectorState.totalCount > 0 &&
+      collectorState.finishedAt !== null &&
+      collectorState.finishedAt !== dismissedFinishTs)
+  const latestCollectLog =
+    collectorState.recentLogs.length > 0
+      ? collectorState.recentLogs[collectorState.recentLogs.length - 1]
+      : null
+
   const previewGcp =
     gcpRawInput !== null && Number.isFinite(gcpRawInput)
       ? normalizeGcpBillingAmount(gcpRawInput)
@@ -342,12 +416,65 @@ export default function BillingDashboardView(): React.JSX.Element {
           </button>
           <button
             type="button"
-            className="cd-btn cd-btn-primary"
+            className="cd-btn"
+            style={{
+              height: 30,
+              borderColor: collectorConfig.fastPaymentOnly ? 'rgba(26, 115, 232, 0.45)' : undefined,
+              color: collectorConfig.fastPaymentOnly ? 'var(--cd-brand)' : undefined
+            }}
+            disabled={collectorState.running}
+            onClick={() =>
+              void updateCollectorConfig({ fastPaymentOnly: !collectorConfig.fastPaymentOnly })
+            }
+            title={
+              collectorConfig.fastPaymentOnly
+                ? '当前为「极速 1 页模式」：利用缓存结算 ID 仅开 /payment 1 页读 GCP+内嵌 AI Studio 余额（点击切换为完整采集）'
+                : '当前为「完整模式」：每号依次采集付款页 + 赠金页 + AI Studio（点击切换为极速 1 页模式）'
+            }
+          >
+            {collectorConfig.fastPaymentOnly ? '⚡ 极速1页' : '📋 完整模式'}
+          </button>
+          <button
+            type="button"
+            className="cd-btn"
             style={{ height: 30 }}
             onClick={() => setActiveView('scheduler')}
+            title="前往配置自动定时周期、并发数、错峰间隔与 Webhook 告警"
           >
-            前往定时自动采集
+            ⚙ 定时策略{collectorConfig.enabled ? '（已开）' : ''}
           </button>
+          {collectorState.running ? (
+            <button
+              type="button"
+              className="cd-btn"
+              style={{
+                height: 30,
+                padding: '0 12px',
+                background: 'var(--cd-red-soft)',
+                borderColor: 'var(--cd-red)',
+                color: 'var(--cd-red)',
+                fontWeight: 600
+              }}
+              onClick={() => void handleStopCollectInPlace()}
+            >
+              ⏹ 中止采集 ({collectorState.processedCount}/{collectorState.totalCount})
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="cd-btn cd-btn-primary"
+              style={{ height: 30, padding: '0 12px' }}
+              disabled={startingCollect || (isFilteredSubset ? filtered.length === 0 : sessions.length === 0)}
+              title="停留在当前财务大盘直接执行批量采集，实时看着每一行余额与顶部总额刷新"
+              onClick={() => void handleStartCollectInPlace()}
+            >
+              {startingCollect
+                ? '启动中…'
+                : isFilteredSubset
+                  ? `▶ 采集当前筛选 (${filtered.length})`
+                  : `▶ 一键采集全部 (${sessions.length})`}
+            </button>
+          )}
         </div>
       </div>
 
@@ -429,6 +556,139 @@ export default function BillingDashboardView(): React.JSX.Element {
           <div className="cd-kpi-sub">含欠款、掉登录、结算停用或代理离线</div>
         </div>
       </div>
+
+      {/* 本页实时采集进度条（点击一键采集后直接停留在当前大盘盯着看） */}
+      {showCollectBanner && (
+        <div
+          className="cd-card"
+          style={{
+            padding: '10px 14px',
+            borderColor: collectorState.running
+              ? 'rgba(26, 115, 232, 0.45)'
+              : 'rgba(16, 185, 129, 0.35)',
+            background: collectorState.running ? 'var(--cd-brand-soft)' : 'var(--cd-green-soft)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+              <span
+                className={`cd-badge ${collectorState.running ? 'cd-badge-blue' : 'cd-badge-green'}`}
+              >
+                {collectorState.running ? '● 正在本页实时采集' : '✓ 本轮采集完成'}
+              </span>
+              <span className="cd-mono" style={{ fontWeight: 700 }}>
+                {collectorState.processedCount} / {collectorState.totalCount} ({collectPct}%)
+              </span>
+              <span style={{ color: 'var(--cd-green)', fontWeight: 600 }}>
+                成功 {collectorState.okCount}
+              </span>
+              {collectorState.needLoginCount > 0 && (
+                <span style={{ color: 'var(--cd-amber)', fontWeight: 600 }}>
+                  · 待人工 {collectorState.needLoginCount}
+                </span>
+              )}
+              {collectorState.skippedProxyCount > 0 && (
+                <span style={{ color: 'var(--cd-red)', fontWeight: 600 }}>
+                  · 熔断跳过 {collectorState.skippedProxyCount}
+                </span>
+              )}
+              {collectorState.failedCount > 0 && (
+                <span style={{ color: 'var(--cd-text-muted)' }}>
+                  · 未读到 {collectorState.failedCount}
+                </span>
+              )}
+              {collectorState.running && collectorState.activeAccountNames.length > 0 && (
+                <span className="cd-mono" style={{ color: 'var(--cd-brand)', fontWeight: 600 }}>
+                  · 正在读取：{collectorState.activeAccountNames.join('、')}
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                onClick={() => setActiveView('scheduler')}
+              >
+                查看完整日志
+              </button>
+              {collectorState.running ? (
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{
+                    height: 24,
+                    fontSize: 11,
+                    padding: '0 8px',
+                    background: 'var(--cd-red-soft)',
+                    borderColor: 'var(--cd-red)',
+                    color: 'var(--cd-red)'
+                  }}
+                  onClick={() => void handleStopCollectInPlace()}
+                >
+                  ⏹ 中止
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                  onClick={() => setDismissedFinishTs(collectorState.finishedAt)}
+                >
+                  收起
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div
+            style={{
+              height: 5,
+              borderRadius: 999,
+              background: 'rgba(128, 128, 128, 0.22)',
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              style={{
+                width: `${collectPct}%`,
+                height: '100%',
+                borderRadius: 999,
+                background: collectorState.running ? 'var(--cd-brand)' : 'var(--cd-green)',
+                transition: 'width 0.35s ease'
+              }}
+            />
+          </div>
+
+          {latestCollectLog && (
+            <div
+              className="cd-mono"
+              style={{
+                fontSize: 11.5,
+                color: 'var(--cd-text-sec)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis'
+              }}
+              title={latestCollectLog.text}
+            >
+              最新进度：{latestCollectLog.text}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Billing Table with Pagination */}
       <div className="cd-table-card">
@@ -524,20 +784,60 @@ export default function BillingDashboardView(): React.JSX.Element {
                       ? convertToUsd(b.gcpTrialRemaining, gCur, rates)
                       : null
                   const latestTs = Math.max(b?.gcpCollectedAt ?? 0, b?.aisCollectedAt ?? 0)
+                  const isBatchActive =
+                    collectorState.running &&
+                    (activeSessionIdSet.size > 0
+                      ? activeSessionIdSet.has(s.id)
+                      : activeAccountNameSet.has(s.name))
+                  const isRowReading = Boolean(readingIds[s.id]) || isBatchActive
+                  const flaggedItem = flaggedBySessionId.get(s.id)
 
                   return (
-                    <tr key={s.id}>
+                    <tr
+                      key={s.id}
+                      style={
+                        isRowReading
+                          ? {
+                              background: 'var(--cd-brand-soft)',
+                              boxShadow: 'inset 3px 0 0 var(--cd-brand)'
+                            }
+                          : undefined
+                      }
+                    >
                       <td>
-                        <div style={{ fontWeight: 600 }}>{s.name}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 600 }}>{s.name}</span>
+                          {isRowReading && (
+                            <span
+                              className="cd-badge cd-badge-blue"
+                              style={{ fontSize: 10, padding: '1px 6px' }}
+                            >
+                              ● 采集中…
+                            </span>
+                          )}
+                        </div>
                         <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }} className="cd-mono">
                           {s.note || meta?.email || '未填备注/邮箱'} ·{' '}
                           {s.workspaceId ? (wsNameMap.get(s.workspaceId) ?? '未分组') : '未分组'}
                         </div>
-                        {b?.lastError && (
+                        {b?.lastError ? (
                           <div style={{ fontSize: 10.5, color: 'var(--cd-amber)', marginTop: 2 }}>
                             ⚠ {b.lastError}
                           </div>
-                        )}
+                        ) : flaggedItem && flaggedItem.ts >= latestTs ? (
+                          <div
+                            style={{
+                              fontSize: 10.5,
+                              color:
+                                flaggedItem.reason === 'proxy_offline' || flaggedItem.reason === 'suspended'
+                                  ? 'var(--cd-red)'
+                                  : 'var(--cd-amber)',
+                              marginTop: 2
+                            }}
+                          >
+                            ⚠ {flaggedItem.detail}
+                          </div>
+                        ) : null}
                       </td>
 
                       <td className="cd-mono" style={{ color: 'var(--cd-text-sec)' }}>
@@ -652,11 +952,11 @@ export default function BillingDashboardView(): React.JSX.Element {
                           <button
                             type="button"
                             className="cd-btn cd-btn-soft"
-                            disabled={Boolean(readingIds[s.id])}
+                            disabled={isRowReading}
                             title="无需打开窗口，直接后台自动读取该号 GCP 余额、赠金与 AI Studio 余额"
                             onClick={() => void handleReadOneRow(s)}
                           >
-                            {readingIds[s.id] ? '读取中…' : '⚡ 读账单'}
+                            {isRowReading ? '采集中…' : '⚡ 读账单'}
                           </button>
                           <button type="button" className="cd-btn" onClick={() => openEditModal(s)}>
                             校准

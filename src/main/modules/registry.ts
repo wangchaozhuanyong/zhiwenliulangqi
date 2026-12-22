@@ -13,6 +13,7 @@ import { createAntiLeakModule } from './anti-leak'
 import { createBillingLedgerModule } from './billing'
 import { createCollectorModule } from './collector'
 import { createVtApiModule } from './vt-api'
+import { createVtSaModule } from './vt-sa'
 import { createTwoFaModule } from './twofa'
 import { createAddressModule } from './address'
 import { attachBrowserContextMenuHook } from './context-menu'
@@ -35,6 +36,7 @@ export async function registerCloudDockModules(deps: {
 
   let lruRef: ReturnType<typeof createCloudDockLruModule> | null = null
   let vtApiRef: ReturnType<typeof createVtApiModule> | null = null
+  let vtSaRef: ReturnType<typeof createVtSaModule> | null = null
   let bridgeRef: ProxyBridgeService | null = null
 
   const proxyPool = createProxyPoolModule({
@@ -49,6 +51,9 @@ export async function registerCloudDockModules(deps: {
     resolveUpstream: (sessionId) => proxyPool.resolveSessionUpstream(sessionId),
     onSessionApplied: (sessionId) => {
       antiLeakRef?.applyForSession(sessionId)
+    },
+    onSessionReadyToConnect: (sessionId) => {
+      deps.registry.reloadFailedTabs(sessionId)
     }
   })
   bridgeRef = proxyBridge
@@ -67,8 +72,8 @@ export async function registerCloudDockModules(deps: {
     onPinChanged: () => {
       void lruRef?.enforceLimit()
     },
-    onDirectBypassChanged: (sessionId) => {
-      void proxyBridge.refreshSessions([sessionId])
+    onDirectBypassChanged: async (sessionId) => {
+      await proxyBridge.refreshSessions([sessionId])
     }
   })
 
@@ -78,10 +83,10 @@ export async function registerCloudDockModules(deps: {
     onLruMaxChanged: () => {
       void lruRef?.enforceLimit()
     },
-    onKillSwitchChanged: () => {
+    onKillSwitchChanged: async () => {
       const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
       if (liveIds.length > 0) {
-        void proxyBridge.refreshSessions(liveIds)
+        await proxyBridge.refreshSessions(liveIds)
       }
     },
     onAntiLeakChanged: () => {
@@ -94,7 +99,10 @@ export async function registerCloudDockModules(deps: {
     registry: deps.registry,
     storage,
     getMainWindow: deps.getMainWindow,
-    isPinned: (id) => accounts.isPinned(id) || Boolean(vtApiRef?.isSessionLocked(id))
+    isPinned: (id) =>
+      accounts.isPinned(id) ||
+      Boolean(vtApiRef?.isSessionLocked(id)) ||
+      Boolean(vtSaRef?.isSessionLocked(id))
   })
   lruRef = lru
 
@@ -106,6 +114,7 @@ export async function registerCloudDockModules(deps: {
 
   const collector = createCollectorModule({
     storage,
+    registry: deps.registry,
     proxyPool,
     proxyBridge,
     antiLeak,
@@ -123,6 +132,29 @@ export async function registerCloudDockModules(deps: {
     getResolvedTheme: deps.getResolvedTheme
   })
   vtApiRef = vtApi
+
+  const vtSa = createVtSaModule({
+    storage,
+    registry: deps.registry,
+    proxyBridge,
+    antiLeak,
+    getMainWindow: deps.getMainWindow,
+    getResolvedTheme: deps.getResolvedTheme,
+    isOtherAutomationBusy: () => {
+      const st = vtApi.getState()
+      return Boolean(
+        st &&
+          st.status !== 'idle' &&
+          st.status !== 'created' &&
+          st.status !== 'created_syncing' &&
+          st.status !== 'verified_call' &&
+          st.status !== 'verified_manual' &&
+          st.status !== 'cancelled' &&
+          st.status !== 'failed'
+      )
+    }
+  })
+  vtSaRef = vtSa
 
   const twoFa = createTwoFaModule({
     storage,
@@ -144,6 +176,7 @@ export async function registerCloudDockModules(deps: {
   billing.registerIpc()
   collector.registerIpc()
   vtApi.registerIpc()
+  vtSa.registerIpc()
   twoFa.registerIpc()
   address.registerIpc()
   await collector.initScheduler()
@@ -163,6 +196,8 @@ export async function registerCloudDockModules(deps: {
       collectorState: collector.getState(),
       vtApiState: vtApi.getState(),
       vtApiRecords: { ...db.vtApiRecords },
+      vtSaState: vtSa.getState(),
+      vtSaRecords: { ...db.vtSaRecords },
       twoFaItems: twoFa.listLive(),
       savedAddresses: address.listSaved()
     }
@@ -190,6 +225,7 @@ export async function registerCloudDockModules(deps: {
     onSessionsDeleted: (ids: string[]) => {
       for (const id of ids) proxyBridge.disposeSession(id)
       vtApi.onSessionsDeleted(ids)
+      vtSa.onSessionsDeleted(ids)
       void twoFa.onSessionsDeleted(ids)
       void address.onSessionsDeleted(ids)
       // 删除账号窗口后立即释放其代理占用并向顶栏与代理池广播最新空位计数
@@ -197,6 +233,7 @@ export async function registerCloudDockModules(deps: {
     },
     dispose: () => {
       vtApi.dispose()
+      vtSa.dispose()
       collector.dispose()
       detachContextMenu()
       detachLru()

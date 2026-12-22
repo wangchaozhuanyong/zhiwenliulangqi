@@ -60,13 +60,22 @@ import {
   type VtApiActionResult,
   type VtApiCredentialRecord,
   type VtApiRecordManualTestPayload,
-  type VtApiTaskState
+  type VtApiTaskState,
+  type VtSaActionResult,
+  type VtSaCredentialRecord,
+  type VtSaOpenConsolePayload,
+  type VtSaOpenOutputDirPayload,
+  type VtSaRevealFilePayload,
+  type VtSaStartAutoBatchPayload,
+  type VtSaTaskState,
+  type VtSaTestCallPayload
 } from '../../../shared/modules'
 
 interface CloudDockState {
   initialized: boolean
   activeView: CloudDockViewId
-  /** 当工作台打开渲染层弹窗时临时收起原生 WebContentsView 防止遮挡 */
+  /** 当工作台打开渲染层弹窗时临时收起原生 WebContentsView 防止遮挡（按来源键独立维护防互覆盖） */
+  overlayModalSources: Record<string, boolean>
   overlayModalOpen: boolean
   /** 全局智能代理选择弹窗当前绑定的目标窗口 sessionId（非空即弹出） */
   proxyPickerSessionId: string | null
@@ -84,11 +93,13 @@ interface CloudDockState {
   collectorState: CollectorRunState
   vtApiState: VtApiTaskState | null
   vtApiRecords: Record<string, VtApiCredentialRecord>
+  vtSaState: VtSaTaskState | null
+  vtSaRecords: Record<string, VtSaCredentialRecord[]>
   twoFaItems: TwoFaLiveItem[]
   savedAddresses: SavedAddressRecord[]
   init: () => Promise<void>
   setActiveView: (view: CloudDockViewId) => void
-  setOverlayModalOpen: (open: boolean) => void
+  setOverlayModalOpen: (open: boolean, source?: string) => void
   openProxyPicker: (sessionId: string) => void
   closeProxyPicker: () => void
   setTwoFaDrawerOpen: (open: boolean) => void
@@ -142,6 +153,17 @@ interface CloudDockState {
   dismissVtApi: () => Promise<VtApiActionResult>
   openVtApiKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
   recordVtApiManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
+  // Phase 6b Vertex Service Account JSON Automation Actions
+  startVtSa: (sessionId: string) => Promise<VtSaActionResult>
+  startVtSaAutoBatch: (payload: VtSaStartAutoBatchPayload) => Promise<VtSaActionResult>
+  resumeVtSa: (taskId: string) => Promise<VtSaActionResult>
+  recheckVtSaReadback: (taskId: string) => Promise<VtSaActionResult>
+  cancelVtSa: (taskId: string) => Promise<VtSaActionResult>
+  dismissVtSa: () => Promise<VtSaActionResult>
+  revealVtSaInFinder: (payload: VtSaRevealFilePayload) => Promise<VtSaActionResult>
+  openVtSaOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
+  openVtSaKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
+  testVtSaCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
   // Phase 7 Built-in 2FA Authenticator Actions
   refreshTwoFa: () => Promise<TwoFaLiveItem[]>
   previewTwoFa: (payload: PreviewTwoFaPayload) => Promise<PreviewTwoFaResult>
@@ -172,12 +194,15 @@ let unsubCollectorState: (() => void) | null = null
 let unsubCollectorConfig: (() => void) | null = null
 let unsubVtApiState: (() => void) | null = null
 let unsubVtApiRecords: (() => void) | null = null
+let unsubVtSaState: (() => void) | null = null
+let unsubVtSaRecords: (() => void) | null = null
 let unsubTwoFa: (() => void) | null = null
 let unsubSavedAddresses: (() => void) | null = null
 
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
   activeView: 'workbench',
+  overlayModalSources: {},
   overlayModalOpen: false,
   proxyPickerSessionId: null,
   twoFaDrawerOpen: false,
@@ -196,6 +221,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   collectorConfig: { ...DEFAULT_COLLECTOR_CONFIG },
   vtApiState: null,
   vtApiRecords: {},
+  vtSaState: null,
+  vtSaRecords: {},
   twoFaItems: [],
   savedAddresses: [],
   collectorState: {
@@ -210,6 +237,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     skippedProxyCount: 0,
     failedCount: 0,
     activeAccountNames: [],
+    activeSessionIds: [],
     recentLogs: [],
     flaggedAccounts: []
   },
@@ -248,6 +276,12 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubVtApiRecords = window.api.cloudDock.vtApi.onRecordsChanged((vtApiRecords) => {
         set({ vtApiRecords })
       })
+      unsubVtSaState = window.api.cloudDock.vtSa.onStateChanged((vtSaState) => {
+        set({ vtSaState })
+      })
+      unsubVtSaRecords = window.api.cloudDock.vtSa.onRecordsChanged((vtSaRecords) => {
+        set({ vtSaRecords })
+      })
       unsubTwoFa = window.api.cloudDock.twoFa.onChanged((twoFaItems) => {
         set({ twoFaItems })
       })
@@ -267,6 +301,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
         collectorState: boot.collectorState,
         vtApiState: boot.vtApiState ?? null,
         vtApiRecords: boot.vtApiRecords ?? {},
+        vtSaState: boot.vtSaState ?? null,
+        vtSaRecords: boot.vtSaRecords ?? {},
         twoFaItems: boot.twoFaItems ?? [],
         savedAddresses: boot.savedAddresses ?? []
       })
@@ -282,6 +318,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubCollectorConfig?.()
       unsubVtApiState?.()
       unsubVtApiRecords?.()
+      unsubVtSaState?.()
+      unsubVtSaRecords?.()
       unsubTwoFa?.()
       unsubSavedAddresses?.()
       console.error('[clouddock] 初始化失败:', error)
@@ -290,7 +328,21 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   setActiveView: (view) => set({ activeView: view }),
 
-  setOverlayModalOpen: (open) => set({ overlayModalOpen: open }),
+  setOverlayModalOpen: (open, source = 'default') =>
+    set((state) => {
+      const prev = Boolean(state.overlayModalSources[source])
+      if (prev === open) return state
+      const nextSources = { ...state.overlayModalSources }
+      if (open) {
+        nextSources[source] = true
+      } else {
+        delete nextSources[source]
+      }
+      return {
+        overlayModalSources: nextSources,
+        overlayModalOpen: Object.keys(nextSources).length > 0
+      }
+    }),
 
   openProxyPicker: (sessionId) => set({ proxyPickerSessionId: sessionId }),
 
@@ -518,6 +570,60 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     return res
   },
 
+  startVtSa: async (sessionId) => {
+    const res = await window.api.cloudDock.vtSa.start(sessionId)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  startVtSaAutoBatch: async (payload) => {
+    const res = await window.api.cloudDock.vtSa.startAutoBatch(payload)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  resumeVtSa: async (taskId) => {
+    const res = await window.api.cloudDock.vtSa.resume(taskId)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  recheckVtSaReadback: async (taskId) => {
+    const res = await window.api.cloudDock.vtSa.recheckReadback(taskId)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  cancelVtSa: async (taskId) => {
+    const res = await window.api.cloudDock.vtSa.cancel(taskId)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  dismissVtSa: async () => {
+    const res = await window.api.cloudDock.vtSa.dismiss()
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
+  revealVtSaInFinder: async (payload) => {
+    return window.api.cloudDock.vtSa.revealInFinder(payload)
+  },
+
+  openVtSaOutputDir: async (payload) => {
+    return window.api.cloudDock.vtSa.openOutputDir(payload)
+  },
+
+  openVtSaKeysConsole: async (payload) => {
+    return window.api.cloudDock.vtSa.openKeysConsole(payload)
+  },
+
+  testVtSaCall: async (payload) => {
+    const res = await window.api.cloudDock.vtSa.testCall(payload)
+    if (res.state !== undefined) set({ vtSaState: res.state })
+    return res
+  },
+
   refreshTwoFa: async () => {
     const twoFaItems = await window.api.cloudDock.twoFa.list()
     set({ twoFaItems })
@@ -609,6 +715,8 @@ if (import.meta.hot) {
     unsubCollectorConfig?.()
     unsubVtApiState?.()
     unsubVtApiRecords?.()
+    unsubVtSaState?.()
+    unsubVtSaRecords?.()
     unsubTwoFa?.()
     unsubSavedAddresses?.()
     inited = false

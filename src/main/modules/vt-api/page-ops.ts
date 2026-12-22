@@ -7,8 +7,19 @@
 
 import type { WebContents } from 'electron'
 import type { VtApiProjectOption } from '../../../shared/modules'
-import { VT_API_CONSTRAINT_NAME, VT_API_TARGET_SERVICE } from '../../../shared/modules'
-import { extractProjectIdFromUrl, isValidProjectId, redactSensitiveText } from './redaction'
+import {
+  VT_API_CONSTRAINT_NAME,
+  VT_API_RECOMMENDED_SA_ROLE,
+  VT_API_TARGET_SERVICE
+} from '../../../shared/modules'
+import { hasVertexPredictRole } from './call-test'
+import {
+  extractProjectIdFromUrl,
+  isValidProjectId,
+  isValidServiceAccountEmail,
+  maskApiKeyValue,
+  redactSensitiveText
+} from './redaction'
 
 export interface ProjectDiscoverySnapshot {
   href: string
@@ -35,11 +46,61 @@ export interface ApiKeyRowMetadata {
   displayName: string
   resourceId: string | null
   maskedId: string | null
+  /** 若列表行已直接展示绑定服务账号邮箱，则作为只读线索保留（权威来源仍为 Key 详情页） */
+  serviceAccountEmail?: string | null
   restrictionText: string
   createdText: string
   detailHref: string | null
   isVertexRestricted: boolean
   isSyncing: boolean
+}
+
+export interface ApiKeyDetailSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  displayName: string | null
+  resourceId: string | null
+  maskedId: string | null
+  boundServiceAccount: string | null
+  restrictionText: string
+  isVertexRestricted: boolean
+}
+
+export interface CredentialsKeyLookupResult {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  matched: ApiKeyRowMetadata | null
+}
+
+export interface ProjectIamInspectionSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  principalFound: boolean
+  detectedRoles: string[]
+  hasPredictRole: boolean
+  canGrantRole: boolean
+  grantButtonCount: number
+}
+
+export interface IamGrantOutcome {
+  ok: boolean
+  reason?: 'not_found' | 'ambiguous' | 'disabled' | 'permission_denied' | 'error'
+  detail?: string
+}
+
+export interface EphemeralKeyReadOutcome {
+  ok: boolean
+  key: string | null
+  maskedId: string | null
 }
 
 export interface GeminiApiKeysPageSnapshot {
@@ -284,10 +345,14 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
     });
     const manageBtns = buttons.filter((el) => {
       const txt = labelOf(el);
-      return /^(?:管理|manage)$/i.test(txt);
+      return /^(?:管理|manage|停用 api|disable api)$/i.test(txt);
     });
 
+    const onApiDetailRoute = /\\/apis\\/api\\/aiplatform\\.googleapis\\.com\\/(?:overview|metrics|quotas|credentials)/i.test(
+      lowerHref
+    );
     const hasEnabledBadge =
+      onApiDetailRoute ||
       /api enabled|api 已启用|api 已啟用|已启用此 api|已啟用此 api/i.test(bodyText) ||
       manageBtns.length > 0;
     const isEnabling = /enabling|正在启用|正在啟用/i.test(bodyText);
@@ -426,9 +491,10 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       }
     }
 
-    // 脱敏读取表格中的密钥非敏感元数据行（绝不读取任何包含完整 AIza 密钥的输入框或拷贝控件）
-    const secretRe = /AIza[0-9A-Za-z_-]{16,}/g;
+    // 脱敏读取表格中的密钥非敏感元数据行（绝不读取任何包含完整 AIza / AQ. 密钥的输入框或拷贝控件）
+    const secretRe = /\\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\\.[0-9A-Za-z._-]{20,})\\b/g;
     const scrub = (s) => (s || '').replace(secretRe, '[REDACTED]').replace(/\\s+/g, ' ').trim();
+    const saEmailRe = /[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\\.(?:iam\\.)?gserviceaccount\\.com/i;
 
     const keys = [];
     const tableRows = [...document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"]')];
@@ -458,7 +524,10 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
         cells.find((c) => c.length > 0 && !/^\\d{4}[-/年]/.test(c)) ||
         'API Key';
 
-      const maskedMatch = rowText.match(/(?:AIza[•*…]{2,}[A-Za-z0-9_-]{2,6}|[•*]{4,}[A-Za-z0-9_-]{3,6})/);
+      const maskedMatch = rowText.match(
+        /(?:(?:AIza|AQ\\.)[A-Za-z0-9._-]{0,6}[•*…]{2,}[A-Za-z0-9_-]{2,6}|[•*]{4,}[A-Za-z0-9_-]{3,6})/
+      );
+      const saMatch = rowText.match(saEmailRe);
       const createdCell =
         cells.find((c) => /\\d{4}[-/年]\\d{1,2}|\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\b|刚刚|刚才|just now|ago|前/i.test(c)) ||
         '';
@@ -475,6 +544,7 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
         displayName: displayName.slice(0, 120),
         resourceId,
         maskedId: maskedMatch ? maskedMatch[0] : null,
+        serviceAccountEmail: saMatch ? saMatch[0].toLowerCase() : null,
         restrictionText: restrictionCell.slice(0, 160),
         createdText: createdCell.slice(0, 80),
         detailHref,
@@ -513,6 +583,9 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       displayName: redactSensitiveText(k.displayName),
       resourceId: k.resourceId ? redactSensitiveText(k.resourceId) : null,
       maskedId: k.maskedId ? redactSensitiveText(k.maskedId) : null,
+      serviceAccountEmail: isValidServiceAccountEmail(k.serviceAccountEmail)
+        ? k.serviceAccountEmail.trim().toLowerCase()
+        : null,
       restrictionText: redactSensitiveText(k.restrictionText),
       createdText: redactSensitiveText(k.createdText)
     }))
@@ -896,4 +969,973 @@ export async function openNativeKeyDetailOnPage(
       return false;
     })()`)
     .catch(() => false)) as boolean
+}
+
+/** Step 6A 只读探测：从 Google Cloud Key 详情页（/apis/credentials/key/<uid> 或详情面板）读取实际绑定的服务账号与非敏感元数据 */
+export async function inspectApiKeyDetailPage(
+  wc: WebContents,
+  expectedProjectId: string
+): Promise<ApiKeyDetailSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      displayName: null,
+      resourceId: null,
+      maskedId: null,
+      boundServiceAccount: null,
+      restrictionText: '',
+      isVertexRestricted: false
+    }
+  }
+
+  const pidLit = JSON.stringify(expectedProjectId.trim().toLowerCase())
+  const raw = (await wc.executeJavaScript(`(() => {
+    const expectedPid = ${pidLit};
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const secretRe = /\\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\\.[0-9A-Za-z._-]{20,})\\b/g;
+    const scrub = (s) => (s || '').replace(secretRe, '[REDACTED]').replace(/\\s+/g, ' ').trim();
+    const rawBody = (document.body?.innerText || '').slice(0, 20000);
+    const bodyText = scrub(rawBody);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问/.test(
+        lowerBody
+      );
+
+    const saEmailRe = /[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\\.(?:iam\\.)?gserviceaccount\\.com/gi;
+    const labeledCandidates = [];
+    const linkCandidates = [];
+    const generalCandidates = [];
+
+    const addCandidate = (bucket, rawEmail) => {
+      if (!rawEmail) return;
+      const email = rawEmail.trim().toLowerCase();
+      if (!bucket.includes(email)) bucket.push(email);
+    };
+
+    // 1. 优先从带「服务账号 / Service account」语义标签的容器、表单字段、描述项或表格行提取
+    const saLabelRe = /service\\s*account|服务账号|服務帳戶|服務帳號|bound\\s*service|关联.*服务账号|绑定.*服务账号/i;
+    const sections = document.querySelectorAll(
+      'tr, [role="row"], dl, mat-form-field, .cfc-form-field, section, cfc-panel, [role="dialog"], mat-dialog-container, div'
+    );
+    for (const el of sections) {
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt.length === 0 || txt.length > 600) continue;
+      if (!saLabelRe.test(txt)) continue;
+      const hits = txt.match(saEmailRe);
+      if (hits) {
+        for (const h of hits) addCandidate(labeledCandidates, h);
+      }
+      for (const inp of el.querySelectorAll('input, textarea')) {
+        const val = (inp.value || '').trim();
+        const ihits = val.match(saEmailRe);
+        if (ihits) {
+          for (const h of ihits) addCandidate(labeledCandidates, h);
+        }
+      }
+    }
+
+    // 2. 扫描指向服务账号详情页的链接
+    for (const a of document.querySelectorAll('a[href*="/serviceaccounts/details/"], a[href*="gserviceaccount.com"]')) {
+      const combined = decodeURIComponent((a.getAttribute('href') || '') + ' ' + (a.textContent || ''));
+      const hits = combined.match(saEmailRe);
+      if (hits) {
+        for (const h of hits) addCandidate(linkCandidates, h);
+      }
+    }
+
+    // 3. 兜底扫描详情页所有表单值与文本中的服务账号邮箱
+    for (const inp of document.querySelectorAll('input, textarea')) {
+      const val = (inp.value || '').trim();
+      const hits = val.match(saEmailRe);
+      if (hits) {
+        for (const h of hits) addCandidate(generalCandidates, h);
+      }
+    }
+    const bodyHits = rawBody.match(saEmailRe);
+    if (bodyHits) {
+      for (const h of bodyHits) addCandidate(generalCandidates, h);
+    }
+
+    const pickBestSa = (list) => {
+      if (list.length === 0) return null;
+      if (list.length === 1) return list[0];
+      const sameProjExpress = list.find((e) => e === 'vertex-express@' + expectedPid + '.iam.gserviceaccount.com');
+      if (sameProjExpress) return sameProjExpress;
+      const sameProj = list.find((e) => e.endsWith('@' + expectedPid + '.iam.gserviceaccount.com'));
+      if (sameProj) return sameProj;
+      return list[0];
+    };
+
+    const boundServiceAccount =
+      pickBestSa(labeledCandidates) ||
+      pickBestSa(linkCandidates) ||
+      pickBestSa(generalCandidates);
+
+    let resourceId = null;
+    try {
+      const u = new URL(href);
+      const m = /\\/(?:credentials\\/key|api-keys)\\/([A-Za-z0-9._-]+)/.exec(u.pathname);
+      if (m) resourceId = m[1];
+    } catch {}
+    if (!resourceId) {
+      const uidMatch = bodyText.match(/(?:key\\s*id|密钥\\s*id|金鑰\\s*id)[:：\\s]+([0-9a-f-]{16,64})/i);
+      if (uidMatch) resourceId = uidMatch[1];
+    }
+
+    let displayName = null;
+    const nameInput = [...document.querySelectorAll('input[type="text"], input:not([type])')].find((el) => {
+      const meta = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('name') || '') + ' ' + (el.id || '')).toLowerCase();
+      return /display.?name|key.?name|名称|名稱|^name$/.test(meta) && (el.value || '').trim().length > 0;
+    });
+    if (nameInput) displayName = scrub(nameInput.value || '').slice(0, 120);
+
+    const maskedMatch = bodyText.match(
+      /(?:(?:AIza|AQ\\.)[A-Za-z0-9._-]{0,6}[•*…]{2,}[A-Za-z0-9_-]{2,6}|[•*]{4,}[A-Za-z0-9_-]{3,6})/
+    );
+    const isVertexRestricted =
+      /gemini\\s*platform|gemini\\s*平台|vertex\\s*ai|aiplatform\\.googleapis\\.com|generative\\s*language/i.test(
+        bodyText
+      );
+    const restrictionText = isVertexRestricted ? 'Vertex AI API / aiplatform.googleapis.com' : '';
+
+    const loading =
+      !boundServiceAccount &&
+      !accessDenied &&
+      Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]')) &&
+      bodyText.length < 600;
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      loading,
+      displayName,
+      resourceId,
+      maskedId: maskedMatch ? maskedMatch[0] : null,
+      boundServiceAccount,
+      restrictionText,
+      isVertexRestricted
+    };
+  })()`)) as ApiKeyDetailSnapshot
+
+  return {
+    ...raw,
+    displayName: raw.displayName ? redactSensitiveText(raw.displayName) : null,
+    resourceId: raw.resourceId ? redactSensitiveText(raw.resourceId) : null,
+    maskedId: raw.maskedId ? redactSensitiveText(raw.maskedId) : null,
+    boundServiceAccount: isValidServiceAccountEmail(raw.boundServiceAccount)
+      ? raw.boundServiceAccount.trim().toLowerCase()
+      : null,
+    restrictionText: redactSensitiveText(raw.restrictionText || '')
+  }
+}
+
+/** Step 6A 辅助：在 /apis/credentials 列表中按资源 ID / 名称 / 脱敏标识定位原 Key 的详情页链接 */
+export async function findKeyDetailOnCredentialsPage(
+  wc: WebContents,
+  opts: { displayName?: string | null; resourceId?: string | null; maskedId?: string | null }
+): Promise<CredentialsKeyLookupResult> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      matched: null
+    }
+  }
+
+  const nameLit = JSON.stringify((opts.displayName || '').trim())
+  const ridLit = JSON.stringify((opts.resourceId || '').trim())
+  const maskLit = JSON.stringify((opts.maskedId || '').trim())
+
+  const raw = (await wc.executeJavaScript(`(() => {
+    const targetName = ${nameLit};
+    const targetRid = ${ridLit};
+    const targetMask = ${maskLit};
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const secretRe = /\\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\\.[0-9A-Za-z._-]{20,})\\b/g;
+    const scrub = (s) => (s || '').replace(secretRe, '[REDACTED]').replace(/\\s+/g, ' ').trim();
+    const bodyText = scrub((document.body?.innerText || '').slice(0, 18000));
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限/.test(
+        lowerBody
+      );
+
+    const saEmailRe = /[a-z0-9][a-z0-9._-]{0,62}@[a-z0-9.-]+\\.(?:iam\\.)?gserviceaccount\\.com/i;
+    const rows = [...document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"]')];
+    const parsed = [];
+    for (const row of rows) {
+      const link = row.querySelector('a[href*="/credentials/key/"]');
+      if (!link) continue;
+      let detailHref = null;
+      let resourceId = null;
+      try {
+        const u = new URL(link.getAttribute('href') || '', location.origin);
+        detailHref = u.href;
+        const m = /\\/credentials\\/key\\/([A-Za-z0-9._-]+)/.exec(u.pathname);
+        if (m) resourceId = m[1];
+      } catch {}
+      const rowText = scrub(row.textContent || '');
+      const displayName = scrub(link.textContent || '') || 'API Key';
+      const maskedMatch = rowText.match(
+        /(?:(?:AIza|AQ\\.)[A-Za-z0-9._-]{0,6}[•*…]{2,}[A-Za-z0-9_-]{2,6}|[•*]{4,}[A-Za-z0-9_-]{3,6})/
+      );
+      const saMatch = rowText.match(saEmailRe);
+      parsed.push({
+        displayName: displayName.slice(0, 120),
+        resourceId,
+        maskedId: maskedMatch ? maskedMatch[0] : null,
+        serviceAccountEmail: saMatch ? saMatch[0].toLowerCase() : null,
+        restrictionText: /vertex|gemini|aiplatform/i.test(rowText) ? 'Vertex AI API' : '',
+        createdText: '',
+        detailHref,
+        isVertexRestricted: /vertex|gemini|aiplatform/i.test(rowText),
+        isSyncing: false
+      });
+    }
+
+    let matched = null;
+    if (targetRid) {
+      matched = parsed.find((k) => k.resourceId === targetRid) || null;
+    }
+    if (!matched && targetMask) {
+      const tail = targetMask.slice(-4);
+      matched =
+        parsed.find((k) => k.maskedId && (k.maskedId === targetMask || k.maskedId.endsWith(tail))) ||
+        null;
+    }
+    if (!matched && targetName) {
+      matched =
+        parsed.find((k) => k.displayName.toLowerCase() === targetName.toLowerCase()) ||
+        parsed.find((k) => k.displayName.toLowerCase().includes(targetName.toLowerCase())) ||
+        null;
+    }
+    if (!matched && parsed.length === 1) {
+      matched = parsed[0];
+    }
+
+    const loading =
+      parsed.length === 0 &&
+      !accessDenied &&
+      Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      loading,
+      matched
+    };
+  })()`)) as CredentialsKeyLookupResult
+
+  return {
+    ...raw,
+    matched: raw.matched
+      ? {
+          ...raw.matched,
+          displayName: redactSensitiveText(raw.matched.displayName),
+          resourceId: raw.matched.resourceId ? redactSensitiveText(raw.matched.resourceId) : null,
+          maskedId: raw.matched.maskedId ? redactSensitiveText(raw.matched.maskedId) : null,
+          serviceAccountEmail: isValidServiceAccountEmail(raw.matched.serviceAccountEmail)
+            ? raw.matched.serviceAccountEmail.trim().toLowerCase()
+            : null,
+          restrictionText: redactSensitiveText(raw.matched.restrictionText)
+        }
+      : null
+  }
+}
+
+/**
+ * 在主进程内存内短暂读取已创建原 Key 的原始字符串（仅用于 Step 3 原 Key 单测 gemini-4-carbon，
+ * 绝不写入状态、IPC、日志或磁盘，也不污染系统剪贴板）。
+ * 支持 AIza... 与 AQ.... 两种 Google Cloud Vertex API Key 格式。
+ */
+export async function readEphemeralApiKeyFromPage(
+  wc: WebContents,
+  opts: { allowClickShowKey: boolean; targetDisplayName?: string | null; closeDialogAfter?: boolean }
+): Promise<EphemeralKeyReadOutcome> {
+  if (wc.isDestroyed()) return { ok: false, key: null, maskedId: null }
+
+  const allowClick = Boolean(opts.allowClickShowKey)
+  const closeAfter = opts.closeDialogAfter !== false
+  const targetNameLit = JSON.stringify((opts.targetDisplayName || '').trim())
+
+  const rawKey = (await wc
+    .executeJavaScript(`(async () => {
+      const allowClick = ${allowClick};
+      const closeAfter = ${closeAfter};
+      const targetName = ${targetNameLit};
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const keyRe = /\\b(AQ\\.[0-9A-Za-z._-]{20,}|AIza[0-9A-Za-z_-]{20,})\\b/;
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const labelOf = (el) =>
+        ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+
+      const extractFromRoot = (root) => {
+        if (!root) return null;
+        for (const inp of root.querySelectorAll('input, textarea')) {
+          const val = (inp.value || '').trim();
+          const m = val.match(keyRe);
+          if (m) return m[1];
+        }
+        for (const codeEl of root.querySelectorAll('code, pre, [data-clipboard-text]')) {
+          const cand = (codeEl.getAttribute('data-clipboard-text') || codeEl.textContent || '').trim();
+          const m = cand.match(keyRe);
+          if (m) return m[1];
+        }
+        const txt = (root.innerText || root.textContent || '').slice(0, 12000);
+        const m = txt.match(keyRe);
+        return m ? m[1] : null;
+      };
+
+      // 1. 若屏幕上已有打开的「API 密钥已创建 / 显示密钥」弹窗，直接读取其中的原 Key
+      const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+      for (const dlg of dialogs) {
+        const hit = extractFromRoot(dlg);
+        if (hit) return hit;
+      }
+
+      // 2. 在当前详情页自身控件（input/code）直接查找
+      const onDetailPage = /\\/(?:credentials\\/key|api-keys)\\//i.test(location.pathname);
+      if (onDetailPage) {
+        const directHit = extractFromRoot(document.body);
+        if (directHit) return directHit;
+      }
+
+      if (!allowClick) return null;
+
+      // 3. 定位唯一的「显示密钥 / Show key」按钮（详情页直找；列表页限定在匹配 targetName 的行内）
+      let scope = document;
+      if (!onDetailPage && targetName) {
+        const rows = [...document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"]')];
+        const row = rows.find((r) => (r.textContent || '').includes(targetName));
+        if (row) scope = row;
+      }
+
+      const showBtns = [...scope.querySelectorAll('button, a[role="button"], [role="button"]')]
+        .filter(isVisible)
+        .filter((el) => {
+          const txt = labelOf(el);
+          return /^(?:显示密钥|顯示金鑰|show\\s*key|view\\s*key|reveal\\s*key)$/i.test(txt) ||
+            /显示密钥|顯示金鑰|show\\s*key/i.test(txt);
+        });
+      const topShowBtns = showBtns.filter((b) => !showBtns.some((o) => o !== b && o.contains(b)));
+      if (topShowBtns.length !== 1) return null;
+
+      topShowBtns[0].click();
+      let foundKey = null;
+      for (let i = 0; i < 8; i += 1) {
+        await sleep(350);
+        const freshDialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+        for (const dlg of freshDialogs) {
+          const hit = extractFromRoot(dlg);
+          if (hit) {
+            foundKey = hit;
+            if (closeAfter) {
+              const closeBtn = [...dlg.querySelectorAll('button')]
+                .filter(isVisible)
+                .find((el) => /^(?:关闭|關閉|close|完成|done|ok)$/i.test(labelOf(el)));
+              if (closeBtn) closeBtn.click();
+            }
+            break;
+          }
+        }
+        if (foundKey) break;
+      }
+      return foundKey;
+    })()`)
+    .catch(() => null)) as string | null
+
+  if (!rawKey || typeof rawKey !== 'string') {
+    return { ok: false, key: null, maskedId: null }
+  }
+  const clean = rawKey.trim()
+  return {
+    ok: true,
+    key: clean,
+    maskedId: maskApiKeyValue(clean)
+  }
+}
+
+/** Step 6B 只读探测：检查目标项目 IAM 页中指定服务账号的角色列表，以及当前账号是否具备授予 IAM 角色权限 */
+export async function inspectProjectIamPage(
+  wc: WebContents,
+  serviceAccountEmail: string
+): Promise<ProjectIamInspectionSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      principalFound: false,
+      detectedRoles: [],
+      hasPredictRole: false,
+      canGrantRole: false,
+      grantButtonCount: 0
+    }
+  }
+
+  const emailLit = JSON.stringify(serviceAccountEmail.trim().toLowerCase())
+  const raw = (await wc.executeJavaScript(`(async () => {
+    const targetEmail = ${emailLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const labelOf = (el) =>
+      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+
+    const scanPage = () => {
+      const bodyText = (document.body?.innerText || '').slice(0, 24000);
+      const lowerBody = bodyText.toLowerCase();
+      const needMfa =
+        lowerHref.includes('/signin/challenge/') ||
+        /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
+      const needLogin =
+        !needMfa &&
+        (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+      const accessDenied =
+        /you do not have sufficient permissions|permission denied|resourcemanager\\.projects\\.getiampolicy|您没有足够的权限|您沒有足夠的權限|无权查看/.test(
+          lowerBody
+        );
+
+      const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+      const grantBtns = buttons.filter((el) => {
+        const txt = labelOf(el);
+        return /^(?:\\+?\\s*)?(?:授予访问权限|授予存取權|grant\\s*access)$/i.test(txt);
+      });
+      const topGrantBtns = grantBtns.filter((b) => !grantBtns.some((o) => o !== b && o.contains(b)));
+
+      const missingSetIamText =
+        /resourcemanager\\.projects\\.setiampolicy|do not have permission to edit iam|您没有修改\\s*iam|您沒有編輯\\s*iam|需要.*setiampolicy/i.test(
+          bodyText
+        );
+      const enabledGrantBtns = topGrantBtns.filter(
+        (b) =>
+          !b.disabled &&
+          b.getAttribute('aria-disabled') !== 'true' &&
+          !b.classList.contains('mat-button-disabled') &&
+          !b.classList.contains('mdc-button--disabled')
+      );
+      const canGrantRole = enabledGrantBtns.length >= 1 && !missingSetIamText && !accessDenied;
+
+      const rows = [...document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"], [role="row"]')];
+      const detectedRoles = [];
+      let principalFound = false;
+
+      for (const row of rows) {
+        const rowText = (row.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!rowText.toLowerCase().includes(targetEmail)) continue;
+        principalFound = true;
+        const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')];
+        for (const cell of cells) {
+          const cellText = (cell.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!cellText || cellText.toLowerCase().includes(targetEmail)) continue;
+          // 跳过纯操作列/继承列/空值
+          if (/^(?:编辑|編輯|edit|移除|remove|-|—|–)$/i.test(cellText)) continue;
+          // 拆出单元格内各个子项（多个角色芯片/换行）
+          const parts = (cell.innerText || cellText)
+            .split(/\\n+/)
+            .map((p) => p.replace(/\\s+/g, ' ').trim())
+            .filter((p) => p.length > 0 && p.length < 120);
+          for (const p of parts) {
+            if (/^(?:继承|繼承|inherited|编辑|編輯|edit|查看|檢視|view|分析|analyze)/i.test(p)) continue;
+            if (!detectedRoles.includes(p)) detectedRoles.push(p);
+          }
+        }
+      }
+
+      const loading =
+        rows.length === 0 &&
+        topGrantBtns.length === 0 &&
+        !accessDenied &&
+        Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+
+      return {
+        href,
+        needLogin,
+        needMfa,
+        accessDenied,
+        loading,
+        principalFound,
+        detectedRoles,
+        canGrantRole,
+        grantButtonCount: topGrantBtns.length
+      };
+    };
+
+    let snap = scanPage();
+    if (snap.needLogin || snap.needMfa || snap.accessDenied || snap.loading) {
+      return snap;
+    }
+
+    // 若首页未直接看到该服务账号，若是 Google 托管服务账号先只读勾选「包含 Google 提供的角色授予」
+    if (!snap.principalFound && /@(?:gcp-sa-|cloudservices|developer)\\./i.test(targetEmail)) {
+      const checkboxes = [...document.querySelectorAll('input[type="checkbox"], [role="checkbox"], mat-checkbox')].filter(isVisible);
+      const googleGrantsCb = checkboxes.find((el) => {
+        const container = el.closest('mat-checkbox, label, .mdc-form-field, div') || el;
+        return /include google-provided role grants|包含\\s*google\\s*提供的角色|納入\\s*google\\s*提供的角色/i.test(
+          labelOf(container)
+        );
+      });
+      if (googleGrantsCb) {
+        const input = googleGrantsCb.tagName === 'INPUT' ? googleGrantsCb : googleGrantsCb.querySelector('input[type="checkbox"]');
+        const checked = input ? input.checked : googleGrantsCb.getAttribute('aria-checked') === 'true';
+        if (!checked) {
+          (input || googleGrantsCb).click();
+          await sleep(1100);
+          snap = scanPage();
+        }
+      }
+    }
+
+    // 若仍未在当前页看到该服务账号，尝试利用表格顶部过滤框（只读筛选）定位被分页隐藏的主账号
+    if (!snap.principalFound) {
+      const filterInput = [...document.querySelectorAll('input')].filter(isVisible).find((el) => {
+        const meta = (
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '') +
+          ' ' +
+          (el.getAttribute('name') || '')
+        ).toLowerCase();
+        return /filter|过滤|篩選|筛选|搜索主账号|search/.test(meta) && !/全局|global|console|产品|resources/.test(meta);
+      });
+      if (filterInput) {
+        const prevVal = filterInput.value || '';
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        filterInput.focus();
+        if (setter) setter.call(filterInput, targetEmail);
+        else filterInput.value = targetEmail;
+        filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+        filterInput.dispatchEvent(new Event('change', { bubbles: true }));
+        filterInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+        await sleep(1000);
+        snap = scanPage();
+        // 清理过滤框恢复完整视图
+        if (!snap.principalFound && prevVal !== targetEmail) {
+          if (setter) setter.call(filterInput, prevVal);
+          else filterInput.value = prevVal;
+          filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+          filterInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        }
+      }
+    }
+
+    return snap;
+  })()`)) as Omit<ProjectIamInspectionSnapshot, 'hasPredictRole'>
+
+  const cleanRoles = (raw.detectedRoles || []).map((r) => redactSensitiveText(r).slice(0, 120)).filter(Boolean)
+  return {
+    ...raw,
+    detectedRoles: cleanRoles,
+    hasPredictRole: hasVertexPredictRole(cleanRoles)
+  }
+}
+
+/**
+ * Step 6C 写入原语：经用户原生确认后，在当前项目 /iam-admin/iam 页面为绑定服务账号补授 roles/aiplatform.user（仅提交一次）。
+ */
+export async function grantProjectIamRoleOnce(
+  wc: WebContents,
+  serviceAccountEmail: string,
+  roleId: string = VT_API_RECOMMENDED_SA_ROLE
+): Promise<IamGrantOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
+  const emailLit = JSON.stringify(serviceAccountEmail.trim().toLowerCase())
+  const roleLit = JSON.stringify(roleId.trim())
+
+  return (await wc.executeJavaScript(`(async () => {
+    const targetEmail = ${emailLit};
+    const targetRoleId = ${roleLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const labelOf = (el) =>
+      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    const setVal = (input, val) => {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // 1. 点击唯一「授予访问权限 / Grant access」按钮打开侧滑授权抽屉
+    const allButtons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const grantBtns = allButtons.filter((el) =>
+      /^(?:\\+?\\s*)?(?:授予访问权限|授予存取權|grant\\s*access)$/i.test(labelOf(el))
+    );
+    const topGrantBtns = grantBtns.filter((b) => !grantBtns.some((o) => o !== b && o.contains(b)));
+    if (topGrantBtns.length === 0) {
+      return { ok: false, reason: 'permission_denied', detail: '未找到可用的「授予访问权限」按钮（当前身份可能无项目 IAM 授权权限）' };
+    }
+    if (topGrantBtns.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '页面匹配到多个「授予访问权限」按钮' };
+    }
+    const grantBtn = topGrantBtns[0];
+    if (
+      grantBtn.disabled ||
+      grantBtn.getAttribute('aria-disabled') === 'true' ||
+      grantBtn.classList.contains('mat-button-disabled') ||
+      grantBtn.classList.contains('mdc-button--disabled')
+    ) {
+      return { ok: false, reason: 'permission_denied', detail: '「授予访问权限」按钮处于禁用态（当前账号无权修改项目 IAM）' };
+    }
+
+    grantBtn.click();
+    await sleep(1100);
+
+    // 定位授权抽屉容器
+    const findDrawer = () => {
+      const panels = [
+        ...document.querySelectorAll(
+          'cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container, form'
+        )
+      ].filter((el) => {
+        if (!isVisible(el)) return false;
+        const txt = (el.innerText || '').toLowerCase();
+        return /new\\s*principals?|新的主账号|新的主體|assign\\s*roles?|分配角色|指派角色|select\\s*a\\s*role|选择角色|選取角色/.test(
+          txt
+        );
+      });
+      if (panels.length === 0) return document.body;
+      // 取最内层匹配的面板
+      return panels.find((p) => !panels.some((o) => o !== p && p.contains(o))) || panels[panels.length - 1];
+    };
+
+    const drawer = findDrawer();
+    const drawerLower = (drawer.innerText || '').toLowerCase();
+    if (/resourcemanager\\.projects\\.setiampolicy|permission denied|没有足够的权限/.test(drawerLower)) {
+      return { ok: false, reason: 'permission_denied', detail: '当前登录账号缺少 resourcemanager.projects.setIamPolicy 授权权限' };
+    }
+
+    // 2. 在「新的主账号 / New principals」输入绑定服务账号邮箱并提交为芯片
+    const inputs = [...drawer.querySelectorAll('input[type="text"], input:not([type]), textarea')].filter(isVisible);
+    const principalInput =
+      inputs.find((el) => {
+        const meta = (
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '') +
+          ' ' +
+          (el.getAttribute('name') || '') +
+          ' ' +
+          labelOf(el.closest('mat-form-field, .cfc-form-field, label, div') || el)
+        ).toLowerCase();
+        return /new\\s*principals?|principals?|新的主账号|主账号|新的主體|主體|成员|成員/.test(meta);
+      }) || inputs[0];
+
+    if (!principalInput) {
+      return { ok: false, reason: 'not_found', detail: '未在授权面板中找到「新的主账号」输入框' };
+    }
+
+    setVal(principalInput, targetEmail);
+    await sleep(600);
+
+    // 若弹出下拉联想匹配该服务账号，优先点击确认；否则按 Enter 提交芯片
+    const acOption = [...document.querySelectorAll('[role="option"], mat-option')]
+      .filter(isVisible)
+      .find((el) => (el.textContent || '').toLowerCase().includes(targetEmail));
+    if (acOption) {
+      acOption.click();
+      await sleep(450);
+    } else {
+      principalInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      principalInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      principalInput.blur();
+      await sleep(500);
+    }
+
+    // 3. 打开「选择角色 / Select a role」下拉并精确选中 roles/aiplatform.user（Vertex AI User）
+    const roleTrigger = [...drawer.querySelectorAll('button, [role="combobox"], [role="button"], input')]
+      .filter(isVisible)
+      .find((el) => {
+        const txt = (
+          (el.innerText || el.textContent || '') +
+          ' ' +
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '')
+        )
+          .replace(/\\s+/g, ' ')
+          .trim();
+        return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+      });
+
+    if (!roleTrigger) {
+      return { ok: false, reason: 'not_found', detail: '未在授权面板中找到「选择角色」下拉控件' };
+    }
+
+    roleTrigger.click();
+    await sleep(750);
+
+    // 严格限定在角色选择浮层容器内查找，绝不落回背景 IAM 主表的 <tr> 行（防止误点已带 Vertex AI User 的其他成员）
+    const getRolePickerScopes = () => {
+      const overlayScopes = [
+        ...document.querySelectorAll(
+          '.cdk-overlay-pane, .cdk-overlay-container, [role="listbox"], [role="menu"], .cfc-menu-panel, mat-menu-panel, cfc-role-picker, cfc-select-menu'
+        )
+      ].filter((el) => isVisible(el) && !el.contains(drawer));
+      if (overlayScopes.length > 0) return overlayScopes;
+      return drawer !== document.body ? [drawer] : [];
+    };
+
+    const findRoleOptions = () => {
+      const scopes = getRolePickerScopes();
+      if (scopes.length === 0) return [];
+      const seen = new Set();
+      const exactTitleMatched = [];
+      const fallbackMatched = [];
+      for (const scope of scopes) {
+        const candidates = [
+          ...scope.querySelectorAll('mat-option, [role="option"], [role="menuitem"], li, button, tr')
+        ];
+        for (const el of candidates) {
+          if (seen.has(el) || !isVisible(el)) continue;
+          // 防护：即使兜底到 drawer，也不允许命中背景主 IAM 表格行
+          if (el.tagName === 'TR' && el.closest('table') && !el.closest('.cdk-overlay-container, .cfc-menu-panel, cfc-role-picker, [role="listbox"], [role="menu"]')) {
+            continue;
+          }
+          const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+          const titleTxt = (
+            (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+          )
+            .replace(/\\s+/g, ' ')
+            .trim();
+          if (/^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i.test(titleTxt)) {
+            seen.add(el);
+            exactTitleMatched.push(el);
+            continue;
+          }
+          const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!fullTxt || fullTxt.length > 320) continue;
+          const matchesUser =
+            /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i.test(titleTxt) ||
+            fullTxt.toLowerCase().includes(targetRoleId.toLowerCase());
+          const excluded =
+            /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i.test(
+              titleTxt || fullTxt
+            );
+          if (matchesUser && !excluded) {
+            seen.add(el);
+            fallbackMatched.push(el);
+          }
+        }
+      }
+      return exactTitleMatched.length > 0 ? exactTitleMatched : fallbackMatched;
+    };
+
+    const findRoleFilterInput = () => {
+      const overlayRoots = [
+        ...document.querySelectorAll('.cdk-overlay-pane, .cdk-overlay-container, [role="listbox"], [role="menu"], [role="dialog"]')
+      ].filter(isVisible);
+      const searchIn = (root) =>
+        [...root.querySelectorAll('input')].filter(isVisible).filter((el) => {
+          if (el === principalInput) return false;
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          if (['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t)) return false;
+          const meta = (
+            (el.getAttribute('aria-label') || '') +
+            ' ' +
+            (el.getAttribute('placeholder') || '') +
+            ' ' +
+            (el.getAttribute('name') || '')
+          ).toLowerCase();
+          return /filter|过滤|筛选|篩選|搜索|search|role|角色|服务|service|权限|permission/.test(meta);
+        });
+      for (let idx = overlayRoots.length - 1; idx >= 0; idx -= 1) {
+        const hits = searchIn(overlayRoots[idx]);
+        if (hits.length > 0) return hits[hits.length - 1];
+        const anyInputs = [...overlayRoots[idx].querySelectorAll('input')].filter(isVisible).filter((el) => {
+          if (el === principalInput) return false;
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          return !['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t);
+        });
+        if (anyInputs.length > 0) return anyInputs[anyInputs.length - 1];
+      }
+      const drawerHits = searchIn(drawer);
+      if (drawerHits.length > 0) return drawerHits[drawerHits.length - 1];
+      return null;
+    };
+
+    const clickViewMoreResultsIfPresent = async () => {
+      const pickerScopes = getRolePickerScopes();
+      for (const scope of pickerScopes) {
+        const moreBtn = [...scope.querySelectorAll('button, a, mat-option, [role="option"], [role="button"]')]
+          .filter(isVisible)
+          .find((el) => /查看其他结果|查看更多结果|檢視其他結果|view\\s*(?:more|other)\\s*results|show\\s*more/i.test(labelOf(el)));
+        if (moreBtn) {
+          moreBtn.click();
+          await sleep(950);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let roleOptions = [];
+    // 等待筛选输入框实际挂载（Google 角色浮层首次打开常有异步动画与目录拉取）
+    let readyFilter = null;
+    for (let w = 0; w < 10; w += 1) {
+      readyFilter = findRoleFilterInput();
+      if (readyFilter) break;
+      await sleep(350);
+    }
+
+    const queries = [targetRoleId, 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'];
+    for (const q of queries) {
+      const filterInput = findRoleFilterInput() || readyFilter;
+      if (filterInput) {
+        setVal(filterInput, '');
+        await sleep(150);
+        setVal(filterInput, q);
+        filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'r', bubbles: true }));
+      }
+      // 轮询最多 4.5 秒等待异步搜索结果渲染（首次展开角色目录往往耗时 2~4 秒）
+      for (let poll = 0; poll < 10; poll += 1) {
+        await sleep(450);
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+      if (roleOptions.length > 0) break;
+      if (await clickViewMoreResultsIfPresent()) {
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+      // 若左侧分类栏仅显示「Vertex AI」分类，仅在角色浮层内先点分类再找右侧角色
+      const pickerScopes = getRolePickerScopes();
+      let categoryItem = null;
+      for (const scope of pickerScopes) {
+        categoryItem = [...scope.querySelectorAll('[role="option"], mat-option, [role="menuitem"], li, button, tr')]
+          .filter(isVisible)
+          .find((el) => /^(?:vertex\\s*ai|agent\\s*platform)$/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
+        if (categoryItem) break;
+      }
+      if (categoryItem) {
+        categoryItem.click();
+        await sleep(650);
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+    }
+
+    if (roleOptions.length === 0) {
+      const seenTitles = [...document.querySelectorAll('.cdk-overlay-container .cfc-iam-role-picker-role-title')]
+        .filter(isVisible)
+        .map((el) => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      return {
+        ok: false,
+        reason: 'not_found',
+        detail:
+          '角色选择器中未匹配到 Vertex AI User / Agent Platform User (roles/aiplatform.user)' +
+          (seenTitles.length ? ' [当前可见: ' + seenTitles.join(' / ') + ']' : ' [浮层无候选角色]')
+      };
+    }
+
+    // 优先点最内层可点击元素
+    const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
+    (topRoleOptions[0] || roleOptions[0]).click();
+    await sleep(700);
+
+    // 4. 在授权面板（含外层 cfc-side-panel / .cdk-overlay-pane 底部按钮栏）内点击唯一的「保存 / Save」提交一次
+    const freshDrawer = findDrawer();
+    const saveScopes = [
+      freshDrawer,
+      freshDrawer.closest('.cdk-overlay-pane, cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container'),
+      document.querySelector('.cdk-overlay-container')
+    ].filter(Boolean);
+    let topSaveBtns = [];
+    for (const scope of saveScopes) {
+      const saveBtns = [...scope.querySelectorAll('button, [role="button"]')]
+        .filter(isVisible)
+        .filter((el) => /^(?:保存|儲存|save)$/i.test(labelOf(el)));
+      topSaveBtns = saveBtns.filter((b) => !saveBtns.some((o) => o !== b && o.contains(b)));
+      if (topSaveBtns.length > 0) break;
+    }
+
+    if (topSaveBtns.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '未在授权面板中找到「保存 / Save」按钮' };
+    }
+    if (topSaveBtns.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '授权面板匹配到多个「保存」按钮' };
+    }
+    const saveBtn = topSaveBtns[0];
+    if (
+      saveBtn.disabled ||
+      saveBtn.getAttribute('aria-disabled') === 'true' ||
+      saveBtn.classList.contains('mat-button-disabled') ||
+      saveBtn.classList.contains('mdc-button--disabled')
+    ) {
+      return { ok: false, reason: 'disabled', detail: '授权面板「保存」按钮不可点击（请核对服务账号或角色选择）' };
+    }
+
+    saveBtn.click();
+    await sleep(2000);
+
+    // 检查提交后是否弹出无权授权错误提示
+    const postText = (document.body?.innerText || '').slice(0, 12000).toLowerCase();
+    if (/resourcemanager\\.projects\\.setiampolicy|permission denied|policy update failed|没有足够的权限/.test(postText)) {
+      return {
+        ok: false,
+        reason: 'permission_denied',
+        detail: '提交保存 IAM 策略被拒绝（当前账号无权授予 roles/aiplatform.user）'
+      };
+    }
+
+    return { ok: true };
+  })()`)) as IamGrantOutcome
 }

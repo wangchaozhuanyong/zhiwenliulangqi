@@ -195,15 +195,35 @@ export default function SchedulerView(): React.JSX.Element {
               value={config.intervalMinutes}
               onChange={(val) => void updateCollectorConfig({ intervalMinutes: val })}
               options={[
-                { value: 15, label: '每 15 分钟轮询一次（高频监控）' },
+                { value: 5, label: '每 5 分钟轮询一次（高频监控 · 建议开极速 1 页模式）' },
+                { value: 10, label: '每 10 分钟轮询一次（高频监控）' },
+                { value: 15, label: '每 15 分钟轮询一次' },
                 { value: 30, label: '每 30 分钟轮询一次' },
                 { value: 60, label: '每 1 小时轮询一次' },
                 { value: 120, label: '每 2 小时轮询一次' },
-                { value: 240, label: '每 4 小时轮询一次（推荐）' },
+                { value: 240, label: '每 4 小时轮询一次（稳健推荐）' },
                 { value: 360, label: '每 6 小时轮询一次' },
                 { value: 720, label: '每 12 小时轮询一次' },
                 { value: 1440, label: '每 24 小时轮询一次' }
               ]}
+            />
+            {config.intervalMinutes < 15 && (
+              <div style={{ fontSize: 11, color: 'var(--cd-amber)', marginTop: 4 }}>
+                ⚠ 高频采集提示：建议保持下方「极速 1 页仅采余额模式」开启，减少对支付页的重复跳转。
+              </div>
+            )}
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>极速 1 页仅采余额模式（推荐高频使用）</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                自动缓存 18 位结算账号 ID，每轮仅打开 /payment 1 页同步读取 GCP + 内嵌 AI Studio 余额，跳过赠金与 AI Studio 消费页（减少约 70% 页面跳转；需刷新赠金可点大盘单行「读账单」）
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(config.fastPaymentOnly)}
+              onChange={(checked) => void updateCollectorConfig({ fastPaymentOnly: checked })}
             />
           </div>
 
@@ -278,9 +298,9 @@ export default function SchedulerView(): React.JSX.Element {
 
           <div className="cd-setting-row">
             <div>
-              <div style={{ fontWeight: 600 }}>后台省流量拦截（屏蔽图片 / 字体 / 埋点）</div>
+              <div style={{ fontWeight: 600 }}>后台省流量拦截（自动豁免 payments.google.com）</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                仅作用于后台隐藏采集窗，不影响前台正常浏览显示
+                仅屏蔽非支付页的静态图片/字体/埋点，支付 iframe 完整加载避免触发风控异常特征
               </div>
             </div>
             <Switch

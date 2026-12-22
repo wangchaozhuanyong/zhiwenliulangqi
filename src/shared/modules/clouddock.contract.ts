@@ -2,6 +2,7 @@ import type { ProxyPoolItem } from './proxy-pool.contract'
 import type { CollectorConfig, CollectorRunState } from './collector.contract'
 import type { ExchangeRatesSnapshot } from './billing.contract'
 import type { VtApiCredentialRecord, VtApiTaskState } from './vt-api.contract'
+import type { VtSaCredentialRecord, VtSaTaskState } from './vt-sa.contract'
 import type { TwoFaLiveItem } from './twofa.contract'
 import type { SavedAddressRecord } from './address.contract'
 
@@ -147,6 +148,8 @@ export interface BillingSnapshot {
   gcpTrialRemaining: number | null
   gcpTrialDaysLeft: number | null
   gcpBillingStatus: string | null
+  /** 缓存的 18 位 GCP 结算账号 ID（XXXXXX-XXXXXX-XXXXXX），避免后续每次采集都先跳转 /billing 入口页 */
+  gcpBillingAccountId?: string | null
   gcpCollectedAt: number | null
   aisRawText: string | null
   aisRawAmount: number | null
@@ -204,6 +207,8 @@ export interface CloudDockBootstrapSnapshot {
   collectorState: CollectorRunState
   vtApiState?: VtApiTaskState | null
   vtApiRecords?: Record<string, VtApiCredentialRecord>
+  vtSaState?: VtSaTaskState | null
+  vtSaRecords?: Record<string, VtSaCredentialRecord[]>
   twoFaItems?: TwoFaLiveItem[]
   savedAddresses?: SavedAddressRecord[]
 }

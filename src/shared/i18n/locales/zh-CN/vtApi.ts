@@ -7,6 +7,8 @@ export const vtApi = {
     check_readiness: '检查可用性',
     handle_policy: '处理策略',
     create_key: '创建并回读',
+    check_sa_permission: '核对调用权限',
+    verify_call: '单测 Carbon',
     deliver: '交付密钥'
   },
   status: {
@@ -17,9 +19,13 @@ export const vtApi = {
     handling_policy: '正在检查 API 密钥创建策略…',
     creating_key: '正在点击创建 API 密钥…',
     verifying_readback: '正在回读校验新凭证与权限范围…',
+    checking_sa_permission: '正在从密钥详情读取绑定服务账号并核对调用权限…',
+    granting_sa_role: '正在当前项目为绑定服务账号补授 roles/aiplatform.user…',
+    testing_call: '正在使用原 Key 单测 global / gemini-4-carbon…',
     paused: '已暂停，等待人工处理',
     created: '已创建',
     created_syncing: '已创建（同步中）',
+    verified_call: '已测通',
     verified_manual: '已测通',
     cancelled: '已停止',
     failed: '执行失败'
@@ -40,7 +46,15 @@ export const vtApi = {
     dom_changed: '未能匹配到预期的 Google 控制台页面结构（可能已改版），已停在当前页保留状态。',
     ambiguous_control: '页面匹配到多个同名操作控件，为防误操作已停止点击，请人工核对。',
     write_unconfirmed_retryable:
-      '创建请求超时或断连，经回读原项目确认尚未建出新密钥。可人工点击「重试创建」。'
+      '创建请求超时或断连，经回读原项目确认尚未建出新密钥。可人工点击「重试创建」。',
+    sa_binding_not_found:
+      'Key 已创建，但未能从密钥详情页读取到实际绑定的服务账号。请在右侧确认密钥详情已完整加载后点「继续」重新核对（沿用原 Key，不会重复创建）。',
+    sa_permission_missing:
+      'Key 已创建，绑定服务账号缺少 Vertex 调用权限（aiplatform.endpoints.predict）。请确认在当前项目补授 roles/aiplatform.user 后点「继续」沿用原 Key 测通。',
+    sa_iam_admin_required:
+      'Key 已创建，绑定服务账号缺少 Vertex 调用权限（aiplatform.endpoints.predict），且当前登录账号无权在当前项目授权。请由管理员为该服务账号补授 roles/aiplatform.user 后点「继续」（沿用原 Key，不会重复创建）。',
+    call_test_failed:
+      'Key 已创建，但使用原 Key 在 global 单测 gemini-4-carbon 尚未返回 HTTP 200 与文本，暂未标记「已测通」。沿用原 Key，可稍候点「继续」或「重新核验」复测。'
   },
   dialogs: {
     enableApiTitle: '启用 Vertex AI API 确认',
@@ -64,7 +78,16 @@ export const vtApi = {
     policyExistingLabel: '当前已确认的 allowedServices',
     policyExistingEmpty: '（空列表）',
     policyAppendLabel: '本次将追加的服务',
-    policyConfirmBtn: '确认提交策略变更'
+    policyConfirmBtn: '确认提交策略变更',
+    saRoleSheetTitle: 'Key 已创建，绑定服务账号缺少 Vertex 调用权限',
+    saRoleSheetDesc:
+      '已从密钥详情读取到实际绑定的服务账号，核对发现其在当前项目缺少 aiplatform.endpoints.predict 权限。确认后将仅在当前项目补授 roles/aiplatform.user，并沿用原 Key 单测 gemini-4-carbon。',
+    saRoleProjectLabel: '目标项目 ID',
+    saRoleAccountLabel: '绑定服务账号邮箱',
+    saRoleMissingPermLabel: '缺失权限与实测诊断',
+    saRoleGrantLabel: '确认后将在当前项目补授的角色',
+    saRoleGrantValue: 'roles/aiplatform.user（Vertex AI User · 仅当前项目）',
+    saRoleConfirmBtn: '确认补授 roles/aiplatform.user'
   },
   actions: {
     resume: '继续',

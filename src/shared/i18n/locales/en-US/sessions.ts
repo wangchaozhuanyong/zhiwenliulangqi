@@ -24,6 +24,8 @@ export const sessions: Dictionary['sessions'] = {
       clone: 'Clone session',
       move: 'Move to workspace…',
       runVtApi: 'Run VT API',
+      runVtSaJson: 'Generate Vertex Service Account JSON (1 project)',
+      runVtSaAuto3: 'Auto-Generate 3 Vertex JSONs (Full Auto)',
       delete: 'Delete session'
     },
     deleteConfirm: {

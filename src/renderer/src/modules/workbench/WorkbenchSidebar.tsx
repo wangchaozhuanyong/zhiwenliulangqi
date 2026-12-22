@@ -13,10 +13,11 @@ import {
   resolveGcpCurrency,
   type BatchImportAccountRow
 } from '../../../../shared/modules'
-import { showWorkspacePicker } from '../../dialogs'
+import { confirmSessionDelete, showWorkspacePicker } from '../../dialogs'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
+import CreateAccountModal from './CreateAccountModal'
 
 type StatusFilter = 'all' | 'debt' | 'live' | 'pinned' | 'proxied'
 
@@ -48,7 +49,6 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const workspaces = useSessionsStore((s) => s.workspaces)
   const activeWorkspaceId = useSessionsStore((s) => s.activeWorkspaceId)
   const selectSession = useSessionsStore((s) => s.selectSession)
-  const addSession = useSessionsStore((s) => s.addSession)
   const renameSession = useSessionsStore((s) => s.renameSession)
   const removeSession = useSessionsStore((s) => s.removeSession)
   const cloneSession = useSessionsStore((s) => s.cloneSession)
@@ -73,6 +73,10 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const vtApiState = useCloudDockStore((s) => s.vtApiState)
   const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
   const startVtApi = useCloudDockStore((s) => s.startVtApi)
+  const vtSaState = useCloudDockStore((s) => s.vtSaState)
+  const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
+  const startVtSa = useCloudDockStore((s) => s.startVtSa)
+  const startVtSaAutoBatch = useCloudDockStore((s) => s.startVtSaAutoBatch)
 
   const proxyById = useMemo(() => new Map(proxies.map((p) => [p.id, p])), [proxies])
 
@@ -82,6 +86,9 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const [pageSize, setPageSize] = useState(50)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingName, setEditingName] = useState('')
+
+  // 新建单个账号窗口预设弹窗状态
+  const [createOpen, setCreateOpen] = useState(false)
 
   // 批量导入弹窗状态
   const [importOpen, setImportOpen] = useState(false)
@@ -101,10 +108,10 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const [noteInput, setNoteInput] = useState('')
   const [emailInput, setEmailInput] = useState('')
 
-  const anyModalOpen = importOpen || groupModalMode !== null || noteTarget !== null
+  const anyModalOpen = createOpen || importOpen || groupModalMode !== null || noteTarget !== null
   useEffect(() => {
-    setOverlayModalOpen(anyModalOpen)
-    return () => setOverlayModalOpen(false)
+    setOverlayModalOpen(anyModalOpen, 'sidebar')
+    return () => setOverlayModalOpen(false, 'sidebar')
   }, [anyModalOpen, setOverlayModalOpen])
 
   // 订阅上游原生行右键菜单动作（系统级弹窗不会被 WebContentsView 遮挡）
@@ -122,7 +129,11 @@ export default function WorkbenchSidebar(): React.JSX.Element {
       } else if (payload.key === 'clone') {
         void cloneSession(target.id, target.workspaceId)
       } else if (payload.key === 'delete') {
-        void removeSession(target.id)
+        void confirmSessionDelete(target.name).then(async (confirmed) => {
+          if (!confirmed) return
+          await removeSession(target.id)
+          message.success(`已删除窗口「${target.name}」`)
+        })
       } else if (payload.key === 'move') {
         void showWorkspacePicker({ kind: 'workspace-move-single', sessionId: target.id }).then(
           async (res) => {
@@ -141,10 +152,35 @@ export default function WorkbenchSidebar(): React.JSX.Element {
             message.warning(res.error)
           }
         })
+      } else if (payload.key === 'runVtSaJson') {
+        void startVtSa(target.id).then((res) => {
+          if (res.alreadyRunning) {
+            message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
+          } else if (!res.ok && res.error) {
+            message.warning(res.error)
+          }
+        })
+      } else if (payload.key === 'runVtSaAuto3') {
+        void startVtSaAutoBatch({ sessionId: target.id, count: 3, autoTestCall: true }).then((res) => {
+          if (res.alreadyRunning) {
+            message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
+          } else if (!res.ok && res.error) {
+            message.warning(res.error)
+          }
+        })
       }
     })
     return () => off()
-  }, [cloneSession, message, moveSessionToWorkspace, openProxyPicker, removeSession, startVtApi])
+  }, [
+    cloneSession,
+    message,
+    moveSessionToWorkspace,
+    openProxyPicker,
+    removeSession,
+    startVtApi,
+    startVtSa,
+    startVtSaAutoBatch
+  ])
 
   const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])
   const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
@@ -226,12 +262,8 @@ export default function WorkbenchSidebar(): React.JSX.Element {
     else message.error('重命名失败')
   }
 
-  const handleCreateSingle = async (): Promise<void> => {
-    const wsId =
-      activeWorkspaceId === WORKSPACE_VIEW_ALL || activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED
-        ? null
-        : activeWorkspaceId
-    await addSession(wsId)
+  const handleOpenCreateModal = (): void => {
+    setCreateOpen(true)
   }
 
   const handleBatchImport = async (): Promise<void> => {
@@ -308,7 +340,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
             </span>
           </div>
           <div style={{ display: 'flex', gap: 4 }}>
-            <button type="button" className="cd-btn" onClick={() => void handleCreateSingle()}>
+            <button type="button" className="cd-btn" onClick={handleOpenCreateModal}>
               + 新建
             </button>
             <button
@@ -659,6 +691,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                       isVtActive &&
                       vtApiState.status !== 'created' &&
                       vtApiState.status !== 'created_syncing' &&
+                      vtApiState.status !== 'verified_call' &&
                       vtApiState.status !== 'verified_manual'
                     ) {
                       return (
@@ -672,7 +705,9 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                       )
                     }
                     if (vtRec) {
-                      const verified = vtRec.verificationStatus === 'verified_manual'
+                      const verified =
+                        vtRec.verificationStatus === 'verified_call' ||
+                        vtRec.verificationStatus === 'verified_manual'
                       const syncing = vtRec.verificationStatus === 'created_syncing'
                       return (
                         <span
@@ -687,6 +722,72 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                           title={`项目 ${vtRec.projectId} · ${vtRec.displayName}`}
                         >
                           {verified ? 'VT已测通' : syncing ? 'VT同步中' : 'VT已创建'}
+                        </span>
+                      )
+                    }
+                    return null
+                  })()}
+                  {(() => {
+                    const isSaForSession =
+                      vtSaState &&
+                      vtSaState.sessionId === s.id &&
+                      vtSaState.status !== 'cancelled' &&
+                      vtSaState.status !== 'failed' &&
+                      vtSaState.status !== 'idle'
+                    const saList = vtSaRecords[s.id] ?? []
+                    if (
+                      isSaForSession &&
+                      (vtSaState.status === 'paused' || vtSaState.status === 'pending_readback')
+                    ) {
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={{ background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }}
+                          title={vtSaState.statusMessage}
+                        >
+                          SA待处理
+                        </span>
+                      )
+                    }
+                    if (isSaForSession && vtSaState.status === 'key_created_file_missing') {
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
+                          title={vtSaState.statusMessage}
+                        >
+                          SA未收件
+                        </span>
+                      )
+                    }
+                    if (
+                      isSaForSession &&
+                      vtSaState.status !== 'downloaded' &&
+                      vtSaState.status !== 'verified_call'
+                    ) {
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={{ background: 'rgba(139,92,246,0.18)', color: 'var(--cd-purple)' }}
+                          title={vtSaState.statusMessage}
+                        >
+                          SA生成中
+                        </span>
+                      )
+                    }
+                    if (saList.length > 0) {
+                      const verifiedCount = saList.filter((r) => r.deliveryStatus === 'verified_call').length
+                      return (
+                        <span
+                          className="cd-mini-tag"
+                          style={
+                            verifiedCount > 0
+                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+                              : { background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' }
+                          }
+                          title={saList.map((r) => `${r.projectId}: ${r.fileName}`).join('\n')}
+                        >
+                          {saList.length > 1 ? `JSON×${saList.length}` : verifiedCount > 0 ? 'JSON已测通' : 'JSON已下载'}
                         </span>
                       )
                     }
@@ -717,6 +818,17 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           setPage(1)
         }}
       />
+
+      {/* 新建谷歌账号窗口预设弹窗 */}
+      {createOpen && (
+        <CreateAccountModal
+          open={createOpen}
+          activeWorkspaceId={activeWorkspaceId}
+          workspaces={workspaces}
+          sessionCount={sessions.length}
+          onClose={() => setCreateOpen(false)}
+        />
+      )}
 
       {/* 批量导入弹窗 */}
       <Modal

@@ -1,0 +1,1182 @@
+// Vertex 服务账号 JSON：Google Cloud 官方控制台固定语义 DOM 探测与受控单次点击原语
+// 严格约束：
+// 1. 仅内置固定步骤，绝不接收任意脚本/选择器/URL；
+// 2. 零 innerHTML / 零 eval，完全兼容 Google Trusted Types CSP；
+// 3. 按控件语义（role/aria-label/button/a）与受支持语言（zh-CN/zh-TW/en）匹配；
+// 4. 命中 0 个或多个歧义控件即停手并返回明确原因，严禁盲点或自动重试写入。
+
+import type { WebContents } from 'electron'
+import type { VtSaServiceAccountOption } from '../../../shared/modules'
+import { isValidProjectId } from '../vt-api/redaction'
+import { extractAccountIdFromEmail, isServiceAccountEmailForProject, redactSaText } from './file-ops'
+
+export interface BillingProjectEntry {
+  projectId: string
+  name: string
+  billingLinked: boolean
+  pendingDelete: boolean
+}
+
+export interface BillingProjectsPageSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  projects: BillingProjectEntry[]
+}
+
+export interface ProjectCreateOutcome {
+  ok: boolean
+  /** 若页面在提交前可见 Google 自动生成的唯一项目 ID，则提前返回供后续核对 */
+  predictedProjectId: string | null
+  quotaExceeded?: boolean
+  needLogin?: boolean
+  needMfa?: boolean
+  reason?: 'not_found' | 'ambiguous' | 'disabled' | 'quota' | 'error'
+  detail?: string
+}
+
+export interface BillingLinkOutcome {
+  ok: boolean
+  alreadyLinked?: boolean
+  quotaExceeded?: boolean
+  needLogin?: boolean
+  needMfa?: boolean
+  reason?: 'not_found' | 'no_billing_account' | 'disabled' | 'quota_exceeded' | 'error'
+  detail?: string
+}
+
+export interface ServiceAccountsListSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  billingRestricted: boolean
+  loading: boolean
+  canCreateServiceAccount: boolean
+  accounts: VtSaServiceAccountOption[]
+}
+
+export interface SaOrgPolicyCheckSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  /** no_org / not_enforced 表示不阻止创建；enforced 表示策略强制阻止；unknown 表示无法判定 */
+  state: 'allowed' | 'blocked' | 'unknown'
+  reasonText: string
+}
+
+export interface ServiceAccountKeysSnapshot {
+  href: string
+  needLogin: boolean
+  needMfa: boolean
+  accessDenied: boolean
+  loading: boolean
+  addKeyState: 'enabled' | 'disabled_policy' | 'disabled_permission' | 'not_found' | 'ambiguous'
+  policyReason: string
+  /** 当前页面可见的全部密钥 ID（40 位十六进制或控制台显示 ID） */
+  keyIds: string[]
+}
+
+export interface SaClickStepOutcome {
+  ok: boolean
+  reason?: 'not_found' | 'ambiguous' | 'disabled' | 'policy_blocked' | 'permission_denied' | 'error'
+  detail?: string
+}
+
+/** 探测 IAM → 服务账号列表页，发现该项目下已有服务账号并校验权限 */
+export async function inspectServiceAccountsListPage(
+  wc: WebContents,
+  projectId: string
+): Promise<ServiceAccountsListSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      billingRestricted: false,
+      loading: false,
+      canCreateServiceAccount: false,
+      accounts: []
+    }
+  }
+
+  const raw = (await wc.executeJavaScript(`(() => {
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 16000);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问|iam\\.serviceaccounts\\.list/.test(lowerBody);
+    const billingRestricted =
+      /billing account.*disabled|billing is not enabled|结算账号已停用|未启用结算|帳單已停用/.test(lowerBody);
+    const loading = Boolean(
+      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') &&
+        bodyText.trim().length < 260
+    );
+
+    const createButtons = [...document.querySelectorAll('a, button')].filter((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+      return /创建服务账号|建立服務帳戶|建立服務帳號|create service account/i.test(txt);
+    });
+    const canCreateServiceAccount = createButtons.some(
+      (el) => !(el.disabled || el.getAttribute('aria-disabled') === 'true')
+    );
+
+    const emailRe = /[a-z0-9][a-z0-9-]{0,62}@[a-z0-9.-]+\\.iam\\.gserviceaccount\\.com/gi;
+    const found = new Map();
+
+    const rows = document.querySelectorAll('table tr, [role="row"]');
+    for (const row of rows) {
+      const text = (row.textContent || '').replace(/\\s+/g, ' ').trim();
+      const matches = text.match(emailRe);
+      if (!matches) continue;
+      for (const m of matches) {
+        const email = m.toLowerCase();
+        if (found.has(email)) continue;
+        const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')].map((c) =>
+          (c.textContent || '').replace(/\\s+/g, ' ').trim()
+        );
+        const displayName =
+          cells.find(
+            (c) =>
+              c &&
+              !c.toLowerCase().includes(email) &&
+              !/^(已启用|已啟用|enabled|disabled|已停用|无密钥|無金鑰|no keys)/i.test(c) &&
+              c.length <= 80
+          ) || email.split('@')[0];
+        const disabled = /已停用|disabled/i.test(text);
+        found.set(email, { email, displayName, disabled });
+      }
+    }
+
+    // 兜底扫链接中的服务账号邮箱
+    for (const a of document.querySelectorAll('a[href*="/serviceaccounts/details/"], a')) {
+      const txt = (a.textContent || '').trim();
+      const m = txt.match(emailRe);
+      if (!m) continue;
+      const email = m[0].toLowerCase();
+      if (!found.has(email)) {
+        found.set(email, { email, displayName: email.split('@')[0], disabled: false });
+      }
+    }
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      billingRestricted,
+      loading,
+      canCreateServiceAccount,
+      accounts: [...found.values()]
+    };
+  })()`)) as Omit<ServiceAccountsListSnapshot, 'accounts'> & {
+    accounts: Array<{ email: string; displayName: string; disabled?: boolean }>
+  }
+
+  // 严格过滤只属于当前锁定项目的服务账号，避免跨项目默认账号混入
+  const cleanAccounts: VtSaServiceAccountOption[] = (raw.accounts || [])
+    .filter((a) => isServiceAccountEmailForProject(a.email, projectId))
+    .map((a) => ({
+      email: a.email.trim().toLowerCase(),
+      displayName: redactSaText(a.displayName || '').slice(0, 80) || extractAccountIdFromEmail(a.email),
+      accountId: extractAccountIdFromEmail(a.email),
+      projectId: projectId.trim(),
+      disabled: Boolean(a.disabled)
+    }))
+
+  return {
+    href: raw.href,
+    needLogin: raw.needLogin,
+    needMfa: raw.needMfa,
+    accessDenied: raw.accessDenied,
+    billingRestricted: raw.billingRestricted,
+    loading: raw.loading,
+    canCreateServiceAccount: raw.canCreateServiceAccount,
+    accounts: cleanAccounts
+  }
+}
+
+/** 在「创建服务账号」页面填写表单、点击「创建并继续」并授予 roles/aiplatform.user（Vertex AI User） */
+export async function fillAndCreateServiceAccountStep1(
+  wc: WebContents,
+  opts: { accountId: string; displayName: string }
+): Promise<SaClickStepOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '页面已销毁' }
+  const idLit = JSON.stringify(opts.accountId)
+  const nameLit = JSON.stringify(opts.displayName || opts.accountId)
+
+  const res = (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const setVal = (input, val) => {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.blur();
+    };
+
+    const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
+    const nameInput = inputs.find((el) => {
+      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('formcontrolname') || '') + ' ' + (el.id || '')).toLowerCase();
+      return /display.?name|service.?account.?name|名称|名稱/.test(label);
+    }) || inputs[0];
+
+    if (!nameInput) {
+      return { ok: false, reason: 'not_found', detail: '未找到服务账号名称输入框' };
+    }
+    setVal(nameInput, ${nameLit});
+    await wait(350);
+
+    const refreshedInputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
+    const idInput = refreshedInputs.find((el) => {
+      if (el === nameInput) return false;
+      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('formcontrolname') || '') + ' ' + (el.id || '')).toLowerCase();
+      return /account.?id|id|标识符|識別碼/.test(label);
+    }) || refreshedInputs[1];
+
+    if (idInput) {
+      setVal(idInput, ${idLit});
+      await wait(350);
+    }
+
+    const submitButtons = [...document.querySelectorAll('button')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+      return /创建并继续|建立並繼續|create and continue/i.test(txt);
+    });
+    if (submitButtons.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '未找到「创建并继续」按钮' };
+    }
+    if (submitButtons.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '匹配到多个「创建并继续」按钮' };
+    }
+    const btn = submitButtons[0];
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', detail: '「创建并继续」按钮处于禁用态（可能 ID 已存在或无权创建）' };
+    }
+    btn.click();
+    return { ok: true };
+  })()`)) as SaClickStepOutcome
+
+  return res
+}
+
+/** 步骤 2b：在服务账号创建向导第二步授予 Vertex AI User（roles/aiplatform.user）并点击完成 */
+export async function grantVertexRoleAndFinishSaCreate(
+  wc: WebContents
+): Promise<SaClickStepOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '页面已销毁' }
+
+  const res = (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    // 1. 打开角色下拉选择器
+    const roleTrigger = [...document.querySelectorAll('button, [role="combobox"], [role="button"], input')].find((el) => {
+      if (!visible(el)) return false;
+      const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).replace(/\\s+/g, ' ').trim();
+      return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+    });
+
+    if (!roleTrigger) {
+      return { ok: false, reason: 'not_found', detail: '未找到「选择角色」下拉控件，请手工授予 Vertex AI User (roles/aiplatform.user) 后点继续' };
+    }
+
+    roleTrigger.click();
+    await wait(750);
+
+    // 2. 在角色浮层过滤框依次尝试中英文与权限名（优先按角色标题 .cfc-iam-role-picker-role-title 精确匹配）
+    const findRoleOptions = () => {
+      const opts = [...document.querySelectorAll('mat-option, [role="option"], li, [role="menuitem"]')].filter(visible);
+      const exactTitleHits = opts.filter((el) => {
+        const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+        const titleTxt = (
+          (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+        )
+          .replace(/\\s+/g, ' ')
+          .trim();
+        return /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i.test(titleTxt);
+      });
+      if (exactTitleHits.length > 0) return exactTitleHits;
+
+      return opts.filter((el) => {
+        const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+        const titleTxt = (
+          (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+        )
+          .replace(/\\s+/g, ' ')
+          .trim();
+        const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!fullTxt || fullTxt.length > 320) return false;
+        const matchesUser =
+          /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i.test(titleTxt) ||
+          /roles\\/aiplatform\\.user/i.test(fullTxt);
+        const excluded =
+          /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i.test(
+            titleTxt || fullTxt
+          );
+        return matchesUser && !excluded;
+      });
+    };
+
+    const findRoleFilterInput = () => {
+      const overlayRoots = [
+        ...document.querySelectorAll('.cdk-overlay-container, [role="listbox"], [role="menu"], [role="dialog"]')
+      ].filter(visible);
+      const searchNamed = (root) =>
+        [...root.querySelectorAll('input')].filter(visible).filter((el) => {
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          if (['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t)) return false;
+          const lbl = (
+            (el.getAttribute('aria-label') || '') +
+            ' ' +
+            (el.getAttribute('placeholder') || '') +
+            ' ' +
+            (el.getAttribute('name') || '')
+          ).toLowerCase();
+          return /filter|过滤|筛选|篩選|搜索|search|role|角色|属性|property|服务|service|权限|permission/.test(lbl);
+        });
+      for (let idx = overlayRoots.length - 1; idx >= 0; idx -= 1) {
+        const hits = searchNamed(overlayRoots[idx]);
+        if (hits.length > 0) return hits[hits.length - 1];
+        const anyInputs = [...overlayRoots[idx].querySelectorAll('input')].filter(visible).filter((el) => {
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          return !['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t);
+        });
+        if (anyInputs.length > 0) return anyInputs[anyInputs.length - 1];
+      }
+      const docHits = searchNamed(document);
+      return docHits.length > 0 ? docHits[docHits.length - 1] : null;
+    };
+
+    const setFilterVal = (input, val) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true }));
+    };
+
+    const clickViewMoreResultsIfPresent = async () => {
+      const overlay = document.querySelector('.cdk-overlay-container') || document;
+      const moreBtn = [...overlay.querySelectorAll('button, a, mat-option, [role="option"], [role="button"]')]
+        .filter(visible)
+        .find((el) => /查看其他结果|查看更多结果|檢視其他結果|view\\s*(?:more|other)\\s*results|show\\s*more/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
+      if (moreBtn) {
+        moreBtn.click();
+        await wait(950);
+        return true;
+      }
+      return false;
+    };
+
+    let roleOptions = [];
+    let readyFilter = null;
+    for (let w = 0; w < 10; w += 1) {
+      readyFilter = findRoleFilterInput();
+      if (readyFilter) break;
+      await wait(350);
+    }
+
+    const queries = ['roles/aiplatform.user', 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'];
+    for (const q of queries) {
+      const filterInput = findRoleFilterInput() || readyFilter;
+      if (filterInput) {
+        setFilterVal(filterInput, '');
+        await wait(150);
+        setFilterVal(filterInput, q);
+      }
+      for (let poll = 0; poll < 10; poll += 1) {
+        await wait(450);
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+      if (roleOptions.length > 0) break;
+      if (await clickViewMoreResultsIfPresent()) {
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+      const categoryItem = [...document.querySelectorAll('[role="option"], mat-option, li, button, tr')]
+        .filter(visible)
+        .find((el) => /^(?:vertex\\s*ai|agent\\s*platform)$/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
+      if (categoryItem) {
+        categoryItem.click();
+        await wait(650);
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+    }
+
+    if (roleOptions.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '角色列表中未匹配到 Vertex AI User (roles/aiplatform.user)，请手工选择后点继续' };
+    }
+    const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
+    (topRoleOptions[0] || roleOptions[0]).click();
+    await wait(600);
+
+    // 4. 点击「继续」或「完成」按钮
+    const continueBtn = [...document.querySelectorAll('button')].find((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /^(继续|繼續|continue)$/i.test(txt) && !(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    });
+    if (continueBtn) {
+      continueBtn.click();
+      await wait(600);
+    }
+
+    const rawDoneButtons = [...document.querySelectorAll('button')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /^(完成|done)$/i.test(txt);
+    });
+    const doneButtons = rawDoneButtons.filter((b) => !rawDoneButtons.some((o) => o !== b && o.contains(b)));
+    if (doneButtons.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '未找到「完成」按钮' };
+    }
+    if (doneButtons.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '匹配到多个「完成」按钮' };
+    }
+    if (doneButtons[0].disabled || doneButtons[0].getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', detail: '「完成」按钮不可点击' };
+    }
+    doneButtons[0].click();
+    return { ok: true };
+  })()`)) as SaClickStepOutcome
+
+  return res
+}
+
+/** 步骤 3：只读探测服务账号密钥创建组织策略（managed & legacy 两条之一），不主动修改组织策略 */
+export async function inspectSaKeyOrgPolicyPage(
+  wc: WebContents,
+  constraintId: string
+): Promise<SaOrgPolicyCheckSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      state: 'unknown',
+      reasonText: ''
+    }
+  }
+
+  const cidLit = JSON.stringify(constraintId)
+  const raw = (await wc.executeJavaScript(`(() => {
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 14000);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const loading = Boolean(
+      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') &&
+        bodyText.trim().length < 240
+    );
+
+    // 个人无组织项目（Gmail 账号常见）访问组织政策页会提示没有组织或资源未归属组织：此时不阻止创建
+    const noOrg =
+      /not part of an organization|no organization|不属于任何组织|不屬於任何機構|organization policy.*only available|需要组织资源|需要機構資源/.test(
+        lowerBody
+      );
+    if (noOrg) {
+      return { href, needLogin, needMfa, accessDenied: false, loading, state: 'allowed', reasonText: '无组织层级限制' };
+    }
+
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|orgpolicy\\.policies\\.list/.test(
+        lowerBody
+      );
+
+    // 明确识别「已强制执行 / Enforced / On」且非「未强制执行 / Not enforced / Off」
+    const explicitlyNotEnforced =
+      /not enforced|未强制执行|未強制執行|已停用|enforcement:\\s*off|强制执行[:：]\\s*否|状态[:：]\\s*未强制/.test(
+        lowerBody
+      );
+    const explicitlyEnforced =
+      !explicitlyNotEnforced &&
+      (/(^|\\s)(enforced|已强制执行|已強制執行|强制执行[:：]\\s*是|enforcement[:：]\\s*on)(\\s|$)/i.test(
+        bodyText
+      ) ||
+        (/effective policy|有效政策|生效政策/i.test(bodyText) &&
+          /enforced|已强制|強制執行|已启用|已啟用/i.test(bodyText)));
+
+    if (explicitlyEnforced) {
+      const reasonLine =
+        bodyText
+          .split(/\\n+/)
+          .map((s) => s.trim())
+          .find((s) => s.length > 6 && /enforced|强制|阻止|禁止|policy|策略|${cidLit.slice(1, -1)}/i.test(s)) ||
+        '有效策略处于强制执行（Enforced）状态';
+      return {
+        href,
+        needLogin,
+        needMfa,
+        accessDenied,
+        loading,
+        state: 'blocked',
+        reasonText: reasonLine.slice(0, 200)
+      };
+    }
+
+    if (explicitlyNotEnforced) {
+      return {
+        href,
+        needLogin,
+        needMfa,
+        accessDenied,
+        loading,
+        state: 'allowed',
+        reasonText: '有效策略未强制执行'
+      };
+    }
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      loading,
+      state: 'unknown',
+      reasonText: ''
+    };
+  })()`)) as SaOrgPolicyCheckSnapshot
+
+  return {
+    ...raw,
+    reasonText: redactSaText(raw.reasonText || '').slice(0, 220)
+  }
+}
+
+/** 步骤 3b / 4 / 5：探测服务账号「密钥」标签页，提取全部密钥 ID 并检查「添加密钥」可用态与策略/权限提示 */
+export async function inspectServiceAccountKeysPage(
+  wc: WebContents
+): Promise<ServiceAccountKeysSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      addKeyState: 'not_found',
+      policyReason: '',
+      keyIds: []
+    }
+  }
+
+  const raw = (await wc.executeJavaScript(`(() => {
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 16000);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|iam\\.serviceaccountkeys\\.(list|create)/.test(
+        lowerBody
+      );
+    const loading = Boolean(
+      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') &&
+        bodyText.trim().length < 240
+    );
+
+    // 剔除密钥页顶部常驻安全提示（"使用组织政策 来禁止创建服务账号密钥"）后再判断是否真被策略拦截
+    const cleanedLowerBody = lowerBody
+      .replace(/使用组织政策\\s*来禁止创建服务账号密钥/g, '')
+      .replace(/use organization polic(?:y|ies)[^.\\n]*disable service account key creation/g, '')
+      .replace(/iam\\.serviceaccountkeyexposureresponse/g, '');
+    const policyMentioned =
+      /disableserviceaccountkeycreation|service account key creation is disabled|key creation is disabled|已禁止创建服务账号密钥|已停用服務帳戶金鑰建立|无法创建服务账号密钥|被组织政策禁止/.test(
+        cleanedLowerBody
+      );
+
+    // 收集 40 位十六进制密钥 ID（Google 服务账号 Key ID 标准格式）
+    const keyIdSet = new Set();
+    const hexKeyRe = /\\b[0-9a-f]{40}\\b/gi;
+    const rows = document.querySelectorAll('table tr, [role="row"]');
+    for (const row of rows) {
+      const txt = (row.textContent || '').trim();
+      const hits = txt.match(hexKeyRe);
+      if (hits) {
+        for (const h of hits) keyIdSet.add(h.toLowerCase());
+      }
+    }
+    const bodyHits = bodyText.match(hexKeyRe);
+    if (bodyHits) {
+      for (const h of bodyHits) keyIdSet.add(h.toLowerCase());
+    }
+
+    const addButtons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+      return /^(添加密钥|添加键|新增金鑰|新增鍵|add key)(\\s|$)/i.test(txt) || /添加密钥|添加键|新增金鑰|新增鍵|add key/i.test(txt);
+    });
+
+    // 过滤嵌套重复按钮（如内部 span）
+    const topAddButtons = addButtons.filter(
+      (btn) => !addButtons.some((other) => other !== btn && other.contains(btn))
+    );
+
+    let addKeyState = 'not_found';
+    let policyReason = '';
+
+    if (topAddButtons.length === 1) {
+      const btn = topAddButtons[0];
+      const disabled = Boolean(
+        btn.disabled ||
+          btn.getAttribute('aria-disabled') === 'true' ||
+          btn.classList.contains('mat-button-disabled') ||
+          btn.classList.contains('mdc-button--disabled')
+      );
+      if (disabled) {
+        if (policyMentioned) {
+          addKeyState = 'disabled_policy';
+          policyReason =
+            bodyText
+              .split(/\\n+/)
+              .map((s) => s.trim())
+              .find((s) => /disableserviceaccountkeycreation|禁止|停用|组织政策|organization policy/i.test(s)) ||
+            '添加密钥按钮因组织策略被禁用';
+        } else {
+          addKeyState = 'disabled_permission';
+          policyReason = '添加密钥按钮处于禁用态（可能缺少 iam.serviceAccountKeys.create 权限）';
+        }
+      } else {
+        addKeyState = 'enabled';
+      }
+    } else if (topAddButtons.length > 1) {
+      addKeyState = 'ambiguous';
+    } else if (policyMentioned) {
+      addKeyState = 'disabled_policy';
+      policyReason = '页面提示服务账号密钥创建已被组织策略禁用';
+    }
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      loading,
+      addKeyState,
+      policyReason,
+      keyIds: [...keyIdSet]
+    };
+  })()`)) as ServiceAccountKeysSnapshot
+
+  return {
+    ...raw,
+    policyReason: redactSaText(raw.policyReason || '').slice(0, 220),
+    keyIds: Array.isArray(raw.keyIds) ? raw.keyIds : []
+  }
+}
+
+/** 步骤 4：在服务账号密钥页依次点「添加密钥 → 创建新密钥 → 确认 JSON → 创建（仅点一次）」 */
+export async function triggerCreateJsonKeyOnce(wc: WebContents): Promise<SaClickStepOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '页面已销毁' }
+
+  const res = (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    // 1. 点击「添加键 / 添加密钥 / Add key」
+    const addCandidates = [...document.querySelectorAll('button, [role="button"]')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+      return /添加密钥|添加键|新增金鑰|新增鍵|add key/i.test(txt);
+    });
+    const addBtns = addCandidates.filter((b) => !addCandidates.some((o) => o !== b && o.contains(b)));
+    if (addBtns.length === 0) return { ok: false, reason: 'not_found', detail: '未找到「添加键 / 添加密钥」按钮' };
+    if (addBtns.length > 1) return { ok: false, reason: 'ambiguous', detail: '匹配到多个「添加键 / 添加密钥」按钮' };
+    if (addBtns[0].disabled || addBtns[0].getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', detail: '「添加键 / 添加密钥」按钮被禁用' };
+    }
+    addBtns[0].click();
+    await wait(550);
+
+    // 2. 在下拉菜单点「创建新密钥 / 创建新键 / Create new key」
+    const createMenuCandidates = [
+      ...document.querySelectorAll('[role="menuitem"], button, a, mat-list-item, .mat-mdc-menu-item')
+    ].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /创建新密钥|创建新键|建立新金鑰|建立新鍵|create new key/i.test(txt);
+    });
+    const createMenuItems = createMenuCandidates.filter(
+      (b) => !createMenuCandidates.some((o) => o !== b && o.contains(b))
+    );
+    if (createMenuItems.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '未在菜单中找到「创建新密钥 / 创建新键」选项' };
+    }
+    if (createMenuItems.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '匹配到多个「创建新密钥 / 创建新键」菜单项' };
+    }
+    createMenuItems[0].click();
+    await wait(700);
+
+    // 3. 在弹窗中确认选中 JSON 单选框（Google 默认选中 JSON，仍显式核对一次）
+    const dialogEl =
+      document.querySelector('[role="dialog"], mat-dialog-container, .cfc-dialog-container') ||
+      document.body;
+    const dialogText = (dialogEl.innerText || '')
+      .toLowerCase()
+      .replace(/使用组织政策\\s*来禁止创建服务账号密钥/g, '');
+    if (/disableserviceaccountkeycreation|service account key creation is disabled|已禁止创建服务账号密钥|已停用服務帳戶金鑰建立/.test(dialogText)) {
+      return { ok: false, reason: 'policy_blocked', detail: '弹窗提示组织策略禁止创建服务账号密钥' };
+    }
+    if (/permission denied|iam\\.serviceaccountkeys\\.create|没有足够的权限/.test(dialogText)) {
+      return { ok: false, reason: 'permission_denied', detail: '弹窗提示缺少创建服务账号密钥的 IAM 权限' };
+    }
+
+    const jsonRadios = [...dialogEl.querySelectorAll('input[type="radio"], [role="radio"], mat-radio-button')].filter(
+      (el) => {
+        if (!visible(el)) return false;
+        const containerText = ((el.closest('mat-radio-button, label, div')?.textContent || el.textContent || '') + ' ' + (el.getAttribute('value') || '')).toUpperCase();
+        return /\\bJSON\\b/.test(containerText);
+      }
+    );
+    if (jsonRadios.length > 0) {
+      const radio = jsonRadios[0];
+      const input = radio.tagName === 'INPUT' ? radio : radio.querySelector('input[type="radio"]');
+      const checked = input ? input.checked : radio.getAttribute('aria-checked') === 'true';
+      if (!checked) {
+        (input || radio).click();
+        await wait(250);
+      }
+    }
+
+    // 4. 在弹窗中精确找到唯一的「创建 / Create」确认按钮并点击一次
+    const createButtons = [...dialogEl.querySelectorAll('button')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /^(创建|建立|create)$/i.test(txt);
+    });
+    if (createButtons.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '弹窗中未找到「创建」按钮' };
+    }
+    if (createButtons.length > 1) {
+      return { ok: false, reason: 'ambiguous', detail: '弹窗中匹配到多个「创建」按钮' };
+    }
+    const finalBtn = createButtons[0];
+    if (finalBtn.disabled || finalBtn.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', detail: '弹窗「创建」按钮处于禁用态' };
+    }
+    finalBtn.click();
+    return { ok: true };
+  })()`)) as SaClickStepOutcome
+
+  return res
+}
+
+/** 全自动批处理 Step A：解析 /billing/projects 列表，识别哪些项目已绑定结算账号且未处于待删除态 */
+export async function inspectBillingProjectsPage(
+  wc: WebContents
+): Promise<BillingProjectsPageSnapshot> {
+  if (wc.isDestroyed()) {
+    return {
+      href: '',
+      needLogin: false,
+      needMfa: false,
+      accessDenied: false,
+      loading: false,
+      projects: []
+    }
+  }
+
+  const raw = (await wc.executeJavaScript(`(() => {
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 18000);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
+    const needLogin =
+      !needMfa &&
+      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const accessDenied =
+      /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限/.test(lowerBody);
+    const loading = Boolean(
+      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') &&
+        bodyText.trim().length < 260
+    );
+
+    const pidRe = /^[a-z][a-z0-9-]{4,29}[a-z0-9]$/;
+    const skipIds = new Set([
+      'billing',
+      'projects',
+      'welcome',
+      'iam-admin',
+      'vertex-ai',
+      'projectcreate',
+      'cloud-resource-manager'
+    ]);
+
+    const found = new Map();
+    const rows = document.querySelectorAll('table tr, [role="row"]');
+    for (const row of rows) {
+      const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')].map((c) =>
+        (c.textContent || '').replace(/\\s+/g, ' ').trim()
+      );
+      if (cells.length < 2) continue;
+
+      let pid = '';
+      let name = '';
+      for (const c of cells) {
+        if (!pid && pidRe.test(c) && !skipIds.has(c)) {
+          pid = c;
+        } else if (!name && c.length > 0 && c.length < 80 && !/^\\d+$/.test(c)) {
+          name = c;
+        }
+      }
+      if (!pid) {
+        for (const a of row.querySelectorAll('a[href*="project="]')) {
+          try {
+            const u = new URL(a.getAttribute('href') || '', location.origin);
+            const p = (u.searchParams.get('project') || '').trim();
+            if (p && pidRe.test(p) && !skipIds.has(p)) {
+              pid = p;
+              if (!name) name = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (!pid) continue;
+
+      const rowText = cells.join(' | ');
+      const lowerRow = rowText.toLowerCase();
+      const pendingDelete = /pending deletion|待删除|待刪除|正在删除|scheduled for deletion/.test(lowerRow);
+      const explicitlyDisabled =
+        /billing is disabled|未启用结算|未啟用帳單|已停用结算|结算已停用|已停用帳單|no billing account|无结算账号/.test(
+          lowerRow
+        );
+      // 只要该行没有写未启用结算，且第三列存在非空/非破折号结算账号名，即视作已绑定结算
+      const billingCell = (cells[2] || '').trim();
+      const billingLinked =
+        !explicitlyDisabled &&
+        Boolean(billingCell && billingCell !== '-' && billingCell !== '—' && billingCell !== '--');
+
+      if (!found.has(pid)) {
+        found.set(pid, {
+          projectId: pid,
+          name: (name || pid).slice(0, 80),
+          billingLinked,
+          pendingDelete
+        });
+      }
+    }
+
+    return {
+      href,
+      needLogin,
+      needMfa,
+      accessDenied,
+      loading,
+      projects: [...found.values()]
+    };
+  })()`)) as BillingProjectsPageSnapshot
+
+  return {
+    ...raw,
+    projects: (raw.projects || []).filter((p) => isValidProjectId(p.projectId))
+  }
+}
+
+/** 全自动批处理 Step B：在 /projectcreate 页面自动填写项目名、读取生成的项目 ID、确认结算并点击一次「创建」 */
+export async function createNewGoogleCloudProjectOnce(
+  wc: WebContents,
+  opts: { displayName: string }
+): Promise<ProjectCreateOutcome> {
+  if (wc.isDestroyed()) {
+    return { ok: false, predictedProjectId: null, reason: 'error', detail: '页面已销毁' }
+  }
+  const nameLit = JSON.stringify(opts.displayName)
+
+  const res = (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 12000);
+    const lowerBody = bodyText.toLowerCase();
+
+    const needMfa =
+      lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
+      lowerHref.includes('/signin/challenge/') ||
+      /2-step verification|两步验证|兩步驟驗證|verify it'?s you|验证您的身份/.test(lowerBody);
+    if (needMfa) return { ok: false, predictedProjectId: null, needMfa: true };
+    const needLogin =
+      lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin');
+    if (needLogin) return { ok: false, predictedProjectId: null, needLogin: true };
+
+    if (
+      /还剩\\s*0\\s*个项目|剩下\\s*0\\s*個專案|0 projects remaining|exceeded your project quota|project quota.*exceeded|达到项目配额上限/.test(
+        lowerBody
+      )
+    ) {
+      return {
+        ok: false,
+        predictedProjectId: null,
+        quotaExceeded: true,
+        reason: 'quota',
+        detail: '当前 Google Cloud 账号新建项目配额已达上限'
+      };
+    }
+
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+
+    const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
+    const nameInput =
+      inputs.find((el) => {
+        const lbl = (
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('formcontrolname') || '') +
+          ' ' +
+          (el.id || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '')
+        ).toLowerCase();
+        return /project.?name|项目名称|專案名稱|name/.test(lbl);
+      }) || inputs[0];
+
+    if (!nameInput) {
+      return { ok: false, predictedProjectId: null, reason: 'not_found', detail: '未找到新建项目名称输入框' };
+    }
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    nameInput.focus();
+    if (setter) setter.call(nameInput, ${nameLit});
+    else nameInput.value = ${nameLit};
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+    nameInput.blur();
+    await wait(900);
+
+    // 尝试提取 Google 自动生成的全局唯一项目 ID（如 "项目 ID：vertex-pool-1-481203" 或 "Project ID: ..."）
+    let predictedProjectId = null;
+    const freshText = document.body?.innerText || '';
+    const m = freshText.match(/(?:项目\\s*ID|專案\\s*ID|Project\\s*ID)[:：\\s]+([a-z][a-z0-9-]{4,29}[a-z0-9])/i);
+    if (m && m[1]) {
+      predictedProjectId = m[1].trim().toLowerCase();
+    }
+
+    // 检查是否存在结算账号下拉框且当前处于「无结算账号」，若有则选中首个可用结算账号
+    const billingTrigger = [...document.querySelectorAll('mat-select, [role="combobox"], button')].find((el) => {
+      if (!visible(el)) return false;
+      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+      return /无结算账号|無帳單帳戶|no billing account/.test(txt);
+    });
+    if (billingTrigger) {
+      billingTrigger.click();
+      await wait(450);
+      const billingOpt = [...document.querySelectorAll('[role="option"], mat-option')].find((el) => {
+        if (!visible(el)) return false;
+        const txt = (el.textContent || '').trim().toLowerCase();
+        return txt.length > 0 && !/无结算账号|無帳單帳戶|no billing account/.test(txt);
+      });
+      if (billingOpt) {
+        billingOpt.click();
+        await wait(400);
+      }
+    }
+
+    // 查找唯一「创建 / Create」按钮并点击一次
+    const createBtns = [...document.querySelectorAll('button')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /^(创建|建立|create)$/i.test(txt);
+    });
+    if (createBtns.length === 0) {
+      return { ok: false, predictedProjectId, reason: 'not_found', detail: '未找到新建项目「创建」按钮' };
+    }
+    if (createBtns.length > 1) {
+      return { ok: false, predictedProjectId, reason: 'ambiguous', detail: '新建项目页匹配到多个「创建」按钮' };
+    }
+    const btn = createBtns[0];
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, predictedProjectId, reason: 'disabled', detail: '新建项目「创建」按钮当前不可点击' };
+    }
+
+    btn.click();
+    return { ok: true, predictedProjectId };
+  })()`)) as ProjectCreateOutcome
+
+  if (res.predictedProjectId && !isValidProjectId(res.predictedProjectId)) {
+    res.predictedProjectId = null
+  }
+  return res
+}
+
+/** 全自动批处理 Step C：在 /billing/linkedaccount?project=<pid> 为未关联结算的项目自动绑定活跃结算账号 */
+export async function linkProjectBillingOnce(wc: WebContents): Promise<BillingLinkOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '页面已销毁' }
+
+  return (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const href = location.href || '';
+    const lowerHref = href.toLowerCase();
+    const bodyText = (document.body?.innerText || '').slice(0, 12000);
+    const lowerBody = bodyText.toLowerCase();
+
+    if (lowerHref.includes('/signin/challenge/') || /2-step verification|两步验证/.test(lowerBody)) {
+      return { ok: false, needMfa: true };
+    }
+    if (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin')) {
+      return { ok: false, needLogin: true };
+    }
+
+    if (
+      /已关联到结算账号|已連結至帳單帳戶|linked to billing account|转至关联的结算账号|go to linked billing account|此项目已关联到结算账号|管理结算账号|结算账号概览/.test(
+        lowerBody
+      ) &&
+      !/没有关联的结算账号|未关联结算账号|no billing account|has no billing account|此项目未关联/.test(
+        lowerBody
+      )
+    ) {
+      return { ok: true, alreadyLinked: true };
+    }
+
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+
+    const linkBtn = [...document.querySelectorAll('button, a, [role="button"]')].find((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /关联结算账号|連結帳單帳戶|link a billing account|启用结算|啟用帳單|enable billing/i.test(txt);
+    });
+
+    if (!linkBtn) {
+      return { ok: false, reason: 'not_found', detail: '未找到「关联结算账号」按钮' };
+    }
+    linkBtn.click();
+    await wait(1100);
+
+    const dialogEl =
+      document.querySelector('[role="dialog"], mat-dialog-container, .cfc-dialog-container') ||
+      document.body;
+    const findSetBtn = () =>
+      [...dialogEl.querySelectorAll('button, [role="button"]')].find((el) => {
+        if (!visible(el)) return false;
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return /设置账号|設定帳戶|set account|关联|确认|confirm/i.test(txt);
+      });
+
+    let setBtn = findSetBtn();
+    if (!setBtn) {
+      return { ok: false, reason: 'no_billing_account', detail: '未找到「设置账号」确认按钮（可能无可用活跃结算账号）' };
+    }
+
+    // 若「设置账号」默认禁用，先打开弹窗内的「结算账号」下拉框并选中第一个可用结算账号
+    if (setBtn.disabled || setBtn.getAttribute('aria-disabled') === 'true') {
+      const dropdown = [
+        ...dialogEl.querySelectorAll(
+          'cfc-select, mat-select, [role="combobox"], [role="listbox"], .mat-mdc-select-trigger, button[aria-haspopup="listbox"], button[aria-haspopup="menu"]'
+        )
+      ].find((el) => {
+        if (!visible(el) || el === setBtn) return false;
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return !/^(取消|cancel|设置账号|set account)$/i.test(txt);
+      });
+      if (dropdown) {
+        dropdown.click();
+        await wait(800);
+        const overlay = document.querySelector('.cdk-overlay-container') || document;
+        const opts = [...overlay.querySelectorAll('mat-option, [role="option"], [role="menuitem"]')].filter(
+          (el) => {
+            if (!visible(el)) return false;
+            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+            return txt.length > 0 && !/无结算账号|no billing account|创建结算账号|create billing/i.test(txt);
+          }
+        );
+        if (opts.length > 0) {
+          opts[0].click();
+          await wait(700);
+          setBtn = findSetBtn();
+        }
+      }
+    }
+
+    if (!setBtn || setBtn.disabled || setBtn.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, reason: 'disabled', detail: '「设置账号」按钮当前为禁用态（未能选中可用结算账号）' };
+    }
+    setBtn.click();
+    await wait(2800);
+    const postText = (document.body?.innerText || '').slice(0, 8000);
+    const postLower = postText.toLowerCase();
+    if (
+      /无法启用结算功能|启用了结算功能的项目已达数量上限|無法啟用帳單功能|billing quota|quota.*billing|maximum number of projects.*billing|limit.*projects.*billing/i.test(
+        postLower
+      )
+    ) {
+      return {
+        ok: false,
+        quotaExceeded: true,
+        reason: 'quota_exceeded',
+        detail: '当前 Google 结算账号可关联的项目数量已达上限（需在 Google 控制台申请提高结算配额，或复用已绑定结算的项目）'
+      };
+    }
+    return { ok: true, alreadyLinked: false };
+  })()`)) as BillingLinkOutcome
+}

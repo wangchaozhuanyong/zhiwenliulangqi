@@ -9,6 +9,7 @@ import NavRail from './layout/NavRail'
 import WorkbenchSidebar from './workbench/WorkbenchSidebar'
 import GoogleQuickBar from './workbench/GoogleQuickBar'
 import VtApiTaskBar from './workbench/VtApiTaskBar'
+import VtSaTaskBar from './workbench/VtSaTaskBar'
 import KillSwitchOverlay from './workbench/KillSwitchOverlay'
 import ProxyPoolView from './proxy-pool/ProxyPoolView'
 import ProxyPickerModal from './proxy-pool/ProxyPickerModal'
@@ -30,6 +31,7 @@ export default function CloudDockShell(): React.JSX.Element {
 
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const htmlFullscreen = useBrowserStore((s) => s.htmlFullscreen)
+  const browserSessionId = useBrowserStore((s) => s.sessionId)
   const activeSession = useSessionsStore((s) => s.sessions.find((x) => x.id === s.activeId) ?? null)
 
   const activeView = useCloudDockStore((s) => s.activeView)
@@ -73,16 +75,6 @@ export default function CloudDockShell(): React.JSX.Element {
     document.body.classList.add('col-resizing')
   }
 
-  if (htmlFullscreen) {
-    return (
-      <div className="cd-root" data-cd-theme={resolvedTheme}>
-        <div className="cd-browser-host">
-          <BrowserFrame />
-        </div>
-      </div>
-    )
-  }
-
   const activeMeta = activeSession ? accountMeta[activeSession.id] : undefined
   const activeProxy = activeMeta?.proxyId
     ? (proxies.find((p) => p.id === activeMeta.proxyId) ?? null)
@@ -96,6 +88,26 @@ export default function CloudDockShell(): React.JSX.Element {
 
   const anyModalBlocking = overlayModalOpen || proxyPickerSessionId !== null
   const showNativeBrowser = activeView === 'workbench' && !anyModalBlocking && !killSwitchTriggered
+
+  // 兜底同步主进程原生浏览层收起态：当硬熔断页、全局弹窗或非工作台页激活时，即使
+  // BrowserFrame 从未挂载或跨会话保持未挂载，也必须显式通知主进程保持收起，防止原生
+  // WebContentsView 盖住硬熔断卡片或选择代理 IP 弹窗导致界面卡死。
+  useEffect(() => {
+    if (htmlFullscreen || showNativeBrowser) return
+    window.api.browser
+      .setBounds({ container: { x: 0, y: 0, width: 0, height: 0 }, panes: [] })
+      .catch(() => {})
+  }, [htmlFullscreen, showNativeBrowser, activeSession?.id, browserSessionId])
+
+  if (htmlFullscreen) {
+    return (
+      <div className="cd-root" data-cd-theme={resolvedTheme}>
+        <div className="cd-browser-host">
+          <BrowserFrame />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="cd-root" data-cd-theme={resolvedTheme}>
@@ -118,6 +130,7 @@ export default function CloudDockShell(): React.JSX.Element {
               <section className="cd-browser-col">
                 <GoogleQuickBar />
                 <VtApiTaskBar />
+                <VtSaTaskBar />
                 <div className="cd-browser-host">
                   {showNativeBrowser ? (
                     <BrowserFrame />

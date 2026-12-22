@@ -778,6 +778,7 @@ export function createProxyBridgeService(deps: {
     killSwitchEnabled: boolean
   }
   onSessionApplied?: (sessionId: string) => void
+  onSessionReadyToConnect?: (sessionId: string) => void
 }): ProxyBridgeService {
   const servers = new Map<string, { server: http.Server; port: number }>()
 
@@ -957,6 +958,13 @@ export function createProxyBridgeService(deps: {
           const targetSession = session.fromPartition(partitionFor(id))
           await targetSession.setProxy({ mode: 'system' })
           await targetSession.closeAllConnections()
+        }
+        const { proxy, killSwitchEnabled } = deps.resolveUpstream(id)
+        const canConnect = Boolean(
+          (proxy && proxy.enabled && proxy.status !== 'offline') || !killSwitchEnabled
+        )
+        if (canConnect) {
+          deps.onSessionReadyToConnect?.(id)
         }
       } catch (error) {
         console.warn(`[clouddock:proxy-bridge] 刷新会话 ${id} 代理路由失败:`, error)

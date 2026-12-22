@@ -193,6 +193,8 @@ export interface SessionBrowserRegistry extends TabManager {
    * 后该缓存即「关闭发起时刻的完整归并集」，克隆元数据复制取此值不重读盘
    */
   getRestoreSet(id: string): RestoreSet | undefined
+  /** 代理恢复或直连放行后，仅重载该会话内处于加载失败态（如硬熔断拦截 ERR_TUNNEL_CONNECTION_FAILED）的标签页 */
+  reloadFailedTabs(sessionId: string): number
   /**
    * sender 作用域解析（15 条命令通道的统一入口守卫，ipc 装配用）：主窗口来源 →
    * 激活会话的 'main' 作用域；独立窗口来源 → windows.ts 登记的绑定会话的该窗口作用域；
@@ -344,6 +346,12 @@ export function createSessionBrowserRegistry(deps: {
    * 容器的坐标系各 manager 自持（广播按形状过滤，见 setBounds），不做全局缓存
    */
   let globalBounds: SetBoundsPayload | null = null
+  /**
+   * 主窗口当前是否处于原生浏览层收起态（弹窗 / 硬熔断拦截页 / 非工作台页）：
+   * 必须跨会话保持该状态——否则在收起期间新建/切换/唤醒会话时，新 manager 会用陈旧的
+   * globalBounds 直接挂出全尺寸 WebContentsView，盖住硬熔断页和代理选择弹窗并锁死交互。
+   */
+  let mainSuspended = false
   /**
    * 会话浏览历史（地址栏补全数据层）：每会话独立文件 userData/history/<id>.json，
    * 模块内自持懒加载/去抖落盘/封笔（对称 cameraPermissions 的注册表内自持先例，
@@ -572,7 +580,7 @@ export function createSessionBrowserRegistry(deps: {
   }
 
   /** 懒创建该会话的 manager（persist:sess-<id>）并接线：快照驱动转发/状态聚合/上报去抖 */
-  function ensureManager(id: string): TabManager {
+  function ensureManager(id: string): TearOffTabManager {
     const existing = managers.get(id)
     if (existing) return existing
     const partition = partitionFor(id)
@@ -589,6 +597,7 @@ export function createSessionBrowserRegistry(deps: {
       sessionId: id,
       partition,
       initialBounds: globalBounds ?? undefined,
+      initialSuspended: mainSuspended,
       getHomepageUrl,
       getFallbackBackground,
       getResolvedTheme,
@@ -760,6 +769,9 @@ export function createSessionBrowserRegistry(deps: {
     // ③ 懒创建（新建的 manager 在 newTab 内已按 initialBounds/缓存矩形即时挂入）并重挂；
     //    懒创建路径 newTab 已自行 emitChange，此处再广播一次同值快照（幂等，覆盖切回既有会话路径）
     const manager = ensureManager(id)
+    if (mainSuspended) {
+      manager.setSuspended(true, WINDOW_ID_MAIN)
+    }
     manager.attachToWindow()
     notifySnapshot()
   }
@@ -1153,14 +1165,32 @@ export function createSessionBrowserRegistry(deps: {
   function setBounds(payload: PanesBoundsPayload, windowId: string = WINDOW_ID_MAIN): void {
     if (windowId === WINDOW_ID_MAIN) {
       const container = payload.container
+      const active = activeManager()
+      if (container.width <= 0 || container.height <= 0) {
+        // 零容器矩形 = 主窗口收起原生浏览层（硬熔断/弹窗/非工作台页）：
+        // 必须记录全局 mainSuspended 并同步置位所有后台 manager，否则切会话或新建会话时
+        // 后台/新建 manager 会以非零 globalBounds 挂出并盖住渲染层 UI。
+        // HTML 全屏切换瞬态例外：沿用 manager 守卫，不置悬挂。
+        if (!active?.hasHtmlFullscreen(WINDOW_ID_MAIN)) {
+          mainSuspended = true
+        }
+        for (const manager of managers.values()) {
+          if (manager === active) {
+            manager.setBounds(payload, WINDOW_ID_MAIN)
+          } else if (mainSuspended) {
+            manager.setSuspended(true, WINDOW_ID_MAIN)
+          }
+        }
+        return
+      }
+      mainSuspended = false
       // 全局缓存最近一次非零**单窗格形态**的主窗容器矩形：新建 manager 的 initialBounds
       // （managers 恒以单叶布局创建，见 ensureManager）。多窗格容器的 y≈0 坐标系与单
       // 窗格不同（顶栏带在窗格内部），喂给单窗格 manager 会盖住顶栏（2026-12-12
       // 顶栏闪失 bug 实证）；零容器是收起信号（弹层悬挂），不进缓存
-      if (container.width > 0 && container.height > 0 && payload.panes.length === 1) {
+      if (payload.panes.length === 1) {
         globalBounds = container
       }
-      const active = activeManager()
       const reportLeafCount = payload.panes.length
       for (const manager of managers.values()) {
         if (manager === active) {
@@ -1169,12 +1199,13 @@ export function createSessionBrowserRegistry(deps: {
         }
         // 形状过滤（2026-12-12 顶栏闪失 bug）：非激活 manager 只接受与自己布局叶数
         // 一致的容器透传——单/多窗格容器的坐标系不同（多窗格含顶栏带），跨形状透传
-        // 会让切回重挂的折算把窗格矩形算错。形状不符时保持自身缓存（陈旧尺寸但形状
-        // 正确），切回由渲染层会话切换重报（SplitView/useBrowserBounds 的 sessionId
-        // 依赖）即时纠正
+        // 会让切回重挂的折算把窗格矩形算错。形状不符时只解除悬挂、保持自身容器缓存
+        // （切回由渲染层会话切换重报即时纠正）
         const inactiveLeafCount = leavesInOrder(manager.getSnapshot(WINDOW_ID_MAIN).layout).length
         if (reportLeafCount > 0 && reportLeafCount === inactiveLeafCount) {
           manager.setContainerOnly(container, WINDOW_ID_MAIN)
+        } else {
+          manager.setSuspended(false, WINDOW_ID_MAIN)
         }
       }
       return
@@ -1468,6 +1499,10 @@ export function createSessionBrowserRegistry(deps: {
     return persistence.getRestore(id)
   }
 
+  function reloadFailedTabs(sessionId: string): number {
+    return managers.get(sessionId)?.reloadFailedTabs() ?? 0
+  }
+
   function resolveSenderScope(sender: WebContents): SenderWindowScope {
     const win = BrowserWindow.fromWebContents(sender)
     if (!win || win.isDestroyed()) throw new Error(t('errors.unknownCommandSource'))
@@ -1551,6 +1586,7 @@ export function createSessionBrowserRegistry(deps: {
     mergeWindowToMain,
     getActiveSessionId,
     getRestoreSet,
+    reloadFailedTabs,
     resolveSenderScope,
     onIndependentWindowReady,
     onIndependentWindowClosed,

@@ -59,7 +59,7 @@ export function createCloudDockAccountsModule(deps: {
   getMainWindow: () => BrowserWindow | null
   onSessionsChanged?: (snapshot: SessionsSnapshot) => void
   onPinChanged?: () => void
-  onDirectBypassChanged?: (sessionId: string) => void
+  onDirectBypassChanged?: (sessionId: string) => Promise<void> | void
 }): CloudDockAccountsModule {
   function pushMetaChanged(metaMap: Record<string, AccountMeta>): void {
     const win = deps.getMainWindow()
@@ -117,11 +117,11 @@ export function createCloudDockAccountsModule(deps: {
       entry.updatedAt = Date.now()
       return { item: { ...entry }, all: { ...db.accountMeta } }
     })
+    if (typeof payload.allowDirectBypass === 'boolean') {
+      await deps.onDirectBypassChanged?.(payload.sessionId)
+    }
     pushMetaChanged(all)
     if (typeof payload.pinned === 'boolean') deps.onPinChanged?.()
-    if (typeof payload.allowDirectBypass === 'boolean') {
-      deps.onDirectBypassChanged?.(payload.sessionId)
-    }
     return item
   }
 

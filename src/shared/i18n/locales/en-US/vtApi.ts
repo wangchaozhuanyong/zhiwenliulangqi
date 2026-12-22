@@ -9,6 +9,8 @@ export const vtApi: Dictionary['vtApi'] = {
     check_readiness: 'Check readiness',
     handle_policy: 'Org policy',
     create_key: 'Create & verify',
+    check_sa_permission: 'Check SA role',
+    verify_call: 'Test Carbon',
     deliver: 'Deliver key'
   },
   status: {
@@ -19,9 +21,13 @@ export const vtApi: Dictionary['vtApi'] = {
     handling_policy: 'Checking API key creation org policy…',
     creating_key: 'Clicking Create API key once…',
     verifying_readback: 'Reading back created credential & restrictions…',
+    checking_sa_permission: 'Checking bound service account predict permission…',
+    granting_sa_role: 'Granting roles/aiplatform.user on the current project…',
+    testing_call: 'Testing original key on global / gemini-4-carbon…',
     paused: 'Paused — waiting for manual action',
     created: 'Created',
     created_syncing: 'Created (syncing)',
+    verified_call: 'Verified',
     verified_manual: 'Verified',
     cancelled: 'Stopped',
     failed: 'Failed'
@@ -52,7 +58,15 @@ export const vtApi: Dictionary['vtApi'] = {
     ambiguous_control:
       'Multiple matching controls found; paused to prevent clicking the wrong action.',
     write_unconfirmed_retryable:
-      'Create request timed out or disconnected, and readback confirmed no new key was created. You may click Retry Create.'
+      'Create request timed out or disconnected, and readback confirmed no new key was created. You may click Retry Create.',
+    sa_binding_not_found:
+      'Key created, but the bound service account could not be read from Key Details. Verify Key Details loaded on the right, then click Resume (reuses the original key).',
+    sa_permission_missing:
+      'Key created, but its bound service account lacks Vertex predict permission (aiplatform.endpoints.predict). Grant roles/aiplatform.user on this project, then click Resume to test the original key.',
+    sa_iam_admin_required:
+      'Key created, but its bound service account lacks Vertex predict permission (aiplatform.endpoints.predict), and the current account cannot edit project IAM. Ask an admin to grant roles/aiplatform.user, then click Resume (reuses the original key).',
+    call_test_failed:
+      'Key created, but testing gemini-4-carbon in global with the original key did not return HTTP 200 with text yet. Reusing the original key; click Resume or Re-verify to retest.'
   },
   dialogs: {
     enableApiTitle: 'Confirm Vertex AI API Enablement',
@@ -77,7 +91,16 @@ export const vtApi: Dictionary['vtApi'] = {
     policyExistingLabel: 'Verified existing allowedServices',
     policyExistingEmpty: '(empty list)',
     policyAppendLabel: 'Service to append',
-    policyConfirmBtn: 'Confirm Policy Change'
+    policyConfirmBtn: 'Confirm Policy Change',
+    saRoleSheetTitle: 'Key Created — Bound Service Account Lacks Vertex Permission',
+    saRoleSheetDesc:
+      'The bound service account read from Key Details lacks aiplatform.endpoints.predict on this project. Confirm to grant roles/aiplatform.user on this project only, then test gemini-4-carbon with the original key.',
+    saRoleProjectLabel: 'Target Project ID',
+    saRoleAccountLabel: 'Bound Service Account Email',
+    saRoleMissingPermLabel: 'Missing Permission & Diagnostic',
+    saRoleGrantLabel: 'Role to Grant on Current Project',
+    saRoleGrantValue: 'roles/aiplatform.user (Vertex AI User · Project-Scoped)',
+    saRoleConfirmBtn: 'Confirm & Grant roles/aiplatform.user'
   },
   actions: {
     resume: 'Resume',

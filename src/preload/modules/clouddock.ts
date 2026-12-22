@@ -8,6 +8,7 @@ import {
   PROXY_POOL_CHANNELS,
   TWO_FA_CHANNELS,
   VT_API_CHANNELS,
+  VT_SA_CHANNELS,
   type AccountMeta,
   type AddressCountryOption,
   type AddressProfileData,
@@ -65,7 +66,15 @@ import {
   type VtApiActionResult,
   type VtApiCredentialRecord,
   type VtApiRecordManualTestPayload,
-  type VtApiTaskState
+  type VtApiTaskState,
+  type VtSaActionResult,
+  type VtSaCredentialRecord,
+  type VtSaOpenConsolePayload,
+  type VtSaOpenOutputDirPayload,
+  type VtSaRevealFilePayload,
+  type VtSaStartAutoBatchPayload,
+  type VtSaTaskState,
+  type VtSaTestCallPayload
 } from '../../shared/modules'
 
 export interface CloudDockPreloadApi {
@@ -159,6 +168,24 @@ export interface CloudDockPreloadApi {
     onStateChanged: (callback: (state: VtApiTaskState | null) => void) => () => void
     onRecordsChanged: (
       callback: (records: Record<string, VtApiCredentialRecord>) => void
+    ) => () => void
+  }
+  vtSa: {
+    getState: () => Promise<VtSaTaskState | null>
+    listRecords: () => Promise<Record<string, VtSaCredentialRecord[]>>
+    start: (sessionId: string) => Promise<VtSaActionResult>
+    startAutoBatch: (payload: VtSaStartAutoBatchPayload) => Promise<VtSaActionResult>
+    resume: (taskId: string) => Promise<VtSaActionResult>
+    recheckReadback: (taskId: string) => Promise<VtSaActionResult>
+    cancel: (taskId: string) => Promise<VtSaActionResult>
+    dismiss: () => Promise<VtSaActionResult>
+    revealInFinder: (payload: VtSaRevealFilePayload) => Promise<VtSaActionResult>
+    openOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
+    openKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
+    testCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+    onStateChanged: (callback: (state: VtSaTaskState | null) => void) => () => void
+    onRecordsChanged: (
+      callback: (records: Record<string, VtSaCredentialRecord[]>) => void
     ) => () => void
   }
   twoFa: {
@@ -351,6 +378,37 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(VT_API_CHANNELS.recordsChanged, listener)
         return () => ipcRenderer.removeListener(VT_API_CHANNELS.recordsChanged, listener)
+      }
+    },
+    vtSa: {
+      getState: () => ipcRenderer.invoke(VT_SA_CHANNELS.getState),
+      listRecords: () => ipcRenderer.invoke(VT_SA_CHANNELS.listRecords),
+      start: (sessionId) => ipcRenderer.invoke(VT_SA_CHANNELS.start, sessionId),
+      startAutoBatch: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.startAutoBatch, payload),
+      resume: (taskId) => ipcRenderer.invoke(VT_SA_CHANNELS.resume, taskId),
+      recheckReadback: (taskId) => ipcRenderer.invoke(VT_SA_CHANNELS.recheckReadback, taskId),
+      cancel: (taskId) => ipcRenderer.invoke(VT_SA_CHANNELS.cancel, taskId),
+      dismiss: () => ipcRenderer.invoke(VT_SA_CHANNELS.dismiss),
+      revealInFinder: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.revealInFinder, payload),
+      openOutputDir: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openOutputDir, payload),
+      openKeysConsole: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openKeysConsole, payload),
+      testCall: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.testCall, payload),
+      onStateChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, state: VtSaTaskState | null): void => {
+          callback(state)
+        }
+        ipcRenderer.on(VT_SA_CHANNELS.stateChanged, listener)
+        return () => ipcRenderer.removeListener(VT_SA_CHANNELS.stateChanged, listener)
+      },
+      onRecordsChanged: (callback) => {
+        const listener = (
+          _event: IpcRendererEvent,
+          records: Record<string, VtSaCredentialRecord[]>
+        ): void => {
+          callback(records)
+        }
+        ipcRenderer.on(VT_SA_CHANNELS.recordsChanged, listener)
+        return () => ipcRenderer.removeListener(VT_SA_CHANNELS.recordsChanged, listener)
       }
     },
     twoFa: {

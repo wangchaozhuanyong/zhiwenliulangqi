@@ -49,6 +49,7 @@ function createEmptyBillingSnapshot(sessionId: string): BillingSnapshot {
     gcpTrialRemaining: null,
     gcpTrialDaysLeft: null,
     gcpBillingStatus: null,
+    gcpBillingAccountId: null,
     gcpCollectedAt: null,
     aisRawText: null,
     aisRawAmount: null,
@@ -256,6 +257,13 @@ export function createBillingLedgerModule(deps: {
 
       const detectedCur = (extracted.currency || '').trim().toUpperCase()
       snap.lastError = null
+
+      if (
+        extracted.billingAccountId &&
+        /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/i.test(extracted.billingAccountId.trim())
+      ) {
+        snap.gcpBillingAccountId = extracted.billingAccountId.trim().toUpperCase()
+      }
 
       if (extracted.platform === 'gcp_vt') {
         const gcpCur = detectedCur || resolveGcpCurrency(snap)

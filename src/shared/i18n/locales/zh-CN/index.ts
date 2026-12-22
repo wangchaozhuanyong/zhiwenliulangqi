@@ -12,6 +12,7 @@ import { settings } from './settings'
 import { chromeImport } from './chromeImport'
 import { capture } from './capture'
 import { vtApi } from './vtApi'
+import { vtSa } from './vtSa'
 
 export const zhCN = {
   common,
@@ -25,5 +26,6 @@ export const zhCN = {
   capture,
   updates,
   storePage,
-  vtApi
+  vtApi,
+  vtSa
 }

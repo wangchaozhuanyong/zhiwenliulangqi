@@ -30,7 +30,9 @@ status: implemented
 3. **检查可用性。** 核实页面处于登录状态、角色允许访问该项目、`aiplatform.googleapis.com` 已启用。未启用时，把启用动作列入项目信息确认。登录过期、需要二次验证、项目不可访问或结算受限时暂停，并把页面留在需要处理的位置。
 4. **处理策略。** 打开项目的 Gemini 平台 API 密钥页。创建按钮可用就进入第 5 步。若因 `iam.managed.disableServiceAccountApiKeyCreation` 拦截且当前身份有策略编辑权限，显示本次变更摘要并在用户确认后提交。变更只绑定所选项目，规则保持强制执行，在能确认的现有 `allowedServices` 上追加 `aiplatform.googleapis.com`。发现复杂继承、条件规则或权限不足时暂停，由管理员处理后点「继续」，脚本重新读取有效策略。提交后等控制台确认生效再继续。
 5. **创建并回读。** 在项目的 Google 官方密钥页点击一次「创建 API 密钥」。如果请求超时或连接断开，先在原项目回查新凭证或创建结果，能确认未创建才允许用户重试。验证原项目、凭证名称或资源 ID、限制为 Gemini 平台 API，全部匹配才显示「已创建」。如果仅能确认创建后尚在同步，保留具体状态。
-6. **交付。** 工作台显示项目 ID、密钥名称、创建时间和「打开 Google 密钥详情」。在对应右侧标签展示 Google 原生密钥详情，由用户使用 Google 的复制按钮。自有界面只显示名称或脱敏标识。首版状态区分「已创建」与「已测通」，联通验收通过人工单测记录。
+6. **核对绑定服务账号调用权限并确认补授。** 创建后从 Key 详情读取实际绑定的服务账号邮箱（如 `vertex-express@<project>.iam.gserviceaccount.com`），核对它在当前项目是否具备 `aiplatform.endpoints.predict`（同时结合项目 IAM 角色核验与原 API Key 单次 `global / gemini-4-carbon` 探针识别 `403 aiplatform.endpoints.predict`）。缺权限时在工作台显示「Key 已创建，绑定服务账号缺少 Vertex 调用权限」并列出项目 ID 和服务账号邮箱：当前登录账号有权授权则经原生确认 Sheet 后在当前项目单次补授 `roles/aiplatform.user`；无权授权则暂停（`sa_iam_admin_required`），待管理员处理后点「继续」沿用原 Key 续跑。
+7. **等待权限生效并用原 Key 单测 `gemini-4-carbon`。** 补授后按梯度等待 IAM 传播，全程沿用同一把原 Key（保持 `x-goog-api-key` 认证，严禁重复创建 Key）在 `global` 单测 `gemini-4-carbon`；只有返回 **HTTP 200 且响应包含非空正文文本** 时才标记「已测通」（`verified_call`），否则保留「已创建」并提示具体分类错误。
+8. **交付。** 工作台显示项目 ID、密钥名称、脱敏标识、绑定服务账号、单测摘要与「打开 Google 密钥详情」。在对应右侧标签展示 Google 原生密钥详情，由用户使用 Google 的复制按钮；自有界面、IPC 与日志严格脱敏（同时覆盖 `AIza...` 与 `AQ....` 格式），原 Key 仅在主进程内存短暂持有供单测，交付/取消/销毁时立刻清空。
 
 此前两个项目实测分别覆盖「现有权限可编辑策略」和「有组织管理员身份，但缺组织策略管理员权限」。第二种进入等待管理员分支。组织级 IAM 的临时授予和撤回由管理员按既有权限流程完成，脚本在用户恢复任务时重新检查项目策略。[Google Cloud 创建密钥及排障](https://docs.cloud.google.com/gemini/platform/models/start/api-keys#troubleshoot-api-key-creation)
 
@@ -55,11 +57,13 @@ status: implemented
 - [x] 工作台入口、执行器及 Google 官方页面联调
 - [x] 在隔离环境完成回归（`MSB_USER_DATA` + `--agent-debug` 双会话隔离 / 重复点击单飞 / 切号暂停恢复 / 取消与收起 / 脱敏与白名单单测）
 - [x] 开发审查及项目文档回写（`npm run typecheck`、`npm run lint`、`npm run build` 全绿）
-- [ ] 真机目标项目实测：用新 Key 单测一次 `gemini-4-carbon`（区域映射 `{"default":"global"}`）并在工作台「记录单测」落盘结果
+- [x] 补齐 Key 绑定服务账号 `aiplatform.endpoints.predict` 权限核验、用户确认补授 `roles/aiplatform.user` / 管理员暂停分支、以及复用原 Key（`x-goog-api-key`）在 `global` 单测 `gemini-4-carbon`（仅 HTTP 200 且有非空文本才标「已测通」）
+- [x] 自动化单测覆盖 403 `aiplatform.endpoints.predict` 识别、补权后沿用原 Key 200+文本测通、空文本/纯 thinking 拒标、`AIza`/`AQ.` 脱敏及 IAM 角色匹配
+- [ ] 真机目标项目实测：选一个绑定服务账号缺少 `aiplatform.endpoints.predict` 的项目完整跑一遍，确认识别 403、提示正确授权对象并在补权后用同一把原 Key 测通
 
 ## 实际实现文件清单
 
 - 共享契约与弹窗类型：`src/shared/modules/vt-api.contract.ts`、`src/shared/modules/clouddock.contract.ts`、`src/shared/sessions.ts`、`src/shared/dialog.ts`
 - 三语国际化：`src/shared/i18n/locales/{zh-CN,zh-TW,en-US}/vtApi.ts` 与 `sessions.ts`
-- 主进程引擎：`src/main/modules/vt-api/{index.ts,session-guard.ts,page-ops.ts,redaction.ts}`、`src/main/sessions.ts`、`src/main/workspacePickerWindow.ts`、`src/main/browser/{manager.ts,registry.ts}`、`src/main/modules/{registry.ts,storage/index.ts}`
+- 主进程引擎：`src/main/modules/vt-api/{index.ts,session-guard.ts,page-ops.ts,call-test.ts,redaction.ts}`、`src/main/sessions.ts`、`src/main/workspacePickerWindow.ts`、`src/main/browser/{manager.ts,registry.ts}`、`src/main/modules/{registry.ts,storage/index.ts}`
 - Preload 与渲染层：`src/preload/modules/clouddock.ts`、`src/renderer/src/modules/store.ts`、`src/renderer/src/modules/workbench/{VtApiTaskBar.tsx,WorkbenchSidebar.tsx}`、`src/renderer/src/modules/CloudDockShell.tsx`、`src/renderer/src/components/{VtApiSheets.tsx,WorkspacePickerWindow.tsx}`

@@ -18,7 +18,7 @@ export function createCloudDockSettingsModule(deps: {
   storage: CloudDockStorage
   getMainWindow: () => BrowserWindow | null
   onLruMaxChanged?: (nextMax: number) => void
-  onKillSwitchChanged?: (enabled: boolean) => void
+  onKillSwitchChanged?: (enabled: boolean) => Promise<void> | void
   onAntiLeakChanged?: () => void
 }): CloudDockSettingsModule {
   function broadcast(settings: CloudDockSettings): void {
@@ -96,12 +96,12 @@ export function createCloudDockSettingsModule(deps: {
       return { ...db.settings }
     })
 
+    if (updated.killSwitchEnabled !== prevKillSwitch) {
+      await deps.onKillSwitchChanged?.(updated.killSwitchEnabled)
+    }
     broadcast(updated)
     if (updated.lruMaxActive !== prevLruMax) {
       deps.onLruMaxChanged?.(updated.lruMaxActive)
-    }
-    if (updated.killSwitchEnabled !== prevKillSwitch) {
-      deps.onKillSwitchChanged?.(updated.killSwitchEnabled)
     }
     if (
       updated.blockWebRtcLeak !== prevWebRtc ||

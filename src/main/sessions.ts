@@ -874,6 +874,18 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
       if (isWorkbenchContext) {
         menu.append(
           new MenuItem({
+            label: t('sessions.sessionRow.menu.runVtSaAuto3'),
+            click: () => dispatch('runVtSaAuto3')
+          })
+        )
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.runVtSaJson'),
+            click: () => dispatch('runVtSaJson')
+          })
+        )
+        menu.append(
+          new MenuItem({
             label: t('sessions.sessionRow.menu.runVtApi'),
             click: () => dispatch('runVtApi')
           })

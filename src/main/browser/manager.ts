@@ -352,6 +352,13 @@ export type TearOffTabManager = TabManager & {
    * 消除「窗口钉在全屏 + 新会话壳层全显」的矛盾（review 20260918125417 中 1）
    */
   hasHtmlFullscreen: (windowId?: string) => boolean
+  /**
+   * 同步设置指定窗口的悬挂态（不触碰窗格/容器布局缓存）：供 registry 跨会话广播主窗
+   * 悬挂/恢复信号，防止切到未曾收到零矩形的新/后台会话时原生视图覆盖硬熔断页或弹窗
+   */
+  setSuspended: (suspended: boolean, windowId?: string) => void
+  /** 仅重载本会话内处于主 frame 加载失败态（tab.loadError !== null）的标签页，返回重载数 */
+  reloadFailedTabs: () => number
 }
 
 export function createTabManager(
@@ -360,6 +367,8 @@ export function createTabManager(
     sessionId: string
     partition: string
     initialBounds?: SetBoundsPayload
+    /** 主窗口创建该会话 manager 时是否正处于弹层/熔断悬挂态（首帧即收起，防新视图盖住弹窗或拦截页） */
+    initialSuspended?: boolean
     /** 当前主页（空串 = 未设置）现取：registry 注入 settings 域同步缓存——newTab 为同步函数，主页须经内存缓存同步可取 */
     getHomepageUrl: () => string
     /** WebContentsView 兜底底色现取（chrome surface 族随亮暗，单源 shared/browser.ts）：registry 注入外观快照派生——newTab 同步函数同上不容 await */
@@ -407,6 +416,7 @@ export function createTabManager(
   // 数个位数，无成本代价）：悬挂期间挂入该窗口的 view 一律按 HIDDEN_RECT 收起，布局
   // 缓存保留最后有效值，该窗口的非零矩形上报即解除悬挂并恢复
   const suspendedByWindow = new Set<string>()
+  if (opts.initialSuspended) suspendedByWindow.add(WINDOW_ID_MAIN)
   // HTML 全屏态按窗口分槽（视频全屏按钮等 Fullscreen API 路径）：windowId → 触发全屏
   // 的 Tab id。Chromium 全屏获批后 Electron 只把宿主窗口置为 OS 全屏，不动 view
   // bounds（壳层也不隐藏）——接管与恢复均在本模块收口：全屏期间视图矩形一律
@@ -1806,11 +1816,31 @@ export function createTabManager(
    */
   function setContainerOnly(rect: SetBoundsPayload, windowId: string = WINDOW_ID_MAIN): void {
     if (rect.width <= 0 || rect.height <= 0) {
-      suspendedByWindow.add(windowId)
+      if (!htmlFullscreenByWindow.has(windowId)) suspendedByWindow.add(windowId)
       return
     }
     suspendedByWindow.delete(windowId)
     containerByWindow.set(windowId, rect)
+  }
+
+  function setSuspended(suspended: boolean, windowId: string = WINDOW_ID_MAIN): void {
+    if (suspended) {
+      if (!htmlFullscreenByWindow.has(windowId)) suspendedByWindow.add(windowId)
+      return
+    }
+    suspendedByWindow.delete(windowId)
+  }
+
+  function reloadFailedTabs(): number {
+    let count = 0
+    for (const tab of tabs.values()) {
+      if (!tab.loadError) continue
+      const wc = tab.view.webContents
+      if (wc.isDestroyed()) continue
+      count += 1
+      wc.reload()
+    }
+    return count
   }
 
   /** 官方面板保留 Dock side 与设备工具栏；兼容宿主只处理原生视图布局。 */
@@ -2397,6 +2427,8 @@ export function createTabManager(
     reorderTabs,
     setBounds,
     setContainerOnly,
+    setSuspended,
+    reloadFailedTabs,
     focusPane,
     applySplitPreset,
     splitPaneAt,

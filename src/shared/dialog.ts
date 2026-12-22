@@ -7,7 +7,12 @@ import type {
   ChromeProfileInfo
 } from './chromeImport'
 import type { SessionProxyConfig } from './sessions'
-import type { VtApiPolicyChangeSummary, VtApiProjectOption } from './modules/vt-api.contract'
+import type {
+  VtApiPolicyChangeSummary,
+  VtApiProjectOption,
+  VtApiSaRoleGrantSummary
+} from './modules/vt-api.contract'
+import type { VtSaPickerChoice, VtSaPickerContextData } from './modules/vt-sa.contract'
 // 设计依据 PRD 4.10 / 4.11：破坏性确认走 showMessageBox（2026-09-18 增量，计划
 // notes/plans/20260918182549-删除会话原生确认框开发计划.md 第 2.4 节）；选择类
 // 「移动到工作区」走主进程模态子窗口（2026-09-21 增量，计划 notes/plans/
@@ -182,6 +187,8 @@ export type WorkspacePickerKind =
   | 'app-update'
   | 'vt-project-select'
   | 'vt-policy-confirm'
+  | 'vt-sa-role-confirm'
+  | 'vt-sa-select'
   | 'workspace-move-single'
   | 'workspace-rename'
   | 'chrome-import-select'
@@ -191,10 +198,13 @@ export type WorkspacePickerKind =
 /**
  * show 通道载荷：只带数据参数——single 必填 sessionId、rename 必填 workspaceId、
  * session-proxy 必填 sessionId（守卫强制；各 kind 禁传彼此的数据参数）。
- * app-update / vt-project-select / vt-policy-confirm 仅由主进程内部直调，不经渲染层 show 通道。
+ * app-update / vt-project-select / vt-policy-confirm / vt-sa-role-confirm / vt-sa-select 仅由主进程内部直调，不经渲染层 show 通道。
  */
 export interface ShowWorkspacePickerPayload {
-  kind: Exclude<WorkspacePickerKind, 'app-update' | 'vt-project-select' | 'vt-policy-confirm'>
+  kind: Exclude<
+    WorkspacePickerKind,
+    'app-update' | 'vt-project-select' | 'vt-policy-confirm' | 'vt-sa-role-confirm' | 'vt-sa-select'
+  >
   /** 单条移动的目标会话 id（workspace-move-single / session-proxy 必填，须过 SESSION_ID_RE） */
   sessionId?: string
   /** 重命名的目标工作区 id（workspace-rename 必填，须过 WORKSPACE_ID_RE；现名由主进程从快照现取，渲染层不传名） */
@@ -225,6 +235,8 @@ export type WorkspacePickerResult =
   | { status: 'update-action'; version: string; action: 'download' | 'install' }
   | { status: 'vt-project-picked'; projectId: string }
   | { status: 'vt-policy-confirmed'; confirmed: true }
+  | { status: 'vt-sa-role-confirmed'; confirmed: true }
+  | { status: 'vt-sa-picked'; choice: VtSaPickerChoice }
   | { status: 'cancelled' }
 
 /** 选项行数据：single 场景含当前归属行（current 标记，sheet 侧禁点） */
@@ -284,6 +296,10 @@ export interface WorkspacePickerContext {
   vtProjects?: VtApiProjectOption[]
   /** vt-policy-confirm：主进程生成的只绑当前项目的组织策略变更摘要 */
   vtPolicySummary?: VtApiPolicyChangeSummary
+  /** vt-sa-role-confirm：主进程生成的绑定服务账号补授 roles/aiplatform.user 确认摘要 */
+  vtSaRoleGrant?: VtApiSaRoleGrantSummary
+  /** vt-sa-select：主进程读取的目标项目服务账号候选列表与新建确认摘要 */
+  vtSaPicker?: VtSaPickerContextData
 }
 
 /**
@@ -300,6 +316,10 @@ export interface WorkspacePickerPickPayload {
   vtProjectId?: string
   /** vt-policy-confirm 必填：true 表示用户明确同意提交组织策略变更 */
   vtPolicyConfirmed?: boolean
+  /** vt-sa-role-confirm 必填：true 表示用户明确同意在当前项目补授 roles/aiplatform.user */
+  vtSaRoleConfirmed?: boolean
+  /** vt-sa-select 必填：用户选择已有服务账号或确认新建服务账号 */
+  vtSaChoice?: VtSaPickerChoice
   requestId: string
   /** 选择场景必填：点选的目标工作区 id（null = 移出未分组）；重命名场景禁传（目标已由 pending 上下文持有） */
   workspaceId?: string | null
@@ -424,8 +444,15 @@ export function pickerWindowHeight(
   copy: PickerSheetCopy = {}
 ): number {
   if (context.kind === 'app-update') return UPDATE_DETAILS_HEIGHT
-  if (context.kind === 'vt-project-select' || context.kind === 'vt-policy-confirm') {
+  if (
+    context.kind === 'vt-project-select' ||
+    context.kind === 'vt-policy-confirm' ||
+    context.kind === 'vt-sa-role-confirm'
+  ) {
     return VT_SHEET_HEIGHT
+  }
+  if (context.kind === 'vt-sa-select') {
+    return 496
   }
   if (context.kind === 'workspace-move-single') {
     return SHEET_PROMPT_BASE + SHEET_MOVE_ATTACH_GAP + SHEET_CONTROL_HEIGHT

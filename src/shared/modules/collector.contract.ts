@@ -7,6 +7,8 @@ export interface CollectorConfig {
   jitterMinSec: number
   jitterMaxSec: number
   saveBandwidth: boolean
+  /** 极速 1 页仅采余额模式：缓存结算账号 ID，每轮只打开 /payment 1 页同步读取 GCP + 内嵌 AI Studio 余额，跳过 /credits 与 aistudio.google.com/spend */
+  fastPaymentOnly?: boolean
   stopOnAuthChallenge: boolean
   collectGcpVt: boolean
   collectAiStudio: boolean
@@ -23,6 +25,7 @@ export const DEFAULT_COLLECTOR_CONFIG: CollectorConfig = {
   jitterMinSec: 15,
   jitterMaxSec: 45,
   saveBandwidth: true,
+  fastPaymentOnly: true,
   stopOnAuthChallenge: true,
   collectGcpVt: true,
   collectAiStudio: true,
@@ -60,6 +63,7 @@ export interface CollectorRunState {
   skippedProxyCount: number
   failedCount: number
   activeAccountNames: string[]
+  activeSessionIds?: string[]
   recentLogs: CollectorLogEntry[]
   flaggedAccounts: CollectorFlaggedItem[]
 }

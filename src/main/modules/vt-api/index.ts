@@ -7,50 +7,65 @@
 // 5. 只读阶段有限重试，写入动作严禁自动重试；创建前抓取基线，超时/断连/取消后先回读防重复建 Key；
 // 6. 密钥明文严格停留在 Google 原生页面，IPC/日志/状态/持久化均强制脱敏且不碰密钥正文。
 
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain, session } from 'electron'
 import { randomBytes } from 'node:crypto'
 import {
   VT_API_CHANNELS,
   VT_API_CONSTRAINT_NAME,
   VT_API_DEFAULT_REGION_MAP,
   VT_API_DEFAULT_TEST_MODEL,
+  VT_API_DEFAULT_TEST_REGION,
+  VT_API_RECOMMENDED_SA_ROLE,
+  VT_API_REQUIRED_PREDICT_PERMISSION,
   VT_API_TARGET_SERVICE,
   type VtApiActionResult,
+  type VtApiCallTestRecord,
   type VtApiCredentialRecord,
   type VtApiPauseReason,
   type VtApiPolicyChangeSummary,
   type VtApiRecordManualTestPayload,
+  type VtApiSaPermissionCheck,
+  type VtApiSaRoleGrantSummary,
   type VtApiStepId,
   type VtApiTaskState,
   type VtApiTaskStatus
 } from '../../../shared/modules'
 import { SESSION_ID_RE } from '../../../shared/sessions'
 import type { ResolvedTheme } from '../../../shared/appearance'
-import type { SessionBrowserRegistry } from '../../browser/registry'
+import { partitionFor, type SessionBrowserRegistry } from '../../browser/registry'
 import { t } from '../../i18n'
 import {
   showVtPolicyConfirmSheet,
-  showVtProjectPickerSheet
+  showVtProjectPickerSheet,
+  showVtSaRoleConfirmSheet
 } from '../../workspacePickerWindow'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
+import { runVertexApiKeyCarbonTest } from './call-test'
 import {
   applyOrgPolicyServiceAppendOnce,
   clickCreateApiKeyOnce,
   clickEnableVertexApiOnce,
+  findKeyDetailOnCredentialsPage,
+  grantProjectIamRoleOnce,
+  inspectApiKeyDetailPage,
   inspectGeminiApiKeysPage,
   inspectOrgPolicyPage,
+  inspectProjectIamPage,
   inspectProjectsOnConsole,
   inspectVertexApiLibrary,
   openNativeKeyDetailOnPage,
   openProjectSwitcherReadOnly,
+  readEphemeralApiKeyFromPage,
   type ApiKeyRowMetadata
 } from './page-ops'
 import {
   extractProjectIdFromUrl,
   isOfficialGoogleConsoleUrl,
   isValidProjectId,
+  isValidServiceAccountEmail,
+  maskApiKeyValue,
   redactSensitiveText,
   sanitizeCredentialRecord,
   VT_OFFICIAL_URLS
@@ -58,7 +73,7 @@ import {
 import { assertMainWindowSender, VtApiSessionGuard } from './session-guard'
 
 const READ_RETRY_LIMIT = 2
-const MAX_TIMELINE_ITEMS = 40
+const MAX_TIMELINE_ITEMS = 50
 
 function isActiveStatus(status: VtApiTaskStatus): boolean {
   return (
@@ -67,7 +82,10 @@ function isActiveStatus(status: VtApiTaskStatus): boolean {
     status === 'checking_readiness' ||
     status === 'handling_policy' ||
     status === 'creating_key' ||
-    status === 'verifying_readback'
+    status === 'verifying_readback' ||
+    status === 'checking_sa_permission' ||
+    status === 'granting_sa_role' ||
+    status === 'testing_call'
   )
 }
 
@@ -115,14 +133,34 @@ export function createVtApiModule(deps: {
   let currentTask: VtApiTaskState | null = null
   let runAbort: AbortController | null = null
   let baselineKeys: ApiKeyRowMetadata[] = []
+  /**
+   * 仅存于主进程内存闭包的原 Key 字符串，用于 Step 3 原 Key 单测 global / gemini-4-carbon：
+   * 绝不写入 currentTask、IPC、日志、时间线或数据库，在完成/停止/收起/销毁时立即清零。
+   */
+  let ephemeralApiKey: string | null = null
+  let keyDetailsVerified = false
+  let saRoleJustGranted = false
   let runningLoop = false
   let pendingCancelAfterWrite = false
+
+  function clearEphemeralSecret(): void {
+    ephemeralApiKey = null
+  }
 
   function cloneState(s: VtApiTaskState | null): VtApiTaskState | null {
     if (!s) return null
     return {
       ...s,
-      credential: s.credential ? { ...s.credential } : null,
+      saPermissionCheck: s.saPermissionCheck
+        ? { ...s.saPermissionCheck, detectedRoles: [...s.saPermissionCheck.detectedRoles] }
+        : null,
+      credential: s.credential
+        ? {
+            ...s.credential,
+            ...(s.credential.callTest ? { callTest: { ...s.credential.callTest } } : {}),
+            ...(s.credential.manualTest ? { manualTest: { ...s.credential.manualTest } } : {})
+          }
+        : null,
       timeline: s.timeline.map((item) => ({ ...item }))
     }
   }
@@ -180,6 +218,7 @@ export function createVtApiModule(deps: {
     if (
       currentTask.status === 'paused' ||
       currentTask.status === 'created' ||
+      currentTask.status === 'verified_call' ||
       currentTask.status === 'verified_manual' ||
       currentTask.status === 'cancelled'
     ) {
@@ -783,6 +822,15 @@ export function createVtApiModule(deps: {
         pauseTask(ready.reason, ready.detail, { canReverify: true })
         return false
       }
+      // 若控制台创建完成后自动弹出密钥结果框，先在主进程内存短暂抓取原 Key（不落盘、不发 IPC）
+      if (!ephemeralApiKey) {
+        const grabbed = await readEphemeralApiKeyFromPage(ready.wc, {
+          allowClickShowKey: false
+        })
+        if (grabbed.ok && grabbed.key) {
+          ephemeralApiKey = grabbed.key
+        }
+      }
       const snap = await inspectGeminiApiKeysPage(ready.wc)
       latestDiff = snap.keys.filter((row) => !baseSet.has(keyFingerprint(row)))
       if (latestDiff.length > 0 && !latestDiff[0].isSyncing) {
@@ -802,6 +850,7 @@ export function createVtApiModule(deps: {
     if (latestDiff.length === 0) {
       // 回读确认原项目确实没有新增 Key → 允许用户人工点击一次「重试创建」
       if (pendingCancelAfterWrite) {
+        clearEphemeralSecret()
         updateTask({
           status: 'cancelled',
           statusMessage: '已停止；经回读原项目确认尚未创建出新密钥',
@@ -837,46 +886,708 @@ export function createVtApiModule(deps: {
       projectId,
       displayName: createdRow.displayName || 'Vertex API Key',
       resourceId: createdRow.resourceId,
-      maskedId: createdRow.maskedId,
+      maskedId: createdRow.maskedId || (ephemeralApiKey ? maskApiKeyValue(ephemeralApiKey) : null),
+      boundServiceAccount: createdRow.serviceAccountEmail ?? null,
       restrictionSummary: createdRow.restrictionText || 'Gemini platform API',
       detailUrl,
       createdAt: Date.now(),
       verificationStatus
     })
 
-    // Step 6：在右侧锁定标签展示 Google 原生密钥详情供用户使用 Google 原生复制按钮
-    const readyForDetail = guard.assertReadyForAction({
-      requireOfficialConsole: true,
-      expectedProjectId: projectId
-    })
-    if (readyForDetail.ok) {
-      const opened = await openNativeKeyDetailOnPage(readyForDetail.wc, record.displayName)
-      if (!opened && detailUrl !== readyForDetail.wc.getURL()) {
-        await guard.navigateLockedTab(detailUrl, new AbortController().signal).catch(() => undefined)
-      }
+    if (pendingCancelAfterWrite) {
+      clearEphemeralSecret()
+      pushTimeline(
+        'deliver',
+        'warn',
+        `已按停止指令收口：项目 ${projectId} 已建出原密钥「${record.displayName}」，未继续执行后续权限核验与单测`
+      )
+      updateTask({
+        status: verificationStatus,
+        currentStep: 'deliver',
+        pauseReason: null,
+        credential: record,
+        boundServiceAccount: record.boundServiceAccount ?? null,
+        canResume: false,
+        canRetryCreate: false,
+        canReverify: true,
+        statusMessage: `已停止后续动作；原密钥「${record.displayName}」已创建（尚未测通）`,
+        finishedAt: Date.now()
+      })
+      guard.release()
+      return false
     }
 
     pushTimeline(
-      'deliver',
+      'create_key',
       fullyMatched ? 'ok' : 'warn',
-      fullyMatched
-        ? `已创建并核验项目 ${projectId} 密钥「${record.displayName}」（限制：${record.restrictionSummary}）`
-        : `已检测到新密钥「${record.displayName}」，限制/同步状态尚在收敛，可点「重新核验」`
+      `已创建项目 ${projectId} 密钥「${record.displayName}」，进入绑定服务账号权限核验与单测（后续将沿用此原 Key）`
     )
 
     updateTask({
-      status: verificationStatus,
+      credential: record,
+      boundServiceAccount: record.boundServiceAccount ?? null,
+      canRetryCreate: false,
+      canReverify: false,
+      statusMessage: `已创建项目 ${projectId} 原密钥「${record.displayName}」，正在读取密钥详情并核对绑定服务账号权限…`
+    })
+    return true
+  }
+
+  /** 使用当前账号隔离分区代理链路，沿用原 API Key（x-goog-api-key）在 global 单测 gemini-4-carbon */
+  async function runSingleCarbonProbe(projectId: string): Promise<VtApiCallTestRecord> {
+    if (!currentTask || !ephemeralApiKey) {
+      return {
+        model: VT_API_DEFAULT_TEST_MODEL,
+        region: VT_API_DEFAULT_TEST_REGION,
+        httpStatus: 0,
+        latencyMs: 0,
+        returnedText: false,
+        passed: false,
+        category: 'permission',
+        summary: '未能读取原 API Key，无法发起单测',
+        testedAt: Date.now()
+      }
+    }
+    await deps.proxyBridge.applyForSession(currentTask.sessionId).catch(() => undefined)
+    const ses = session.fromPartition(partitionFor(currentTask.sessionId))
+    const fetcher = (url: string, init?: RequestInit): Promise<Response> => ses.fetch(url, init)
+    return runVertexApiKeyCarbonTest({
+      apiKey: ephemeralApiKey,
+      projectId,
+      region: VT_API_DEFAULT_TEST_REGION,
+      model: VT_API_DEFAULT_TEST_MODEL,
+      fetcher
+    })
+  }
+
+  /** 从原 Key 详情页读取实际绑定的服务账号（必要时经 /apis/credentials 定位详情页），并按需短暂读取原 Key 供单测 */
+  async function ensureKeyDetailsAndBoundSa(
+    signal: AbortSignal,
+    opts?: { forceReadKeyDetails?: boolean }
+  ): Promise<{ ok: true; boundServiceAccount: string; record: VtApiCredentialRecord } | { ok: false }> {
+    if (!currentTask?.projectId || !currentTask.credential) return { ok: false }
+    const projectId = currentTask.projectId
+    let record = currentTask.credential
+
+    // 若已从密钥详情核对过绑定服务账号且内存仍持有原 Key 且不强制重读详情，则直接复用原 Key 元数据
+    if (
+      !opts?.forceReadKeyDetails &&
+      keyDetailsVerified &&
+      isValidServiceAccountEmail(currentTask.boundServiceAccount) &&
+      ephemeralApiKey
+    ) {
+      return {
+        ok: true,
+        boundServiceAccount: currentTask.boundServiceAccount.trim().toLowerCase(),
+        record
+      }
+    }
+
+    let detailUrl = record.detailUrl
+    const hasSpecificKeyDetailUrl = /\/(?:credentials\/key|api-keys)\/[^/?#]+/i.test(detailUrl)
+
+    // 1. 若尚未拿到具体 /apis/credentials/key/<uid> 详情地址，则到官方 /apis/credentials 定位同一把原 Key
+    if (!hasSpecificKeyDetailUrl) {
+      const navCreds = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+      if (!navCreds.ok) {
+        pauseTask(navCreds.reason, navCreds.detail, { canReverify: true })
+        return { ok: false }
+      }
+      let lookup = null as Awaited<ReturnType<typeof findKeyDetailOnCredentialsPage>> | null
+      const cWait = Date.now()
+      while (!signal.aborted && Date.now() - cWait < 12_000) {
+        await abortableSleep(900, signal)
+        const ready = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!ready.ok) {
+          pauseTask(ready.reason, ready.detail, { canReverify: true })
+          return { ok: false }
+        }
+        lookup = await findKeyDetailOnCredentialsPage(ready.wc, {
+          displayName: record.displayName,
+          resourceId: record.resourceId,
+          maskedId: record.maskedId
+        })
+        if (lookup.needMfa || lookup.needLogin || lookup.accessDenied || lookup.matched || !lookup.loading) {
+          break
+        }
+      }
+      if (!lookup || signal.aborted) return { ok: false }
+      if (lookup.needMfa) {
+        pauseTask('mfa_required', undefined, { canReverify: true })
+        return { ok: false }
+      }
+      if (lookup.needLogin) {
+        pauseTask('login_required', undefined, { canReverify: true })
+        return { ok: false }
+      }
+      if (lookup.matched?.detailHref && isOfficialGoogleConsoleUrl(lookup.matched.detailHref)) {
+        detailUrl = lookup.matched.detailHref
+        record = await saveDeliveryRecord({
+          ...record,
+          resourceId: record.resourceId || lookup.matched.resourceId,
+          maskedId: record.maskedId || lookup.matched.maskedId,
+          boundServiceAccount: record.boundServiceAccount || lookup.matched.serviceAccountEmail || null,
+          detailUrl
+        })
+        updateTask({ credential: record })
+      }
+    }
+
+    // 2. 导航至 Key 详情页并读取实际绑定的服务账号（若 /apis/credentials 未定位到具体链接，回 Studio 页点开详情抽屉）
+    const navDetail = await guard.navigateLockedTab(detailUrl, signal)
+    if (!navDetail.ok) {
+      pauseTask(navDetail.reason, navDetail.detail, { canReverify: true })
+      return { ok: false }
+    }
+
+    if (!/\/(?:credentials\/key|api-keys)\/[^/?#]+/i.test(detailUrl)) {
+      await abortableSleep(1200, signal)
+      const readyOpen = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (readyOpen.ok) {
+        await openNativeKeyDetailOnPage(readyOpen.wc, record.displayName)
+      }
+    }
+
+    let detailSnap = null as Awaited<ReturnType<typeof inspectApiKeyDetailPage>> | null
+    const dWait = Date.now()
+    while (!signal.aborted && Date.now() - dWait < 12_000) {
+      await abortableSleep(900, signal)
+      const ready = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (!ready.ok) {
+        pauseTask(ready.reason, ready.detail, { canReverify: true })
+        return { ok: false }
+      }
+      detailSnap = await inspectApiKeyDetailPage(ready.wc, projectId)
+      if (
+        detailSnap.needMfa ||
+        detailSnap.needLogin ||
+        detailSnap.accessDenied ||
+        detailSnap.boundServiceAccount ||
+        (!detailSnap.loading && Date.now() - dWait >= 2500)
+      ) {
+        break
+      }
+    }
+
+    if (!detailSnap || signal.aborted) return { ok: false }
+    if (detailSnap.needMfa) {
+      pauseTask('mfa_required', undefined, { canReverify: true })
+      return { ok: false }
+    }
+    if (detailSnap.needLogin) {
+      pauseTask('login_required', undefined, { canReverify: true })
+      return { ok: false }
+    }
+    if (detailSnap.accessDenied) {
+      pauseTask('project_access_denied', '无权查看新建 API Key 详情页', { canReverify: true })
+      return { ok: false }
+    }
+
+    // 3. 在详情页顺便短暂读取原 Key（仅存主进程内存供 Step 3 单测，绝不外泄）
+    if (!ephemeralApiKey) {
+      const readyKey = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (readyKey.ok) {
+        const readKey = await readEphemeralApiKeyFromPage(readyKey.wc, {
+          allowClickShowKey: true,
+          targetDisplayName: record.displayName,
+          closeDialogAfter: true
+        })
+        if (readKey.ok && readKey.key) {
+          ephemeralApiKey = readKey.key
+          if (readKey.maskedId && !record.maskedId) {
+            record = await saveDeliveryRecord({ ...record, maskedId: readKey.maskedId })
+          }
+        }
+      }
+    }
+
+    const resolvedBoundSa =
+      (isValidServiceAccountEmail(detailSnap.boundServiceAccount)
+        ? detailSnap.boundServiceAccount.trim().toLowerCase()
+        : null) ||
+      (isValidServiceAccountEmail(record.boundServiceAccount)
+        ? record.boundServiceAccount.trim().toLowerCase()
+        : null)
+
+    const updatedUrl =
+      detailSnap.href &&
+      isOfficialGoogleConsoleUrl(detailSnap.href) &&
+      /\/(?:credentials\/key|api-keys)\/[^/?#]+/i.test(detailSnap.href)
+        ? detailSnap.href
+        : detailUrl
+
+    record = await saveDeliveryRecord({
+      ...record,
+      displayName: detailSnap.displayName || record.displayName,
+      resourceId: detailSnap.resourceId || record.resourceId,
+      maskedId: detailSnap.maskedId || record.maskedId,
+      boundServiceAccount: resolvedBoundSa,
+      restrictionSummary: detailSnap.restrictionText || record.restrictionSummary,
+      detailUrl: updatedUrl
+    })
+    updateTask({
+      credential: record,
+      boundServiceAccount: resolvedBoundSa
+    })
+
+    if (!resolvedBoundSa) {
+      pauseTask(
+        'sa_binding_not_found',
+        `项目 ${projectId} 密钥「${record.displayName}」详情页未检测到绑定的服务账号邮箱`,
+        { canReverify: true }
+      )
+      return { ok: false }
+    }
+
+    keyDetailsVerified = true
+    pushTimeline(
+      'check_sa_permission',
+      'ok',
+      `已从密钥详情读取实际绑定服务账号：${resolvedBoundSa}`
+    )
+    return { ok: true, boundServiceAccount: resolvedBoundSa, record }
+  }
+
+  /** Step 6（新增步骤 1 & 2）：读取 Key 绑定服务账号、核对 aiplatform.endpoints.predict，缺权限时确认补授 roles/aiplatform.user 或暂停待管理员处理 */
+  async function runStepCheckSaPermission(signal: AbortSignal): Promise<boolean> {
+    if (!currentTask?.projectId || !currentTask.credential) return false
+    const projectId = currentTask.projectId
+
+    updateTask({
+      status: 'checking_sa_permission',
+      currentStep: 'check_sa_permission',
+      pauseReason: null,
+      statusMessage: t('vtApi.status.checking_sa_permission')
+    })
+
+    // 1. 从 Key 详情读取实际绑定的服务账号（并确保内存持有同一把原 Key）
+    const keyInfo = await ensureKeyDetailsAndBoundSa(signal, {
+      forceReadKeyDetails: !keyDetailsVerified || !isValidServiceAccountEmail(currentTask.boundServiceAccount)
+    })
+    if (!keyInfo.ok || signal.aborted || !currentTask) return false
+    const { boundServiceAccount } = keyInfo
+    let record = keyInfo.record
+
+    // 2. 导航至项目 IAM 页，核对绑定服务账号的项目级角色及当前登录账号是否具备授权权限
+    const iamUrl = VT_OFFICIAL_URLS.projectIam(projectId)
+    const navIam = await guard.navigateLockedTab(iamUrl, signal)
+    if (!navIam.ok) {
+      pauseTask(navIam.reason, navIam.detail, { canReverify: true })
+      return false
+    }
+
+    let iamSnap = null as Awaited<ReturnType<typeof inspectProjectIamPage>> | null
+    const iWait = Date.now()
+    while (!signal.aborted && Date.now() - iWait < 12_000) {
+      await abortableSleep(1000, signal)
+      const ready = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (!ready.ok) {
+        pauseTask(ready.reason, ready.detail, { canReverify: true })
+        return false
+      }
+      iamSnap = await inspectProjectIamPage(ready.wc, boundServiceAccount)
+      if (
+        iamSnap.needMfa ||
+        iamSnap.needLogin ||
+        iamSnap.accessDenied ||
+        iamSnap.principalFound ||
+        (!iamSnap.loading && Date.now() - iWait >= 2800)
+      ) {
+        break
+      }
+    }
+
+    if (!iamSnap || signal.aborted || !currentTask) return false
+    if (iamSnap.needMfa) {
+      pauseTask('mfa_required', undefined, { canReverify: true })
+      return false
+    }
+    if (iamSnap.needLogin) {
+      pauseTask('login_required', undefined, { canReverify: true })
+      return false
+    }
+
+    // 3. 若已拿到原 Key，发起一次 global / gemini-4-carbon 实测探针以精准识别 HTTP 200 或 403 aiplatform.endpoints.predict
+    let initialProbe: VtApiCallTestRecord | null = null
+    if (ephemeralApiKey) {
+      updateTask({
+        statusMessage: `正在核对 ${boundServiceAccount} 的 ${VT_API_REQUIRED_PREDICT_PERMISSION} 调用权限…`
+      })
+      initialProbe = await runSingleCarbonProbe(projectId)
+      if (signal.aborted || !currentTask) return false
+
+      record = await saveDeliveryRecord({
+        ...record,
+        verificationStatus: initialProbe.passed ? 'verified_call' : 'created',
+        callTest: initialProbe
+      })
+      updateTask({ credential: record })
+
+      // 已经直接返回 HTTP 200 且有文本 → 权限齐全且已测通，无需补授，直达交付
+      if (initialProbe.passed) {
+        const passedCheck: VtApiSaPermissionCheck = {
+          projectId,
+          serviceAccountEmail: boundServiceAccount,
+          requiredPermission: VT_API_REQUIRED_PREDICT_PERMISSION,
+          recommendedRole: VT_API_RECOMMENDED_SA_ROLE,
+          hasPredictPermission: true,
+          canGrantRole: iamSnap.canGrantRole,
+          detectedRoles: iamSnap.detectedRoles,
+          probeHttpStatus: initialProbe.httpStatus,
+          probeSummary: initialProbe.summary,
+          checkedAt: Date.now()
+        }
+        updateTask({ saPermissionCheck: passedCheck })
+        pushTimeline(
+          'check_sa_permission',
+          'ok',
+          `绑定服务账号 ${boundServiceAccount} 具备 ${VT_API_REQUIRED_PREDICT_PERMISSION}，原 Key 单测直接通过：${initialProbe.summary}`
+        )
+        return true
+      }
+    }
+
+    const probeDeniedPredict = Boolean(initialProbe && initialProbe.category === 'permission_predict')
+    const hasPredictInIam = !iamSnap.accessDenied && iamSnap.hasPredictRole
+
+    const permCheck: VtApiSaPermissionCheck = {
+      projectId,
+      serviceAccountEmail: boundServiceAccount,
+      requiredPermission: VT_API_REQUIRED_PREDICT_PERMISSION,
+      recommendedRole: VT_API_RECOMMENDED_SA_ROLE,
+      hasPredictPermission: hasPredictInIam && !probeDeniedPredict,
+      canGrantRole: iamSnap.accessDenied ? false : iamSnap.canGrantRole,
+      detectedRoles: iamSnap.detectedRoles,
+      probeHttpStatus: initialProbe?.httpStatus ?? null,
+      probeSummary: initialProbe?.summary,
+      checkedAt: Date.now()
+    }
+    updateTask({ saPermissionCheck: permCheck })
+
+    // 场景 A：项目 IAM 已显式授予了含 predict 权限的角色（如刚由管理员补好或刚同步）→ 直接进入 Step 3 等待生效并用原 Key 单测
+    if (hasPredictInIam) {
+      pushTimeline(
+        'check_sa_permission',
+        'ok',
+        probeDeniedPredict
+          ? `项目 IAM 已包含 ${iamSnap.detectedRoles.join(' / ')}，当前 403 可能处于生效同步期，进入原 Key 生效等待与单测`
+          : `项目 IAM 确认 ${boundServiceAccount} 已具备预测调用角色（${iamSnap.detectedRoles.join(' / ')}），进入原 Key 单测`
+      )
+      return true
+    }
+
+    // 场景 B：缺少 aiplatform.endpoints.predict 权限（IAM 未授含 predict 角色，或实测返回 403 aiplatform.endpoints.predict）
+    const missingBanner = `Key 已创建，绑定服务账号缺少 Vertex 调用权限（项目 ID：${projectId} · 服务账号：${boundServiceAccount}${
+      initialProbe ? ` · ${initialProbe.summary}` : ''
+    }）`
+    pushTimeline('check_sa_permission', 'warn', missingBanner)
+    updateTask({ statusMessage: missingBanner })
+
+    // 场景 B1：当前登录账号无权在当前项目授权 → 暂停并明确列出项目 ID 与服务账号邮箱，由管理员处理后再继续
+    if (iamSnap.accessDenied || !iamSnap.canGrantRole) {
+      pauseTask(
+        'sa_iam_admin_required',
+        `项目 ID：${projectId} · 服务账号：${boundServiceAccount}${
+          initialProbe ? ` · ${initialProbe.summary}` : ''
+        }`,
+        { canReverify: true }
+      )
+      return false
+    }
+
+    // 场景 B2：当前登录账号具备授权权限 → 弹出原生确认 Sheet 列出项目 ID 与服务账号邮箱，经用户确认后补授 roles/aiplatform.user
+    const mainWin = deps.getMainWindow()
+    if (!mainWin || mainWin.isDestroyed()) {
+      pauseTask('session_switched', '主窗口不可用', { canReverify: true })
+      return false
+    }
+
+    const grantSummary: VtApiSaRoleGrantSummary = {
+      projectId,
+      serviceAccountEmail: boundServiceAccount,
+      requiredPermission: VT_API_REQUIRED_PREDICT_PERMISSION,
+      roleToGrant: VT_API_RECOMMENDED_SA_ROLE,
+      roleDisplayName: 'Vertex AI User',
+      probeHttpStatus: initialProbe?.httpStatus ?? null,
+      probeSummary: initialProbe?.summary,
+      iamPageUrl: iamUrl
+    }
+
+    const confirmRes = await showVtSaRoleConfirmSheet(mainWin, grantSummary, {
+      getResolvedTheme: deps.getResolvedTheme
+    })
+    if (signal.aborted || !currentTask) return false
+
+    if (confirmRes.status !== 'vt-sa-role-confirmed') {
+      pauseTask(
+        'sa_permission_missing',
+        `项目 ID：${projectId} · 服务账号：${boundServiceAccount}（用户未确认自动补授，可手工补授 ${VT_API_RECOMMENDED_SA_ROLE} 后点「继续」）`,
+        { canReverify: true }
+      )
+      return false
+    }
+
+    // 用户确认后，在当前项目 IAM 页单次补授 roles/aiplatform.user
+    updateTask({
+      status: 'granting_sa_role',
+      currentStep: 'check_sa_permission',
+      statusMessage: `正在项目 ${projectId} 为 ${boundServiceAccount} 补授 ${VT_API_RECOMMENDED_SA_ROLE}…`
+    })
+
+    const preGrant = guard.assertReadyForAction({
+      requireOfficialConsole: true,
+      expectedProjectId: projectId
+    })
+    if (!preGrant.ok) {
+      pauseTask(preGrant.reason, preGrant.detail, { canReverify: true })
+      return false
+    }
+
+    const granted = await grantProjectIamRoleOnce(
+      preGrant.wc,
+      boundServiceAccount,
+      VT_API_RECOMMENDED_SA_ROLE
+    )
+    if (!granted.ok) {
+      if (granted.reason === 'permission_denied') {
+        pauseTask(
+          'sa_iam_admin_required',
+          `项目 ID：${projectId} · 服务账号：${boundServiceAccount} · ${granted.detail || '当前账号无权授予 IAM 角色'}`,
+          { canReverify: true }
+        )
+        return false
+      }
+      pauseTask(
+        granted.reason === 'ambiguous' ? 'ambiguous_control' : 'dom_changed',
+        `项目 ID：${projectId} · 服务账号：${boundServiceAccount} · ${granted.detail || '补授 roles/aiplatform.user 失败，请在右侧手工补授后点「继续」'}`,
+        { canReverify: true }
+      )
+      return false
+    }
+
+    saRoleJustGranted = true
+    pushTimeline(
+      'check_sa_permission',
+      'ok',
+      `已在项目 ${projectId} 为 ${boundServiceAccount} 提交补授 ${VT_API_RECOMMENDED_SA_ROLE}，等待 IAM 生效并用原 Key 单测`
+    )
+
+    // 复检 IAM 表确认角色已写入（不阻断进入 Step 3，但能提前记录角色列表）
+    await abortableSleep(2200, signal)
+    if (signal.aborted || !currentTask) return false
+    const navVerifyIam = await guard.navigateLockedTab(iamUrl, signal)
+    if (navVerifyIam.ok) {
+      await abortableSleep(1800, signal)
+      const postReady = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (postReady.ok) {
+        const postIam = await inspectProjectIamPage(postReady.wc, boundServiceAccount)
+        updateTask({
+          saPermissionCheck: {
+            ...permCheck,
+            hasPredictPermission: postIam.hasPredictRole,
+            detectedRoles: postIam.detectedRoles,
+            checkedAt: Date.now()
+          }
+        })
+      }
+    }
+
+    return true
+  }
+
+  /** Step 7（新增步骤 3）：等权限生效，沿用同一把原 Key 在 global 单测 gemini-4-carbon，仅 HTTP 200 且有文本才标记「已测通」 */
+  async function runStepVerifyCallWithOriginalKey(signal: AbortSignal): Promise<boolean> {
+    if (!currentTask?.projectId || !currentTask.credential) return false
+    const projectId = currentTask.projectId
+    let record = currentTask.credential
+
+    // 若在 Step 6 探针阶段已确认 HTTP 200 且返回非空文本，直接进入交付
+    if (record.verificationStatus === 'verified_call' && record.callTest?.passed) {
+      return true
+    }
+
+    // 若内存中尚未缓存原 Key，回到同一把原 Key 详情页读取（绝不新建第二把 Key）
+    if (!ephemeralApiKey) {
+      const keyInfo = await ensureKeyDetailsAndBoundSa(signal, { forceReadKeyDetails: true })
+      if (!keyInfo.ok || signal.aborted || !currentTask) return false
+      record = keyInfo.record
+    }
+
+    if (!ephemeralApiKey) {
+      pauseTask(
+        'call_test_failed',
+        `项目 ${projectId} 原密钥「${record.displayName}」未能从详情页读取到密钥正文用于单测（已沿用原 Key，未重复创建），请在右侧打开详情页后重试`,
+        { canReverify: true }
+      )
+      return false
+    }
+
+    updateTask({
+      status: 'testing_call',
+      currentStep: 'verify_call',
+      pauseReason: null,
+      statusMessage: t('vtApi.status.testing_call')
+    })
+
+    // 刚补授 roles/aiplatform.user 时 Google IAM 传播通常需 10~60 秒，最多轮询 7 轮（约 105 秒）且全程沿用同一把原 Key
+    const waitScheduleMs = saRoleJustGranted
+      ? [5000, 10_000, 15_000, 15_000, 20_000, 20_000, 20_000]
+      : [0, 8000, 15_000, 20_000, 20_000]
+
+    let lastResult: VtApiCallTestRecord | null = null
+    let networkRetried = false
+
+    for (let i = 0; i < waitScheduleMs.length; i += 1) {
+      const waitMs = waitScheduleMs[i]
+      if (waitMs > 0) {
+        updateTask({
+          statusMessage: `正在等待权限生效（${Math.round(waitMs / 1000)} 秒后第 ${i + 1}/${waitScheduleMs.length} 次使用原 Key 单测 ${VT_API_DEFAULT_TEST_REGION} / ${VT_API_DEFAULT_TEST_MODEL}）…`
+        })
+        await abortableSleep(waitMs, signal)
+      }
+      if (signal.aborted || !currentTask) return false
+
+      updateTask({
+        statusMessage: `正在使用原 Key 在 ${VT_API_DEFAULT_TEST_REGION} 单测 ${VT_API_DEFAULT_TEST_MODEL}（第 ${i + 1}/${waitScheduleMs.length} 次）…`
+      })
+      const result = await runSingleCarbonProbe(projectId)
+      if (signal.aborted || !currentTask) return false
+      lastResult = result
+
+      // 严格：只有返回 HTTP 200 且有非空文本才写入 verified_call（「已测通」）
+      const isStrictlyVerified = result.httpStatus === 200 && result.returnedText && result.passed
+      record = await saveDeliveryRecord({
+        ...record,
+        verificationStatus: isStrictlyVerified ? 'verified_call' : 'created',
+        callTest: result
+      })
+      updateTask({ credential: record })
+
+      if (isStrictlyVerified) {
+        saRoleJustGranted = false
+        if (currentTask.saPermissionCheck) {
+          updateTask({
+            saPermissionCheck: {
+              ...currentTask.saPermissionCheck,
+              hasPredictPermission: true,
+              probeHttpStatus: 200,
+              probeSummary: result.summary,
+              checkedAt: Date.now()
+            }
+          })
+        }
+        pushTimeline(
+          'verify_call',
+          'ok',
+          `原 Key 单测 ${VT_API_DEFAULT_TEST_REGION} / ${VT_API_DEFAULT_TEST_MODEL} 已测通：${result.summary}`
+        )
+        return true
+      }
+
+      pushTimeline(
+        'verify_call',
+        'warn',
+        `第 ${i + 1}/${waitScheduleMs.length} 次原 Key 单测未通过：${result.summary}`
+      )
+
+      // 仅对 403 权限传播延迟持续等待轮询；网络瞬断最多补测 1 次；404/结算/空文本等立即收口不盲等
+      if (result.category === 'permission_predict' || result.category === 'permission') {
+        continue
+      }
+      if (result.category === 'network' && !networkRetried) {
+        networkRetried = true
+        await abortableSleep(3000, signal)
+        continue
+      }
+      break
+    }
+
+    if (signal.aborted || !currentTask) return false
+    const saLabel = currentTask.boundServiceAccount ? `（服务账号：${currentTask.boundServiceAccount}）` : ''
+    const summaryText = lastResult ? lastResult.summary : '未收到有效响应'
+
+    // 若等待结束后依然是 403 预测权限拒绝，明确提示权限仍在生效或仍缺权，且严禁标「已测通」、严禁重复建 Key
+    if (lastResult?.category === 'permission_predict') {
+      pauseTask(
+        'call_test_failed',
+        `项目 ${projectId}${saLabel} 使用原 Key 单测 ${VT_API_DEFAULT_TEST_MODEL} 仍返回 ${summaryText}（权限可能仍在传播中或被上层拒绝策略拦截；沿用原 Key，可稍候点「继续」复测）`,
+        { canReverify: true }
+      )
+      return false
+    }
+
+    pauseTask(
+      'call_test_failed',
+      `项目 ${projectId} 使用原 Key 单测 ${VT_API_DEFAULT_TEST_REGION} / ${VT_API_DEFAULT_TEST_MODEL} 未通过：${summaryText}（沿用原 Key，未重复创建）`,
+      { canReverify: true }
+    )
+    return false
+  }
+
+  /** Step 8（交付）：回到原 Key 的 Google 原生详情页并展示最终「已测通」状态 */
+  async function runStepDeliver(signal: AbortSignal): Promise<boolean> {
+    if (!currentTask?.projectId || !currentTask.credential) return false
+    const projectId = currentTask.projectId
+    const record = currentTask.credential
+
+    const navDetail = await guard.navigateLockedTab(record.detailUrl, signal)
+    if (navDetail.ok) {
+      await abortableSleep(1000, signal)
+      const readyForDetail = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (readyForDetail.ok) {
+        await openNativeKeyDetailOnPage(readyForDetail.wc, record.displayName)
+      }
+    }
+
+    const strictlyVerified =
+      record.verificationStatus === 'verified_call' &&
+      record.callTest?.httpStatus === 200 &&
+      record.callTest?.returnedText === true
+
+    const finalStatus: VtApiTaskStatus = strictlyVerified ? 'verified_call' : 'created'
+    clearEphemeralSecret()
+
+    pushTimeline(
+      'deliver',
+      strictlyVerified ? 'ok' : 'warn',
+      strictlyVerified
+        ? `项目 ${projectId} 原密钥「${record.displayName}」已完成权限校验并通过 ${VT_API_DEFAULT_TEST_REGION} / ${VT_API_DEFAULT_TEST_MODEL} 单测（${record.callTest?.summary ?? 'HTTP 200'}）`
+        : `项目 ${projectId} 原密钥「${record.displayName}」已创建（尚未测通）`
+    )
+
+    updateTask({
+      status: finalStatus,
       currentStep: 'deliver',
       pauseReason: null,
       credential: record,
       canResume: false,
       canRetryCreate: false,
-      canReverify: verificationStatus === 'created_syncing',
-      statusMessage:
-        verificationStatus === 'created'
-          ? `已创建项目 ${projectId} 的 Vertex API 密钥「${record.displayName}」，请在右侧使用 Google 原生按钮复制`
-          : `项目 ${projectId} 的新密钥「${record.displayName}」正在同步权限范围，可点击「重新核验」确认`,
-      finishedAt: verificationStatus === 'created' ? Date.now() : null
+      canReverify: !strictlyVerified,
+      statusMessage: strictlyVerified
+        ? `已测通！项目 ${projectId} 原密钥「${record.displayName}」通过 ${VT_API_DEFAULT_TEST_REGION} / ${VT_API_DEFAULT_TEST_MODEL}（${record.callTest?.summary ?? 'HTTP 200'}），请在右侧使用 Google 原生按钮复制`
+        : `项目 ${projectId} 原密钥「${record.displayName}」已创建但尚未测通，可点「重新核验」用原 Key 复测`,
+      finishedAt: strictlyVerified ? Date.now() : null
     })
     return true
   }
@@ -944,7 +1655,10 @@ export function createVtApiModule(deps: {
     return runReadbackVerification(signal, false)
   }
 
-  async function executePipeline(startFromStep: VtApiStepId): Promise<void> {
+  async function executePipeline(
+    startFromStep: VtApiStepId,
+    opts?: { readbackOnlyForCreateStep?: boolean }
+  ): Promise<void> {
     if (runningLoop || !currentTask) return
     runningLoop = true
     pendingCancelAfterWrite = false
@@ -956,7 +1670,10 @@ export function createVtApiModule(deps: {
         'select_project',
         'check_readiness',
         'handle_policy',
-        'create_key'
+        'create_key',
+        'check_sa_permission',
+        'verify_call',
+        'deliver'
       ]
       const startIdx = Math.max(0, order.indexOf(startFromStep))
       for (let i = startIdx; i < order.length; i += 1) {
@@ -966,7 +1683,18 @@ export function createVtApiModule(deps: {
         if (step === 'select_project') ok = await runStepSelectProject(signal)
         else if (step === 'check_readiness') ok = await runStepCheckReadiness(signal)
         else if (step === 'handle_policy') ok = await runStepHandlePolicy(signal)
-        else if (step === 'create_key') ok = await runStepCreateAndReadback(signal)
+        else if (step === 'create_key') {
+          // 防重红线：若原 Key 已创建（credential 非空），绝不再次点击创建，直接沿用原 Key 进入后续核验
+          if (currentTask.credential) {
+            ok = true
+          } else if (opts?.readbackOnlyForCreateStep) {
+            ok = await runReadbackVerification(signal, true)
+          } else {
+            ok = await runStepCreateAndReadback(signal)
+          }
+        } else if (step === 'check_sa_permission') ok = await runStepCheckSaPermission(signal)
+        else if (step === 'verify_call') ok = await runStepVerifyCallWithOriginalKey(signal)
+        else if (step === 'deliver') ok = await runStepDeliver(signal)
         if (!ok) return
       }
     } catch (err) {
@@ -1007,6 +1735,9 @@ export function createVtApiModule(deps: {
       }
     }
 
+    clearEphemeralSecret()
+    keyDetailsVerified = false
+    saRoleJustGranted = false
     const taskId = `vt-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`
     currentTask = {
       taskId,
@@ -1018,6 +1749,8 @@ export function createVtApiModule(deps: {
       lockedWindowId: null,
       projectId: null,
       projectName: null,
+      boundServiceAccount: null,
+      saPermissionCheck: null,
       pauseReason: null,
       statusMessage: t('vtApi.status.locking_session'),
       writeCommitted: false,
@@ -1085,11 +1818,15 @@ export function createVtApiModule(deps: {
     }
 
     const fallbackUrl = currentTask.projectId
-      ? currentTask.currentStep === 'handle_policy'
-        ? VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId)
-        : currentTask.currentStep === 'check_readiness'
-          ? VT_OFFICIAL_URLS.vertexApiLibrary(currentTask.projectId)
-          : VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId)
+      ? currentTask.currentStep === 'check_sa_permission'
+        ? VT_OFFICIAL_URLS.projectIam(currentTask.projectId)
+        : currentTask.currentStep === 'verify_call' || currentTask.currentStep === 'deliver'
+          ? (currentTask.credential?.detailUrl ?? VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId))
+          : currentTask.currentStep === 'handle_policy'
+            ? VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId)
+            : currentTask.currentStep === 'check_readiness'
+              ? VT_OFFICIAL_URLS.vertexApiLibrary(currentTask.projectId)
+              : VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId)
       : VT_OFFICIAL_URLS.resourceManager()
 
     const relocked = await guard.relockForResume(
@@ -1106,6 +1843,7 @@ export function createVtApiModule(deps: {
       return { ok: false, error: relocked.error, state: cloneState(currentTask) }
     }
 
+    const prevPauseReason = currentTask.pauseReason
     updateTask({
       lockedTabId: relocked.binding.tabId,
       lockedWindowId: relocked.binding.windowId,
@@ -1114,18 +1852,21 @@ export function createVtApiModule(deps: {
     })
     pushTimeline(currentTask.currentStep, 'info', '重新校验会话与标签绑定通过，恢复执行…')
 
-    // 若已提交过创建写入，恢复时先回读，绝不直接重点击创建
+    // 若原 Key 已经创建，绝不重回 create_key；始终沿用同一把原 Key 继续权限核验与单测
+    if (currentTask.credential) {
+      const resumeDirectVerify =
+        currentTask.currentStep === 'verify_call' &&
+        Boolean(currentTask.saPermissionCheck?.hasPredictPermission) &&
+        prevPauseReason !== 'sa_iam_admin_required' &&
+        prevPauseReason !== 'sa_permission_missing' &&
+        prevPauseReason !== 'sa_binding_not_found'
+      void executePipeline(resumeDirectVerify ? 'verify_call' : 'check_sa_permission')
+      return { ok: true, state: cloneState(currentTask) }
+    }
+
+    // 若已提交过创建写入但尚未拿到 Key 记录，恢复时先回读，确认建出后自动衔接权限核验与单测，绝不直接重点击创建
     if (currentTask.writeCommitted && currentTask.currentStep === 'create_key') {
-      void (async () => {
-        runningLoop = true
-        runAbort = new AbortController()
-        try {
-          await runReadbackVerification(runAbort.signal, true)
-        } finally {
-          runningLoop = false
-          runAbort = null
-        }
-      })()
+      void executePipeline('create_key', { readbackOnlyForCreateStep: true })
       return { ok: true, state: cloneState(currentTask) }
     }
 
@@ -1133,7 +1874,7 @@ export function createVtApiModule(deps: {
       currentTask.currentStep === 'lock_session'
         ? 'select_project'
         : currentTask.currentStep === 'deliver'
-          ? 'create_key'
+          ? 'check_sa_permission'
           : currentTask.currentStep
     void executePipeline(nextStep)
     return { ok: true, state: cloneState(currentTask) }
@@ -1143,7 +1884,7 @@ export function createVtApiModule(deps: {
     if (!currentTask || currentTask.taskId !== taskId) {
       return { ok: false, error: '当前没有匹配的任务' }
     }
-    if (!currentTask.canRetryCreate || !currentTask.projectId) {
+    if (!currentTask.canRetryCreate || !currentTask.projectId || currentTask.credential) {
       return { ok: false, error: '仅在回读确认未建出新密钥后才允许人工重试创建' }
     }
     const relocked = await guard.relockForResume(
@@ -1171,9 +1912,12 @@ export function createVtApiModule(deps: {
     if (!currentTask || currentTask.taskId !== taskId || !currentTask.projectId) {
       return { ok: false, error: '当前没有可核验的任务' }
     }
+    const targetUrl = currentTask.credential
+      ? currentTask.credential.detailUrl
+      : VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId)
     const relocked = await guard.relockForResume(
       currentTask.sessionId,
-      VT_OFFICIAL_URLS.geminiApiKeys(currentTask.projectId),
+      targetUrl,
       (reason, detail) => {
         if (currentTask && isActiveStatus(currentTask.status)) pauseTask(reason, detail)
       }
@@ -1181,16 +1925,20 @@ export function createVtApiModule(deps: {
     if (!relocked.ok) {
       return { ok: false, error: relocked.error, state: cloneState(currentTask) }
     }
-    void (async () => {
-      runningLoop = true
-      runAbort = new AbortController()
-      try {
-        await runReadbackVerification(runAbort.signal, true)
-      } finally {
-        runningLoop = false
-        runAbort = null
-      }
-    })()
+    updateTask({
+      lockedTabId: relocked.binding.tabId,
+      lockedWindowId: relocked.binding.windowId,
+      pauseReason: null,
+      canResume: false,
+      canReverify: false
+    })
+    // 若原 Key 已存在，沿用原 Key 重新执行权限核验与 Carbon 单测；否则先只读回读列表确认是否已创建
+    if (currentTask.credential) {
+      pushTimeline('check_sa_permission', 'info', '沿用原 Key 重新核验绑定服务账号权限并单测 Carbon…')
+      void executePipeline('check_sa_permission')
+    } else {
+      void executePipeline('create_key', { readbackOnlyForCreateStep: true })
+    }
     return { ok: true, state: cloneState(currentTask) }
   }
 
@@ -1212,6 +1960,9 @@ export function createVtApiModule(deps: {
     if (runAbort && !runAbort.signal.aborted) {
       runAbort.abort()
     }
+    clearEphemeralSecret()
+    keyDetailsVerified = false
+    saRoleJustGranted = false
     guard.release()
     pushTimeline(currentTask.currentStep, 'warn', '用户已手动停止任务')
     updateTask({
@@ -1230,6 +1981,9 @@ export function createVtApiModule(deps: {
     if (currentTask && isActiveStatus(currentTask.status)) {
       return { ok: false, error: '任务仍在运行中，请先停止后再收起' }
     }
+    clearEphemeralSecret()
+    keyDetailsVerified = false
+    saRoleJustGranted = false
     guard.release()
     currentTask = null
     broadcastState()
@@ -1309,6 +2063,9 @@ export function createVtApiModule(deps: {
     const idSet = new Set(sessionIds)
     if (currentTask && idSet.has(currentTask.sessionId)) {
       if (runAbort && !runAbort.signal.aborted) runAbort.abort()
+      clearEphemeralSecret()
+      keyDetailsVerified = false
+      saRoleJustGranted = false
       guard.release()
       currentTask = null
       broadcastState()
@@ -1377,6 +2134,8 @@ export function createVtApiModule(deps: {
     if (runAbort && !runAbort.signal.aborted) {
       runAbort.abort()
     }
+    clearEphemeralSecret()
+    saRoleJustGranted = false
     guard.release()
   }
 
