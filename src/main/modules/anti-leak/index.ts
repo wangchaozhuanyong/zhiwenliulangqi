@@ -1447,7 +1447,12 @@ export function createAntiLeakModule(deps: {
     let localProxyPort: number | undefined
     if (proxy || killSwitchEnabled) {
       localProxyPort = await deps.proxyBridge.ensureLocalPort(sessionId)
-      args.push(`--proxy-server=http://127.0.0.1:${localProxyPort}`)
+      args.push(
+        `--proxy-server=http://127.0.0.1:${localProxyPort}`,
+        '--proxy-bypass-list=<-loopback>',
+        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+        '--disable-quic'
+      )
     }
 
     const defaultUrls =

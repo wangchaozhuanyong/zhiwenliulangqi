@@ -292,6 +292,62 @@ class BufferedSocketReader {
   }
 }
 
+/** 将合法 IPv6 文本编码为 RFC 1928 ATYP=0x04 所需的 16 字节大端缓冲 */
+function encodeIpv6Bytes(rawIp: string): Buffer | null {
+  const clean = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0]
+  if (net.isIP(clean) !== 6) return null
+  let normalized = clean
+  // 处理末尾内嵌 IPv4（如 ::ffff:192.0.2.1）
+  const lastColon = normalized.lastIndexOf(':')
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const v4Parts = normalized
+      .slice(lastColon + 1)
+      .split('.')
+      .map((n) => Number.parseInt(n, 10))
+    if (v4Parts.length !== 4 || v4Parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null
+    }
+    const hi = ((v4Parts[0] << 8) | v4Parts[1]).toString(16)
+    const lo = ((v4Parts[2] << 8) | v4Parts[3]).toString(16)
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`
+  }
+
+  const sides = normalized.split('::')
+  if (sides.length > 2) return null
+  const left = sides[0] ? sides[0].split(':').filter(Boolean) : []
+  const right = sides.length === 2 && sides[1] ? sides[1].split(':').filter(Boolean) : []
+  const missing = 8 - (left.length + right.length)
+  if ((sides.length === 1 && missing !== 0) || (sides.length === 2 && missing < 0)) return null
+  const groups = [...left, ...Array<string>(Math.max(0, missing)).fill('0'), ...right]
+  if (groups.length !== 8) return null
+
+  const out = Buffer.alloc(16)
+  for (let i = 0; i < 8; i += 1) {
+    const val = Number.parseInt(groups[i], 16)
+    if (!Number.isInteger(val) || val < 0 || val > 0xffff) return null
+    out.writeUInt16BE(val, i * 2)
+  }
+  return out
+}
+
+/** 构造 RFC 1928 SOCKS5 CONNECT 地址段：域名走 ATYP=0x03（远端解析防本地 DNS 泄漏），IP 字面量按 0x01/0x04 标准编码 */
+function buildSocks5AddressBytes(targetHost: string): Buffer {
+  const cleanHost = targetHost.trim().replace(/^\[|\]$/g, '')
+  const ipKind = net.isIP(cleanHost)
+  if (ipKind === 4) {
+    const parts = cleanHost.split('.').map((n) => Number.parseInt(n, 10))
+    return Buffer.from([0x01, parts[0], parts[1], parts[2], parts[3]])
+  }
+  if (ipKind === 6) {
+    const v6 = encodeIpv6Bytes(cleanHost)
+    if (v6) {
+      return Buffer.concat([Buffer.from([0x04]), v6])
+    }
+  }
+  const hostBuf = Buffer.from(cleanHost, 'utf8')
+  return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf])
+}
+
 /** 通过上游 SOCKS5 代理（RFC 1928 + RFC 1929 账密认证 + 远端域名解析）建立 TCP 隧道 */
 async function connectViaSocks5(
   proxy: UpstreamProxyCredentials,
@@ -332,15 +388,11 @@ async function connectViaSocks5(
       }
     }
 
-    // CONNECT (ATYP = 0x03 域名，远端代理做 DNS 解析防止本机 DNS 泄漏)
-    const hostBuf = Buffer.from(targetHost, 'utf8')
+    // CONNECT：域名走 ATYP=0x03 由远端代理做 DNS 解析（防止本机 IPv4/IPv6 DNS 泄漏），IP 字面量按 0x01/0x04 标准编码
+    const addrBuf = buildSocks5AddressBytes(targetHost)
     const portBuf = Buffer.alloc(2)
     portBuf.writeUInt16BE(targetPort, 0)
-    const connectReq = Buffer.concat([
-      Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
-      hostBuf,
-      portBuf
-    ])
+    const connectReq = Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrBuf, portBuf])
     socket.write(connectReq)
 
     const head = await reader.readExact(4)
@@ -888,8 +940,9 @@ export function createProxyBridgeService(deps: {
     }
     const localPort = await ensureLocalPort(sessionId)
     const targetSession = session.fromPartition(partitionFor(sessionId))
+    // 使用单代理全协议通配规则（不限 http/https，兜住 ws/wss/ftp 等全部协议），同时禁用 loopback 绕过
     await targetSession.setProxy({
-      proxyRules: `http=127.0.0.1:${localPort};https=127.0.0.1:${localPort}`,
+      proxyRules: `http://127.0.0.1:${localPort}`,
       proxyBypassRules: '<-loopback>'
     })
     await targetSession.closeAllConnections()

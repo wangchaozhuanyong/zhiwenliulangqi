@@ -130,6 +130,8 @@ if (isolatedUserData) {
 
 // 在任何 Session/窗口创建前固定网络 UA 与底层 Chromium 纯英文语言环境；app.setName 仍只负责产品展示名。
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
+// 全局禁用 QUIC / HTTP3（UDP），杜绝代理分区的任何 UDP/IPv4/IPv6 旁路泄漏
+app.commandLine.appendSwitch('disable-quic')
 app.commandLine.appendSwitch('lang', 'en-US')
 app.userAgentFallback = buildDefaultUserAgent(app.userAgentFallback, process.versions.chrome)
 
