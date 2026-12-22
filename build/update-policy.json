@@ -1,4 +1,4 @@
 {
-  "showHeaderEntry": true,
-  "showSettingsEntry": true
+  "showHeaderEntry": false,
+  "showSettingsEntry": false
 }

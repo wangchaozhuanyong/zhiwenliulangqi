@@ -389,22 +389,40 @@ export function createCollectorModule(deps: {
     url: string,
     bodyObj: Record<string, unknown>
   ): Promise<CollectorWebhookTestResult> {
-    if (!url) return { ok: false, error: '未配置 Webhook 地址' }
+    const trimmed = url.trim()
+    if (!trimmed) return { ok: false, error: '未配置 Webhook 地址' }
+    let parsed: URL
     try {
-      const resp = await fetch(url, {
+      parsed = new URL(trimmed)
+    } catch {
+      return { ok: false, error: 'Webhook 地址格式无效' }
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, error: `Webhook 仅支持 http/https 协议（当前为 ${parsed.protocol}）` }
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10_000)
+    try {
+      const resp = await fetch(parsed.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyObj)
+        body: JSON.stringify(bodyObj),
+        signal: controller.signal
       })
       if (!resp.ok) {
         return { ok: false, statusCode: resp.status, error: `HTTP ${resp.status}` }
       }
       return { ok: true, statusCode: resp.status }
     } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        return { ok: false, error: 'Webhook 请求超时（10s）' }
+      }
       return {
         ok: false,
         error: error instanceof Error ? error.message : String(error)
       }
+    } finally {
+      clearTimeout(timer)
     }
   }
 

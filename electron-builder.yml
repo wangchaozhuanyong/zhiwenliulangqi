@@ -54,7 +54,4 @@ linux:
 appImage:
   artifactName: ${name}-${version}.${ext}
 npmRebuild: false
-publish:
-  provider: github
-  owner: PZRvm
-  repo: multi-session-browser
+# 已移除上游 PZRvm/multi-session-browser 的 GitHub 自动更新配置，防止 Windows/macOS 客户端误检查或被上游版本覆盖

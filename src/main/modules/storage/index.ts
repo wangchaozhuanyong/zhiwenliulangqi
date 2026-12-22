@@ -2,7 +2,7 @@
 // 独立落盘至 userData/clouddock-db.json，与上游 sessions.json 物理隔离、互不污染。
 
 import { app, safeStorage } from 'electron'
-import { readFile } from 'node:fs/promises'
+import { chmod, copyFile, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { atomicWriteJson } from '../../fs-utils'
@@ -95,6 +95,49 @@ function createEmptyDb(): CloudDockDbSchema {
 
 function getDbPath(): string {
   return join(app.getPath('userData'), 'clouddock-db.json')
+}
+
+function getBackupPath(): string {
+  return `${getDbPath()}.bak`
+}
+
+async function tightenFilePermission(filePath: string): Promise<void> {
+  if (process.platform === 'win32') return
+  await chmod(filePath, 0o600).catch(() => undefined)
+}
+
+function parseRawDbContent(content: string): CloudDockDbSchema | null {
+  const parsed = JSON.parse(content) as unknown
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const rec = parsed as Partial<CloudDockDbSchema>
+  return {
+    version: typeof rec.version === 'number' ? rec.version : CLOUDDOCK_DB_VERSION,
+    settings: normalizeSettings(rec.settings),
+    accountMeta: rec.accountMeta && typeof rec.accountMeta === 'object' ? rec.accountMeta : {},
+    proxies: Array.isArray(rec.proxies) ? rec.proxies : [],
+    billingLatest:
+      rec.billingLatest && typeof rec.billingLatest === 'object' ? rec.billingLatest : {},
+    billingHistory: Array.isArray(rec.billingHistory) ? rec.billingHistory : [],
+    exchangeRates: normalizeExchangeRates(rec.exchangeRates),
+    collectorConfig: {
+      ...DEFAULT_COLLECTOR_CONFIG,
+      ...(rec.collectorConfig && typeof rec.collectorConfig === 'object'
+        ? rec.collectorConfig
+        : {})
+    },
+    vtApiRecords:
+      rec.vtApiRecords && typeof rec.vtApiRecords === 'object'
+        ? (rec.vtApiRecords as Record<string, VtApiCredentialRecord>)
+        : {},
+    vtSaRecords:
+      rec.vtSaRecords && typeof rec.vtSaRecords === 'object'
+        ? (rec.vtSaRecords as Record<string, VtSaCredentialRecord[]>)
+        : {},
+    twoFaEntries: Array.isArray(rec.twoFaEntries) ? (rec.twoFaEntries as StoredTwoFaRecord[]) : [],
+    savedAddresses: Array.isArray(rec.savedAddresses)
+      ? (rec.savedAddresses as SavedAddressRecord[])
+      : []
+  }
 }
 
 export function encryptSecret(plain: string): string {
@@ -204,49 +247,51 @@ export function createCloudDockStorage(): CloudDockStorage {
   let cache: CloudDockDbSchema | null = null
   let writeChain: Promise<void> = Promise.resolve()
 
-  async function readFromDisk(): Promise<CloudDockDbSchema> {
+  async function tryRecoverFromBackup(): Promise<CloudDockDbSchema | null> {
     try {
-      const content = await readFile(getDbPath(), 'utf8')
-      const parsed = JSON.parse(content) as Partial<CloudDockDbSchema>
-      if (!parsed || typeof parsed !== 'object') return createEmptyDb()
-      return {
-        version: typeof parsed.version === 'number' ? parsed.version : CLOUDDOCK_DB_VERSION,
-        settings: normalizeSettings(parsed.settings),
-        accountMeta:
-          parsed.accountMeta && typeof parsed.accountMeta === 'object' ? parsed.accountMeta : {},
-        proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
-        billingLatest:
-          parsed.billingLatest && typeof parsed.billingLatest === 'object'
-            ? parsed.billingLatest
-            : {},
-        billingHistory: Array.isArray(parsed.billingHistory) ? parsed.billingHistory : [],
-        exchangeRates: normalizeExchangeRates(parsed.exchangeRates),
-        collectorConfig: {
-          ...DEFAULT_COLLECTOR_CONFIG,
-          ...(parsed.collectorConfig && typeof parsed.collectorConfig === 'object'
-            ? parsed.collectorConfig
-            : {})
-        },
-        vtApiRecords:
-          parsed.vtApiRecords && typeof parsed.vtApiRecords === 'object'
-            ? (parsed.vtApiRecords as Record<string, VtApiCredentialRecord>)
-            : {},
-        vtSaRecords:
-          parsed.vtSaRecords && typeof parsed.vtSaRecords === 'object'
-            ? (parsed.vtSaRecords as Record<string, VtSaCredentialRecord[]>)
-            : {},
-        twoFaEntries: Array.isArray(parsed.twoFaEntries)
-          ? (parsed.twoFaEntries as StoredTwoFaRecord[])
-          : [],
-        savedAddresses: Array.isArray(parsed.savedAddresses)
-          ? (parsed.savedAddresses as SavedAddressRecord[])
-          : []
+      const content = await readFile(getBackupPath(), 'utf8')
+      const recovered = parseRawDbContent(content)
+      if (recovered) {
+        console.warn('[clouddock:storage] 已从 clouddock-db.json.bak 自动恢复本地数据库')
+        return recovered
       }
+    } catch {
+      // 无可用备份时忽略
+    }
+    return null
+  }
+
+  async function readFromDisk(): Promise<CloudDockDbSchema> {
+    const dbPath = getDbPath()
+    try {
+      const content = await readFile(dbPath, 'utf8')
+      const parsed = parseRawDbContent(content)
+      if (!parsed) {
+        throw new Error('数据库根节点不是合法 JSON 对象')
+      }
+      // 首次读取即收敛既有文件权限（0o600，仅当前用户可读）
+      await tightenFilePermission(dbPath)
+      return parsed
     } catch (error) {
       const code = (error as { code?: string })?.code
-      if (code !== 'ENOENT') {
-        console.warn('[clouddock:storage] 读取 clouddock-db.json 失败，回退默认配置:', error)
+      if (code === 'ENOENT') {
+        const recovered = await tryRecoverFromBackup()
+        return recovered ?? createEmptyDb()
       }
+      // 损坏隔离：保留坏文件为 .corrupt-<时间戳>，绝不直接用空库覆盖丢失历史数据
+      const corruptPath = `${dbPath}.corrupt-${Date.now()}`
+      try {
+        await rename(dbPath, corruptPath)
+        await tightenFilePermission(corruptPath)
+        console.warn(
+          `[clouddock:storage] 读取 clouddock-db.json 失败，已隔离损坏原件至 ${corruptPath}:`,
+          error
+        )
+      } catch (quarantineErr) {
+        console.warn('[clouddock:storage] 隔离损坏 clouddock-db.json 失败:', quarantineErr)
+      }
+      const recovered = await tryRecoverFromBackup()
+      if (recovered) return recovered
       return createEmptyDb()
     }
   }
@@ -270,7 +315,14 @@ export function createCloudDockStorage(): CloudDockStorage {
       db.settings = normalizeSettings(db.settings)
       db.exchangeRates = normalizeExchangeRates(db.exchangeRates)
       db.version = CLOUDDOCK_DB_VERSION
-      await atomicWriteJson(getDbPath(), db)
+      const dbPath = getDbPath()
+      const backupPath = getBackupPath()
+      // 写入前将上一份正常落盘文件滚动备份为 .bak（权限同锁 0o600）
+      await copyFile(dbPath, backupPath)
+        .then(() => tightenFilePermission(backupPath))
+        .catch(() => undefined)
+      await atomicWriteJson(dbPath, db, 0o600)
+      await tightenFilePermission(dbPath)
     })
     writeChain = next.then(
       () => undefined,

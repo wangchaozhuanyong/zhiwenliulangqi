@@ -5,7 +5,7 @@ import { isExtensionCaptureBusy } from './extensions/shims'
 import { isExtensionSessionUnavailable } from './extensions/runtime/lifecycle'
 import { isUpdatePreparing, isUpdateInstalling, trackUpdateWork } from './updatePreparation'
 import { app, shell, BrowserWindow, Menu, webContents, dialog, session } from 'electron'
-import { mkdirSync } from 'fs'
+import { appendFileSync, mkdirSync, statSync, truncateSync } from 'fs'
 import { join } from 'path'
 import { electronApp, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -126,6 +126,62 @@ if (isolatedUserData) {
 } else {
   // 固定 userData 目录名，确保开发启动与正式打包安装版（修改品牌名后）无损继承同一份账号/代理/登录态数据
   app.setPath('userData', join(app.getPath('appData'), 'multi-session-browser'))
+}
+
+// 主进程全局未捕获异常兜底：脱敏落盘至 userData/main-errors.log（上限 2MB、0o600），
+// 防止代理高并发 socket 偶发异常触发 Electron 裸崩弹窗导致正在操作的会话意外退出。
+const MAIN_ERROR_LOG_MAX_BYTES = 2 * 1024 * 1024
+function sanitizeErrorText(raw: string): string {
+  return raw
+    .replace(/-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g, '[REDACTED_PEM]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{20,})\b/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(password|secret|token)\s*[:=]\s*[^\s,'"]+/gi, '$1=[REDACTED]')
+}
+function recordMainProcessError(kind: string, err: unknown): void {
+  const detail =
+    err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err)
+  const safeDetail = sanitizeErrorText(detail).slice(0, 4000)
+  console.error(`[main:${kind}]`, safeDetail)
+  try {
+    const logPath = join(app.getPath('userData'), 'main-errors.log')
+    try {
+      const st = statSync(logPath)
+      if (st.size > MAIN_ERROR_LOG_MAX_BYTES) truncateSync(logPath, 0)
+    } catch {
+      // 文件不存在时忽略
+    }
+    appendFileSync(logPath, `[${new Date().toISOString()}] [${kind}] ${safeDetail}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+  } catch {
+    // 写日志失败绝不二次抛错
+  }
+}
+process.on('uncaughtException', (error) => {
+  recordMainProcessError('uncaughtException', error)
+})
+process.on('unhandledRejection', (reason) => {
+  recordMainProcessError('unhandledRejection', reason)
+})
+
+// 单实例互斥锁（基于当前 userData 目录作用域，隔离测试目录 MSB_USER_DATA 互不干扰）：
+// 防止 Windows/macOS 双击重复启动两个主进程同时踩坏 clouddock-db.json、sessions.json 与 Chromium 分区。
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  console.warn('[main] 检测到同数据目录已有实例在运行，退出重复进程以保护本地数据')
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    } else if (registry) {
+      createWindow()
+    }
+  })
 }
 
 // 在任何 Session/窗口创建前固定网络 UA 与底层 Chromium 纯英文语言环境；app.setName 仍只负责产品展示名。
@@ -487,7 +543,16 @@ function createWindow(): void {
   win.webContents.on('did-finish-load', () => showOnce('did-finish-load'))
 
   win.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    try {
+      const parsed = new URL(details.url)
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        void shell.openExternal(parsed.toString())
+      } else {
+        console.warn(`[main] 已拦截非 HTTP(S) 外部链接协议: ${parsed.protocol}`)
+      }
+    } catch {
+      console.warn('[main] 已拦截非法外部链接地址')
+    }
     return { action: 'deny' }
   })
 
@@ -562,6 +627,7 @@ app.on('browser-window-created', (_event, win) => {
 })
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.pzrvm.multisessionbrowser')
   // OS 展示名（2026-09-18 用户裁决）：app.name 随操作系统语言取短名——Windows 任务
