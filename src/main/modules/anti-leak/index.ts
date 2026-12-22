@@ -626,8 +626,11 @@ export function createAntiLeakModule(deps: {
       applyAcceptLanguageHeader(headers, acceptLang)
 
       let isGoogleAuth = false
+      let isHttpsRequest = false
       try {
-        const host = new URL(details.url).hostname.toLowerCase()
+        const parsed = new URL(details.url)
+        const host = parsed.hostname.toLowerCase()
+        isHttpsRequest = parsed.protocol === 'https:'
         isGoogleAuth =
           host === 'accounts.google.com' ||
           host === 'accounts.youtube.com' ||
@@ -652,19 +655,33 @@ export function createAntiLeakModule(deps: {
         return
       }
 
+      let secChUaKey: string | null = null
+      let secChUaMobileKey: string | null = null
+      let secChUaPlatformKey: string | null = null
       for (const k of Object.keys(headers)) {
         const lower = k.toLowerCase()
         if (lower === 'sec-ch-ua') {
           headers[k] = chromeBrandHeader
+          secChUaKey = k
         } else if (lower === 'sec-ch-ua-full-version-list') {
           headers[k] = chromeFullListHeader
         } else if (lower === 'sec-ch-ua-platform') {
           headers[k] = CHROME_PLATFORM_HINT
+          secChUaPlatformKey = k
         } else if (lower === 'sec-ch-ua-mobile') {
           headers[k] = '?0'
+          secChUaMobileKey = k
         } else if (lower === 'user-agent' && typeof headers[k] === 'string') {
           headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
         }
+      }
+
+      // Electron 调用 session.setUserAgent 后默认省略低熵 Client Hints 头；
+      // 按标准 Chrome 规范对所有非预检 HTTPS 请求主动补齐 3 个低熵头，避免 Cloudflare/风控站误判为残缺客户端
+      if (isHttpsRequest && details.method?.toUpperCase() !== 'OPTIONS') {
+        if (!secChUaKey) headers['Sec-CH-UA'] = chromeBrandHeader
+        if (!secChUaMobileKey) headers['Sec-CH-UA-Mobile'] = '?0'
+        if (!secChUaPlatformKey) headers['Sec-CH-UA-Platform'] = CHROME_PLATFORM_HINT
       }
       callback({ requestHeaders: headers })
     })

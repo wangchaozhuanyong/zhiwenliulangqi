@@ -76,8 +76,49 @@ function isRecordingCollectorUrl(url: string): boolean {
   return base.startsWith('capturePage') && base.endsWith('.html')
 }
 
-function isPureVideoRequest(details: MediaAccessPermissionRequest): boolean {
-  return details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'video'
+type PermissionKind = 'camera' | 'microphone' | 'media_av' | 'clipboard-read' | 'notifications' | 'geolocation'
+
+const AUTO_ALLOW_PERMISSIONS = new Set<string>([
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'display-capture',
+  'pointerLock',
+  'keyboardLock',
+  'storage-access',
+  'top-level-storage-access',
+  'window-management',
+  'idle-detection'
+])
+
+function isAutoAllowPermission(permission: string): boolean {
+  return AUTO_ALLOW_PERMISSIONS.has(permission)
+}
+
+function classifyMediaRequest(details: MediaAccessPermissionRequest): PermissionKind | null {
+  const types = Array.isArray(details.mediaTypes) ? details.mediaTypes : []
+  const hasVideo = types.includes('video')
+  const hasAudio = types.includes('audio')
+  if (hasVideo && hasAudio) return 'media_av'
+  if (hasVideo) return 'camera'
+  if (hasAudio) return 'microphone'
+  return null
+}
+
+function permissionLabelZh(kind: PermissionKind): string {
+  switch (kind) {
+    case 'camera':
+      return '摄像头'
+    case 'microphone':
+      return '麦克风'
+    case 'media_av':
+      return '摄像头与麦克风'
+    case 'clipboard-read':
+      return '读取剪贴板内容'
+    case 'notifications':
+      return '桌面通知'
+    case 'geolocation':
+      return '地理位置（仅在确需时放行，注意防定位关联）'
+  }
 }
 
 export function createCameraPermissionBroker(
@@ -137,45 +178,44 @@ export function createCameraPermissionBroker(
     })
   }
 
-  async function ensureSystemCameraAccess(
+  async function ensureSystemMediaAccess(
+    mediaType: 'camera' | 'microphone',
     webContents: WebContents,
     requestAlive: () => boolean
   ): Promise<boolean> {
     if (webContents.isDestroyed() || !requestAlive()) return false
     if (process.platform === 'darwin') {
-      const status = systemPreferences.getMediaAccessStatus('camera')
+      const status = systemPreferences.getMediaAccessStatus(mediaType)
       if (status === 'granted') return true
       if (status === 'not-determined') {
         try {
-          const granted = await systemPreferences.askForMediaAccess('camera')
+          const granted = await systemPreferences.askForMediaAccess(mediaType)
           if (granted) return true
           if (webContents.isDestroyed() || !requestAlive()) return false
-          await showSystemBlocked(webContents, 'darwin', 'denied')
+          if (mediaType === 'camera') await showSystemBlocked(webContents, 'darwin', 'denied')
           return false
         } catch (error) {
-          console.warn('[permissions] 请求 macOS 摄像头权限失败:', error)
+          console.warn(`[permissions] 请求 macOS ${mediaType} 权限失败:`, error)
           if (webContents.isDestroyed() || !requestAlive()) return false
-          await showSystemBlocked(webContents, 'darwin', 'unknown')
+          if (mediaType === 'camera') await showSystemBlocked(webContents, 'darwin', 'unknown')
           return false
         }
       }
       if (webContents.isDestroyed() || !requestAlive()) return false
-      await showSystemBlocked(webContents, 'darwin', status)
+      if (mediaType === 'camera') await showSystemBlocked(webContents, 'darwin', status)
       return false
     }
 
     if (process.platform === 'win32') {
-      const status = systemPreferences.getMediaAccessStatus('camera')
+      const status = systemPreferences.getMediaAccessStatus(mediaType)
       if (status === 'denied' || status === 'restricted') {
         if (webContents.isDestroyed() || !requestAlive()) return false
-        await showSystemBlocked(webContents, 'win32', status)
+        if (mediaType === 'camera') await showSystemBlocked(webContents, 'win32', status)
         return false
       }
-      // Windows 的桌面应用开关由系统在真正取流时执行；unknown/not-determined 不在站点层误拒绝。
       return true
     }
 
-    // PRODUCT 只承诺 Windows/Mac；其他平台不调用受限 API，由 Chromium/系统决定硬件结果。
     return true
   }
 
@@ -183,6 +223,7 @@ export function createCameraPermissionBroker(
     binding: SessionBinding,
     webContents: WebContents,
     origin: string,
+    kind: PermissionKind,
     requestAlive: () => boolean
   ): Promise<DecisionOutcome> {
     let sessionName: string | null = null
@@ -195,14 +236,19 @@ export function createCameraPermissionBroker(
       return { decision: 'deny', cache: false }
     }
 
+    const isCameraOnly = kind === 'camera'
     const result = await showMessage(webContents, {
       type: 'question',
-      title: t('dialogs.camera.requestTitle'),
-      message: t('dialogs.camera.requestMessage'),
-      detail: t('dialogs.camera.requestDetail', {
-        session: sessionName || binding.sessionId,
-        origin
-      }),
+      title: isCameraOnly ? t('dialogs.camera.requestTitle') : `站点权限请求 · ${permissionLabelZh(kind)}`,
+      message: isCameraOnly
+        ? t('dialogs.camera.requestMessage')
+        : `网站请求使用「${permissionLabelZh(kind)}」权限`,
+      detail: isCameraOnly
+        ? t('dialogs.camera.requestDetail', {
+            session: sessionName || binding.sessionId,
+            origin
+          })
+        : `当前账号会话：${sessionName || binding.sessionId}\n请求来源：${origin}\n\n授权仅对当前账号会话本次运行生效。`,
       buttons: [t('dialogs.camera.requestDeny'), t('dialogs.camera.requestAllow')],
       defaultId: 0,
       cancelId: 0,
@@ -213,42 +259,50 @@ export function createCameraPermissionBroker(
     }
     if (result.response !== 1) return { decision: 'deny', cache: true }
 
-    const allowed = await ensureSystemCameraAccess(webContents, requestAlive)
-    if (!isCurrent(binding) || webContents.isDestroyed() || !requestAlive()) {
-      return { decision: 'deny', cache: false }
+    if (kind === 'camera' || kind === 'media_av') {
+      const camOk = await ensureSystemMediaAccess('camera', webContents, requestAlive)
+      if (!camOk || !isCurrent(binding) || webContents.isDestroyed() || !requestAlive()) {
+        return { decision: 'deny', cache: false }
+      }
     }
-    // 系统层拒绝不缓存：用户随后在系统设置放行时，同源重试必须重走完整询问流程，
-    // 否则本次运行内的旧决定把站点静默封死；只缓存用户显式拒绝与放行结果。
-    return allowed ? { decision: 'allow', cache: true } : { decision: 'deny', cache: false }
+    if (kind === 'microphone' || kind === 'media_av') {
+      const micOk = await ensureSystemMediaAccess('microphone', webContents, requestAlive)
+      if (!micOk || !isCurrent(binding) || webContents.isDestroyed() || !requestAlive()) {
+        return { decision: 'deny', cache: false }
+      }
+    }
+    return { decision: 'allow', cache: true }
   }
 
   function resolveDecision(
     binding: SessionBinding,
     webContents: WebContents,
     origin: string,
+    kind: PermissionKind,
     requestAlive: () => boolean
   ): Promise<boolean> {
-    const cached = binding.decisions.get(origin)
+    const decisionKey = `${origin}::${kind}`
+    const cached = binding.decisions.get(decisionKey)
     if (cached) return Promise.resolve(cached === 'allow')
 
-    const existing = binding.pending.get(origin)
+    const existing = binding.pending.get(decisionKey)
     if (existing) return existing
 
-    const pending = decide(binding, webContents, origin, requestAlive)
+    const pending = decide(binding, webContents, origin, kind, requestAlive)
       .then((outcome) => {
         if (outcome.cache && isCurrent(binding)) {
-          binding.decisions.set(origin, outcome.decision)
+          binding.decisions.set(decisionKey, outcome.decision)
         }
         return outcome.decision === 'allow' && isCurrent(binding)
       })
       .catch((error) => {
-        console.warn(`[permissions] 会话 ${binding.sessionId} 的摄像头授权流程失败:`, error)
-        if (isCurrent(binding)) binding.decisions.set(origin, 'deny')
+        console.warn(`[permissions] 会话 ${binding.sessionId} 的 ${kind} 授权流程失败:`, error)
+        if (isCurrent(binding)) binding.decisions.set(decisionKey, 'deny')
         return false
       })
-    binding.pending.set(origin, pending)
+    binding.pending.set(decisionKey, pending)
     void pending.finally(() => {
-      if (binding.pending.get(origin) === pending) binding.pending.delete(origin)
+      if (binding.pending.get(decisionKey) === pending) binding.pending.delete(decisionKey)
     })
     return pending
   }
@@ -269,23 +323,39 @@ export function createCameraPermissionBroker(
 
     target.setPermissionCheckHandler(
       (_webContents, permission, requestingOrigin, details): boolean => {
-        // 剪贴板写入放行：网页复制按钮（navigator.clipboard）与复制前的 permissions.query
-        // 探测都经此路径；Chromium 仅在安全上下文暴露该 API，无会话级询问必要。
-        if (permission === 'clipboard-sanitized-write') return true
-        // HTML 全屏探测（permissions.query('fullscreen')）放行：与 request handler 同口径
-        if (permission === 'fullscreen') return true
-        // 屏幕捕获探测放行（录屏线 A'）：getDisplayMedia 前的 check 走此且 PermissionCheck
-        // 的 TS 枚举不含 'display-capture'（运行时会收到——枚举非闭集），字符串比较放行；
-        // 真正的流授予在 setDisplayMediaRequestHandler（captureView.ts），此处放行不构成越权
-        if ((permission as string) === 'display-capture') return true
-        if (!isCurrent(binding) || permission !== 'media' || details.mediaType !== 'video') {
-          return false
-        }
+        // 原生非隐私交互能力放行（复制按钮、全屏、内嵌 iframe Cookie 存储访问、指针/键盘锁、窗口管理）
+        if (isAutoAllowPermission(permission as string)) return true
+        if (!isCurrent(binding)) return false
+
         const origin = requestOrigin(
           details.securityOrigin,
           details.requestingUrl ?? requestingOrigin
         )
-        return origin !== null && binding.decisions.get(origin) === 'allow'
+        if (!origin) return false
+
+        if (permission === 'media') {
+          if (details.mediaType === 'video') {
+            return (
+              binding.decisions.get(`${origin}::camera`) === 'allow' ||
+              binding.decisions.get(`${origin}::media_av`) === 'allow'
+            )
+          }
+          if (details.mediaType === 'audio') {
+            return (
+              binding.decisions.get(`${origin}::microphone`) === 'allow' ||
+              binding.decisions.get(`${origin}::media_av`) === 'allow'
+            )
+          }
+          return binding.decisions.get(`${origin}::media_av`) === 'allow'
+        }
+        if (
+          permission === 'clipboard-read' ||
+          permission === 'notifications' ||
+          permission === 'geolocation'
+        ) {
+          return binding.decisions.get(`${origin}::${permission}`) === 'allow'
+        }
+        return false
       }
     )
 
@@ -304,68 +374,62 @@ export function createCameraPermissionBroker(
         finish(false)
       }
 
-      // 剪贴板写入放行：用户点击复制按钮即意图写入，无需会话级询问；拒绝会令
-      // navigator.clipboard.writeText 抛 NotAllowedError、复制按钮失效。
-      if (permission === 'clipboard-sanitized-write') {
+      // 原生非隐私交互权限直接放行（含 storage-access 保障 Google 结算/支付 iframe 正常读写同站登录态）
+      if (isAutoAllowPermission(permission as string)) {
         finish(true)
         return
       }
-      // HTML 全屏（视频全屏按钮等 Fullscreen API 路径）放行：浏览器语义权限、用户
-      // 手势驱动，无站点级询问必要；拒绝会让网页全屏请求静默失败（点按钮无反应）
-      if (permission === 'fullscreen') {
-        finish(true)
-        return
-      }
-      // 屏幕捕获权限放行（录屏线 A'，2026-10-10 修复轮）：采集器 view 与被录页面同
-      // 分区（分区串对齐后），其 getDisplayMedia 的权限询问经此——放行只越过「询问」
-      // 环节，真正给流的是分区 session 的 setDisplayMediaRequestHandler（captureView.ts：
-      // 请求方非采集器一律 callback({}) 拒绝），页面自身发起的请求拿不到流，零越权由该层承担
-      if (permission === 'display-capture') {
-        finish(true)
-        return
-      }
-      if (!isCurrent(binding) || permission !== 'media') {
+      if (!isCurrent(binding)) {
         finish(false)
         return
       }
-      // 录屏采集器放行（录屏线 A'，2026-10-10 修复轮）：Electron 39 的 getDisplayMedia
-      // 权限询问以 'media' 走此（冒烟实证），采集器页（capturePage-*.html，file://）发起
-      // 的视频询问直接放行——不走摄像头授权对话框；真正的流授予在分区 session 的
-      // setDisplayMediaRequestHandler（captureView.ts：请求方非采集器一律拒），页面
-      // 自身发起（含伪造同名 file:// 页）拿不到流，零越权由该层承担
+      // 录屏采集器放行（录屏线 A'）
       if (
+        permission === 'media' &&
         isRecordingCollectorUrl(webContents.getURL()) &&
         collectorGate.webContentsId === webContents.id
       ) {
         finish(true)
         return
       }
-      const details = rawDetails as MediaAccessPermissionRequest
-      if (!isPureVideoRequest(details)) {
+
+      let kind: PermissionKind | null = null
+      if (permission === 'media') {
+        kind = classifyMediaRequest(rawDetails as MediaAccessPermissionRequest)
+      } else if (
+        permission === 'clipboard-read' ||
+        permission === 'notifications' ||
+        permission === 'geolocation'
+      ) {
+        kind = permission
+      }
+      if (!kind) {
         finish(false)
         return
       }
+
+      const details = rawDetails as MediaAccessPermissionRequest
       const origin = requestOrigin(details.securityOrigin, details.requestingUrl)
       if (!origin) {
         finish(false)
         return
       }
 
-      // 对话框窗口期页面销毁或任一 frame 开始新导航均视为请求过期；保守拒绝，防旧 origin
-      // 的授权结果回填到已换页的 webContents。finish 的一次性守卫保证 callback 恰好完成一次。
       webContents.once('destroyed', abort)
       webContents.once('did-start-navigation', abort)
-      void resolveDecision(binding, webContents, origin, () => requestActive).then((allowed) => {
-        if (!allowed || !isCurrent(binding) || webContents.isDestroyed()) {
-          finish(false)
-          return
+      void resolveDecision(binding, webContents, origin, kind, () => requestActive).then(
+        (allowed) => {
+          if (!allowed || !isCurrent(binding) || webContents.isDestroyed()) {
+            finish(false)
+            return
+          }
+          if (details.isMainFrame && secureOrigin(webContents.getURL()) !== origin) {
+            finish(false)
+            return
+          }
+          finish(true)
         }
-        if (details.isMainFrame && secureOrigin(webContents.getURL()) !== origin) {
-          finish(false)
-          return
-        }
-        finish(true)
-      })
+      )
     })
   }
 

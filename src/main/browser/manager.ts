@@ -1322,14 +1322,75 @@ export function createTabManager(
       }
     })
 
-    // target=_blank / window.open 一律拒绝弹窗，转为本浏览器新 Tab（落触发页面所在的
-    // 窗格——分栏计划「焦点与命令作用域」节；宿主窗口随 Tab 归属）；
-    // URL 是页面可控输入，仅放行与地址栏一致的 scheme 白名单，其余（mailto: 等）拒绝且不建 Tab
-    wc.setWindowOpenHandler(({ url: openUrl }) => {
-      if (!isUpdatePreparing() && openUrl && isOpenableUrl(openUrl)) {
+    // 原生 Chrome 风格弹窗与新标签分流：
+    // 1. 显式弹窗（disposition === 'new-window' 或 features 含 width/height/popup，如 Google OAuth 登录弹窗、
+    //    银行 3DS 验卡弹窗、Cloud Shell 独立窗）：放行同分区独立子窗，保留 window.opener.postMessage 通信能力，
+    //    并自动继承同一会话 partition / 代理桥 / WebRTC 防泄漏策略（严禁跨账号串联）；
+    // 2. 普通 <a target="_blank"> 与无特征 window.open：继续在本浏览器同窗格开新 Tab，零弹窗打扰。
+    wc.setWindowOpenHandler((details) => {
+      if (isUpdatePreparing()) return { action: 'deny' }
+      const openUrl = details.url || ''
+      const isBlankPopupTarget = openUrl === '' || openUrl === 'about:blank'
+      const urlAllowed = isOpenableUrl(openUrl)
+      const feat = (details.features || '').toLowerCase()
+      const wantsPopupWindow =
+        details.disposition === 'new-window' ||
+        /(?:^|,|\s)(?:width|height|popup)\s*=/.test(feat) ||
+        /\bpopup\b/.test(feat)
+
+      if (wantsPopupWindow && (urlAllowed || isBlankPopupTarget)) {
+        const widthMatch = /\bwidth\s*=\s*(\d+)/.exec(feat)
+        const heightMatch = /\bheight\s*=\s*(\d+)/.exec(feat)
+        const popupW = Math.min(1280, Math.max(420, widthMatch ? Number(widthMatch[1]) : 540))
+        const popupH = Math.min(960, Math.max(480, heightMatch ? Number(heightMatch[1]) : 680))
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: popupW,
+            height: popupH,
+            minWidth: 360,
+            minHeight: 420,
+            autoHideMenuBar: true,
+            webPreferences: {
+              partition: opts.partition,
+              sandbox: true,
+              contextIsolation: true,
+              nodeIntegration: false
+            }
+          }
+        }
+      }
+
+      if (openUrl && urlAllowed) {
         newTab(openUrl, tab.windowId, tab.paneId)
       }
       return { action: 'deny' }
+    })
+
+    // 对放行的 OAuth / 3DS 子弹窗补齐嵌套跳转白名单保护，禁止打开非 http(s) 危险协议
+    wc.on('did-create-window', (childWin) => {
+      const childWc = childWin.webContents
+      childWc.setWindowOpenHandler((nested) => {
+        if (isUpdatePreparing()) return { action: 'deny' }
+        const nestedUrl = nested.url || ''
+        if (nestedUrl === '' || nestedUrl === 'about:blank' || isOpenableUrl(nestedUrl)) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              width: 520,
+              height: 660,
+              autoHideMenuBar: true,
+              webPreferences: {
+                partition: opts.partition,
+                sandbox: true,
+                contextIsolation: true,
+                nodeIntegration: false
+              }
+            }
+          }
+        }
+        return { action: 'deny' }
+      })
     })
 
     // 先激活（挂入 contentView、应用当前 bounds），再发起加载——保证首条快照已带 activeTabId
