@@ -634,18 +634,35 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
     };
 
     const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -792,18 +809,35 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -982,18 +1016,35 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -1090,7 +1141,7 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       !needMfa &&
       !needTos &&
       editBtns.length === 0 &&
-      !missingAdminText &&
+      !explicitDeniedText &&
       !accessDenied &&
       enforcementState === 'unknown' &&
       Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
@@ -1167,18 +1218,35 @@ export async function inspectApisCredentialsPage(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -1401,18 +1469,35 @@ export async function createVertexApiKeyViaCredentialsOnce(
           el.classList.contains('mdc-button--disabled') ||
           el.classList.contains('mdc-list-item--disabled')
       );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -1878,18 +1963,35 @@ export async function applyOrgPolicyServiceAppendOnce(
           el.classList.contains('mat-button-disabled') ||
           el.classList.contains('mdc-button--disabled')
       );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -1937,23 +2039,33 @@ export async function applyOrgPolicyServiceAppendOnce(
       await sleep(350);
     }
 
-    // 2. 选择「覆盖父级政策 / Override parent's policy」（仅作用于当前所选项目）
+    // 2. 选择「覆盖父资源的政策 / Override parent's policy」（仅作用于当前所选项目）
     const clickRadioMatching = async (re, excludeRe = null, root = document) => {
-      const radios = [...root.querySelectorAll('mat-radio-button, input[type="radio"], [role="radio"]')].filter(isVisible);
+      const radios = [...root.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')].filter(isVisible);
       for (const el of radios) {
-        const container = el.closest('mat-radio-button, label, .mdc-form-field, div') || el;
+        const container = el.closest('mat-radio-button, cfc-radio-button, label, .mdc-form-field') || el.parentElement || el;
         const txt = labelOf(container);
         if (!re.test(txt)) continue;
         if (excludeRe && excludeRe.test(txt)) continue;
         const input = el.tagName === 'INPUT' ? el : container.querySelector('input[type="radio"]');
-        const checked =
-          (input && input.checked === true) ||
-          el.getAttribute('aria-checked') === 'true' ||
-          el.classList.contains('mat-mdc-radio-checked');
-        if (!checked) {
+        const isCheckedNow = () =>
+          Boolean(
+            (input && input.checked === true) ||
+              el.getAttribute('aria-checked') === 'true' ||
+              container.getAttribute('aria-checked') === 'true' ||
+              container.classList.contains('mat-mdc-radio-checked') ||
+              container.classList.contains('mat-radio-checked')
+          );
+        if (!isCheckedNow()) {
           (input || el).scrollIntoView?.({ block: 'center' });
           (input || el).click();
-          await sleep(750);
+          await sleep(300);
+          if (!isCheckedNow()) {
+            const lbl = container.querySelector('label') || container;
+            lbl.click();
+            await sleep(300);
+          }
+          await sleep(450);
         }
         return true;
       }
@@ -1962,66 +2074,16 @@ export async function applyOrgPolicyServiceAppendOnce(
 
     await clickRadioMatching(/override\\s*parent|覆盖父|覆蓋父/i);
 
-    // 3. 确保存在规则（若尚无规则卡片则点「添加规则 / Add a rule」），并保持「强制执行 / 开」
+    // 等待切换「覆盖父资源的政策」后规则区域（添加规则 / 编辑规则 / 规则表单）挂载完成
     const findRuleAddBtn = () =>
       findButtons().find((el) =>
-        /^(?:\\+?\\s*)?(?:添加规则|新增規則|add\\s*a\\s*rule)$/i.test(labelOf(el))
+        /^(?:\\+?\\s*)?(?:添加规则|新增規則|添加政策规则|新增政策規則|add\\s*a?\\s*rule)$/i.test(labelOf(el))
       );
 
-    const hasEnforceRadioOrParam = () => {
-      const hasEnforce = [...document.querySelectorAll('mat-radio-button, input[type="radio"], [role="radio"]')]
-        .filter(isVisible)
-        .some((el) => {
-          const txt = labelOf(el.closest('mat-radio-button, label, .mdc-form-field, div') || el);
-          return /^(?:开|开启|開啟|on|enforce|enforced|强制执行|強制執行)(?:\\s*[（(].*[）)])?$/i.test(txt);
-        });
-      const hasParam = /allowedservices|允许的服务|允许列表|默认参数|用户定义|user[- ]?defined|参数|parameters/i.test(
-        (document.body?.innerText || '').slice(0, 14000)
-      );
-      return hasEnforce || hasParam;
-    };
-
-    if (!hasEnforceRadioOrParam()) {
-      const editRuleBtn = findButtons().find((el) =>
-        /编辑规则|編輯規則|edit\\s*rule/i.test(metaLabelOf(el))
-      );
-      if (editRuleBtn && !isDisabled(editRuleBtn)) {
-        editRuleBtn.scrollIntoView?.({ block: 'center' });
-        editRuleBtn.click();
-        await sleep(800);
-      }
-    }
-
-    if (!hasEnforceRadioOrParam()) {
-      const addRuleBtn = findRuleAddBtn();
-      if (addRuleBtn && !isDisabled(addRuleBtn)) {
-        addRuleBtn.scrollIntoView?.({ block: 'center' });
-        addRuleBtn.click();
-        await sleep(950);
-      }
-    }
-
-    // 确保规则强制执行开关为「开 / 强制执行 / On / Enforced」
-    await clickRadioMatching(
-      /^(?:开|开启|開啟|on|enforce|enforced|强制执行|強制執行)(?:\\s*[（(].*[）)])?$/i,
-      /未强制|未強制|not\\s*enforced|关|關|off/i
-    );
-
-    // 若参数区（参数 / Parameters / allowedServices）处于折叠面板状态，先展开
-    const collapsedParamHeaders = [
-      ...document.querySelectorAll('mat-expansion-panel-header[aria-expanded="false"], [role="button"][aria-expanded="false"], button[aria-expanded="false"]')
-    ].filter((el) => isVisible(el) && /allowedservices|参数|參數|parameters?|规则|規則|rule/i.test(metaLabelOf(el)));
-    for (const hdr of collapsedParamHeaders) {
-      hdr.scrollIntoView?.({ block: 'center' });
-      hdr.click();
-      await sleep(550);
-    }
-
-    // 4. 展开「参数 / allowedServices」并切到「用户定义 / 自定义 / 覆盖默认值」或点击「编辑参数」
     const findParamInputs = () => {
       const inputs = [...document.querySelectorAll('input[type="text"], input:not([type]), textarea')].filter(isVisible);
       return inputs.filter((el) => {
-        if (el.closest('cfc-search-bar, [role="search"], header')) return false;
+        if (el.closest('cfc-search-bar, [role="search"], header, nav, [role="navigation"]')) return false;
         const t = (el.getAttribute('type') || 'text').toLowerCase();
         if (['search', 'checkbox', 'radio', 'hidden'].includes(t)) return false;
         const meta = [
@@ -2037,16 +2099,157 @@ export async function applyOrgPolicyServiceAppendOnce(
         }
         return (
           /allowedservices|allowed\\s*services|service|服务|服務|值|value|项|item|参数|param|googleapis/.test(meta) ||
-          Boolean(el.closest('mat-form-field, cfc-form-field, .cfc-form-field, [class*="param"], [class*="rule"]'))
+          Boolean(el.closest('mat-form-field, cfc-form-field, .cfc-form-field, mat-expansion-panel, [class*="param"], [class*="rule"], form'))
         );
       });
     };
 
-    for (let step = 0; step < 3; step += 1) {
+    const findAddParamBtn = () =>
+      findButtons().find((el) =>
+        !el.closest('nav, [role="navigation"], header') &&
+        /^(?:\\+?\\s*)?(?:添加参数|新增參數|添加新参数|add\\s*a?\\s*parameter|add\\s*parameters?)$/i.test(labelOf(el))
+      );
+
+    const findAddItemBtn = () =>
+      findButtons().find((el) => {
+        if (el.closest('nav, [role="navigation"], header')) return false;
+        const lbl = labelOf(el);
+        if (/规则|規則|rule|条件|條件|condition|参数|參數|parameter/i.test(lbl)) return false;
+        return /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|新值|新政策值|添加新值|添加政策值|添加服务|add\\s*a?\\s*item|add\\s*a?\\s*value|new\\s*value|add\\s*new\\s*value|new\\s*policy\\s*value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
+          lbl
+        );
+      });
+
+    // 严格只检查真实可见的规则表单控件，绝不扫描页面顶部说明文字里的 "allowedServices"！
+    const hasRuleEditorOpen = () => {
+      const hasEnforceRadio = [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')]
+        .filter(isVisible)
+        .some((el) => {
+          const txt = labelOf(el.closest('mat-radio-button, cfc-radio-button, label, .mdc-form-field') || el.parentElement || el);
+          return /^(?:开|开启|開啟|关|关闭|關閉|on|off|enforce|enforced|not\\s*enforced|强制执行|強制執行|未强制执行|未強制執行|实施|實施|未实施|未實施|启用|啟用|停用)(?:\\s*[（(].*[）)])?$/i.test(
+            txt
+          );
+        });
+      const hasSwitch = [...document.querySelectorAll('mat-slide-toggle, [role="switch"]')].some(isVisible);
+      const hasCustomModeRadio = [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')]
+        .filter(isVisible)
+        .some((el) => {
+          const txt = labelOf(el.closest('mat-radio-button, cfc-radio-button, label, .mdc-form-field') || el.parentElement || el);
+          if (/parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i.test(txt)) return false;
+          return /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom|allowedservices/i.test(txt);
+        });
+      return hasEnforceRadio || hasSwitch || hasCustomModeRadio || findParamInputs().length > 0 || Boolean(findAddParamBtn()) || Boolean(findAddItemBtn());
+    };
+
+    for (let w = 0; w < 8; w += 1) {
+      if (hasRuleEditorOpen() || findRuleAddBtn()) break;
+      await sleep(350);
+    }
+
+    // 3. 确保存在并展开规则编辑器：若已有折叠规则先点「编辑规则」，否则必须点击「添加规则 / Add a rule」
+    if (!hasRuleEditorOpen()) {
+      const editRuleBtn = findButtons().find((el) =>
+        !el.closest('nav, [role="navigation"], header') &&
+        /编辑规则|編輯規則|edit\\s*rule/i.test(metaLabelOf(el))
+      );
+      if (editRuleBtn && !isDisabled(editRuleBtn)) {
+        editRuleBtn.scrollIntoView?.({ block: 'center' });
+        editRuleBtn.click();
+        for (let w = 0; w < 6; w += 1) {
+          await sleep(350);
+          if (hasRuleEditorOpen()) break;
+        }
+      }
+    }
+
+    if (!hasRuleEditorOpen()) {
+      const addRuleBtn = findRuleAddBtn();
+      if (addRuleBtn && !isDisabled(addRuleBtn)) {
+        addRuleBtn.scrollIntoView?.({ block: 'center' });
+        addRuleBtn.click();
+        for (let w = 0; w < 10; w += 1) {
+          await sleep(350);
+          if (hasRuleEditorOpen()) break;
+        }
+      }
+    }
+
+    // 确保规则强制执行开关为「开 / 强制执行 / On / Enforced」
+    await clickRadioMatching(
+      /^(?:开|开启|開啟|on|enforce|enforced|强制执行|強制執行|实施|實施|启用|啟用)(?:\\s*[（(].*[）)])?$/i,
+      /未强制|未強制|not\\s*enforced|未实施|未實施|停用|禁用|关|關|off/i
+    );
+    const enforceSwitches = [...document.querySelectorAll('mat-slide-toggle, [role="switch"]')].filter(isVisible);
+    for (const sw of enforceSwitches) {
+      const txt = metaLabelOf(sw.closest('mat-slide-toggle, label, div') || sw);
+      if (/强制|強制|enforce|实施|實施/i.test(txt)) {
+        const inp = sw.querySelector('input[type="checkbox"], button[role="switch"]') || sw;
+        const isOn = Boolean(
+          (inp && inp.checked === true) ||
+            inp.getAttribute?.('aria-checked') === 'true' ||
+            sw.getAttribute('aria-checked') === 'true' ||
+            sw.classList.contains('mat-mdc-slide-toggle-checked')
+        );
+        if (!isOn) {
+          inp.click();
+          await sleep(550);
+        }
+      }
+    }
+
+    // 若参数区（参数 / Parameters / allowedServices）处于折叠面板状态，先展开
+    const collapsedParamHeaders = [
+      ...document.querySelectorAll('mat-expansion-panel-header[aria-expanded="false"], [role="button"][aria-expanded="false"], button[aria-expanded="false"]')
+    ].filter((el) => !el.closest('nav, [role="navigation"], header') && isVisible(el) && /allowedservices|参数|參數|parameters?|规则|規則|rule/i.test(metaLabelOf(el)));
+    for (const hdr of collapsedParamHeaders) {
+      hdr.scrollIntoView?.({ block: 'center' });
+      hdr.click();
+      await sleep(550);
+    }
+
+    // 4. 展开「参数 / allowedServices」：兼容「添加参数」按钮、参数下拉选择、「用户定义/自定义」单选或复选框、「编辑参数」与「添加值」
+    for (let step = 0; step < 4; step += 1) {
+      if (findParamInputs().length > 0) break;
+
+      const addParamBtn = findAddParamBtn();
+      if (addParamBtn && !isDisabled(addParamBtn)) {
+        addParamBtn.scrollIntoView?.({ block: 'center' });
+        addParamBtn.click();
+        await sleep(650);
+        // 若弹出参数下拉列表（如 allowedServices），选中它
+        const paramOpt = [...document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container [role="menuitem"]')]
+          .filter(isVisible)
+          .find((el) => /allowedservices/i.test(labelOf(el)));
+        if (paramOpt) {
+          paramOpt.click();
+          await sleep(600);
+        }
+      }
+
+      // 若存在未选参数的参数下拉框（选择参数 / Select parameter），展开并选中 allowedServices
+      const paramDropdown = [...document.querySelectorAll('cfc-select, mat-select, [role="combobox"], button')]
+        .filter((el) => !el.closest('nav, [role="navigation"], header') && isVisible(el))
+        .find((el) => /^(?:选择参数|選取參數|select\\s*a?\\s*parameter|参数名称|parameter\\s*name)$/i.test(labelOf(el)));
+      if (paramDropdown && !isDisabled(paramDropdown)) {
+        paramDropdown.scrollIntoView?.({ block: 'center' });
+        paramDropdown.click();
+        await sleep(650);
+        const paramOpt = [...document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container [role="menuitem"]')]
+          .filter(isVisible)
+          .find((el) => /allowedservices/i.test(labelOf(el)));
+        if (paramOpt) {
+          paramOpt.click();
+          await sleep(600);
+        } else {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        }
+      }
+
       await clickRadioMatching(
         /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
-        /parent|父|inherit|继承|繼承/i
+        /parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i
       );
+
       const customCheckboxes = [...document.querySelectorAll('mat-checkbox, input[type="checkbox"], [role="checkbox"]')].filter(isVisible);
       for (const cb of customCheckboxes) {
         const ctn = cb.closest('mat-checkbox, label, .mdc-form-field, div') || cb;
@@ -2060,28 +2263,30 @@ export async function applyOrgPolicyServiceAppendOnce(
           }
         }
       }
+
       if (findParamInputs().length > 0) break;
-      const paramEditBtn = findButtons().find((el) =>
-        !el.closest('nav, [role="navigation"], header') &&
-        /^(?:\\+?\\s*)?(?:编辑参数|編輯參數|配置参数|设置参数|添加参数|edit\\s*parameters?|configure\\s*parameters?|set\\s*parameters?|add\\s*parameter|编辑|編輯|edit)$/i.test(
-          labelOf(el)
-        )
-      );
+
+      const paramEditBtn = findButtons().find((el) => {
+        if (el.closest('nav, [role="navigation"], header')) return false;
+        const lbl = labelOf(el);
+        if (/条件|條件|condition|政策|policy/i.test(lbl)) return false;
+        return /^(?:\\+?\\s*)?(?:编辑参数|編輯參數|配置参数|设置参数|edit\\s*parameters?|configure\\s*parameters?|set\\s*parameters?|编辑|編輯|edit)$/i.test(
+          lbl
+        );
+      });
       if (paramEditBtn && !isDisabled(paramEditBtn)) {
         paramEditBtn.scrollIntoView?.({ block: 'center' });
         paramEditBtn.click();
         await sleep(750);
         await clickRadioMatching(
           /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
-          /parent|父|inherit|继承|繼承/i
+          /parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i
         );
       }
+
       if (findParamInputs().length > 0) break;
-      const addItemInit = findButtons().find((el) =>
-        /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|添加服务|add\\s*item|add\\s*value|add\\s*allowed\\s*service|添加|add)$/i.test(
-          labelOf(el)
-        )
-      );
+
+      const addItemInit = findAddItemBtn();
       if (addItemInit && !isDisabled(addItemInit)) {
         addItemInit.scrollIntoView?.({ block: 'center' });
         addItemInit.click();
@@ -2105,13 +2310,6 @@ export async function applyOrgPolicyServiceAppendOnce(
       }
       return set;
     };
-
-    const findAddItemBtn = () =>
-      findButtons().find((el) =>
-        /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|添加服务|add\\s*item|add\\s*value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
-          labelOf(el)
-        )
-      );
 
     // 逐项填入缺失的 allowedServices（每条服务独占一个输入框或芯片；若为多行/JSON textarea 则按原格式追加）
     for (const svc of desiredServices) {
@@ -2169,11 +2367,11 @@ export async function applyOrgPolicyServiceAppendOnce(
       }
 
       const diagPath = (location.pathname || '').replace(/^.*orgpolicies\\//, '');
-      const diagRadios = [...document.querySelectorAll('mat-radio-button, [role="radio"], input[type="radio"]')]
+      const diagRadios = [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')]
         .filter(isVisible)
-        .map((el) => labelOf(el.closest('mat-radio-button, label, .mdc-form-field') || el).slice(0, 24))
+        .map((el) => labelOf(el.closest('mat-radio-button, cfc-radio-button, label, .mdc-form-field') || el.parentElement || el).slice(0, 24))
         .filter(Boolean)
-        .slice(0, 8);
+        .slice(0, 10);
       const diagToggles = [...document.querySelectorAll('mat-slide-toggle, [role="switch"]')]
         .filter(isVisible)
         .map((el) => labelOf(el).slice(0, 24) || 'switch')
@@ -2182,7 +2380,7 @@ export async function applyOrgPolicyServiceAppendOnce(
         .filter((el) => !el.closest('nav, header, [role="navigation"], cfc-left-nav'))
         .map((el) => labelOf(el).slice(0, 20))
         .filter(Boolean)
-        .slice(0, 16);
+        .slice(0, 18);
       const diagInputs = [...document.querySelectorAll('input, textarea')]
         .filter((el) => isVisible(el) && !el.closest('cfc-search-bar, [role="search"], header'))
         .map((el) => (el.getAttribute('type') || el.tagName.toLowerCase()) + ':' + ((el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 20)))
@@ -2222,14 +2420,21 @@ export async function applyOrgPolicyServiceAppendOnce(
       }
     }
 
-    // 6. 点击页面底部「设置政策 / Set policy / 保存 / Save」提交一次
-    const saveBtns = findButtons().filter((el) =>
-      /^(?:设置政策|設定政策|保存|儲存|set\\s*policy|save)$/i.test(labelOf(el))
-    );
+    // 6. 点击页面底部「设置政策 / Set policy / 保存 / Save」提交一次（短等表单校验解锁按钮）
+    const findSaveBtns = () =>
+      findButtons().filter((el) =>
+        /^(?:设置政策|設定政策|保存|儲存|set\\s*policy|save)$/i.test(labelOf(el))
+      );
+    let saveBtns = findSaveBtns();
+    let usableSaves = saveBtns.filter((b) => !isDisabled(b));
+    for (let w = 0; w < 5 && usableSaves.length === 0; w += 1) {
+      await sleep(500);
+      saveBtns = findSaveBtns();
+      usableSaves = saveBtns.filter((b) => !isDisabled(b));
+    }
     if (saveBtns.length === 0) {
       return { ok: false, reason: 'not_found', detail: '未找到策略提交按钮（设置政策 / Save）' };
     }
-    const usableSaves = saveBtns.filter((b) => !isDisabled(b));
     if (usableSaves.length === 0) {
       return { ok: false, reason: 'disabled', detail: '策略提交按钮处于禁用状态，请人工检查表单校验' };
     }
@@ -2264,18 +2469,35 @@ export async function clickCreateApiKeyOnce(wc: WebContents): Promise<ClickActio
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -2819,18 +3041,35 @@ export async function inspectProjectIamPage(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -3009,18 +3248,35 @@ export async function grantProjectIamRoleOnce(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -3540,18 +3796,35 @@ export async function grantOrgPolicyAdminOnce(
           el.classList.contains('mat-button-disabled') ||
           el.classList.contains('mdc-button--disabled')
       );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
@@ -3880,18 +4153,35 @@ export async function revokeOrgPolicyAdminOnce(
           el.classList.contains('mat-button-disabled') ||
           el.classList.contains('mdc-button--disabled')
       );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
     const labelOf = (el) => {
-      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
       const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
       const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
-      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
-        .map((ic) => (ic.textContent || '').trim())
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
-      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
-      if (isIconOnly && (aria || title)) return aria || title;
-      return text || aria || title;
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
     };
     const metaLabelOf = (el) =>
       [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
