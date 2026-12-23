@@ -475,7 +475,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             className="cd-btn"
             style={{ height: 30 }}
             onClick={() => setActiveView('scheduler')}
-            title="前往配置自动定时周期、并发数、错峰间隔与 Webhook 告警"
+            title="前往配置自动定时周期、采集目标分组、并发数与 Telegram 欠费通知"
           >
             ⚙ 定时策略{collectorConfig.enabled ? '（已开）' : ''}
           </button>

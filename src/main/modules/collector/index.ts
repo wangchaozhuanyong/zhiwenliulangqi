@@ -10,7 +10,6 @@ import { randomBytes } from 'node:crypto'
 import {
   COLLECTOR_CHANNELS,
   DEFAULT_COLLECTOR_CONFIG,
-  convertToUsd,
   formatCurrencyAmount,
   resolveAisCurrency,
   resolveGcpCurrency,
@@ -20,7 +19,6 @@ import {
   type CollectorLogEntry,
   type CollectorRunState,
   type CollectorStartPayload,
-  type CollectorWebhookTestResult,
   type ReadActivePageBillingResult
 } from '../../../shared/modules'
 import { WINDOW_ID_MAIN } from '../../../shared/browser'
@@ -135,8 +133,6 @@ export function normalizeCollectorConfig(raw: Partial<CollectorConfig>): Collect
         )
       ].slice(0, 200)
     : []
-  base.lowBalanceAlertThreshold = Math.max(0, Math.min(100000, Number(base.lowBalanceAlertThreshold) || 0))
-  base.webhookUrl = typeof base.webhookUrl === 'string' ? base.webhookUrl.trim().slice(0, 500) : ''
   base.lastCompletedRunAt =
     typeof base.lastCompletedRunAt === 'number' && Number.isFinite(base.lastCompletedRunAt)
       ? base.lastCompletedRunAt
@@ -260,7 +256,6 @@ export interface CollectorModule {
   collectOneAccountNow(sessionId: string): Promise<ReadActivePageBillingResult>
   stop(): CollectorRunState
   clearLogs(): CollectorRunState
-  testWebhook(urlOverride?: string): Promise<CollectorWebhookTestResult>
   initScheduler(): Promise<void>
   registerIpc(): void
   dispose(): void
@@ -449,47 +444,6 @@ export function createCollectorModule(deps: {
       state.nextScheduledAt = now + intervalMs
     }
     broadcastState()
-  }
-
-  async function postWebhook(
-    url: string,
-    bodyObj: Record<string, unknown>
-  ): Promise<CollectorWebhookTestResult> {
-    const trimmed = url.trim()
-    if (!trimmed) return { ok: false, error: '未配置 Webhook 地址' }
-    let parsed: URL
-    try {
-      parsed = new URL(trimmed)
-    } catch {
-      return { ok: false, error: 'Webhook 地址格式无效' }
-    }
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return { ok: false, error: `Webhook 仅支持 http/https 协议（当前为 ${parsed.protocol}）` }
-    }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 10_000)
-    try {
-      const resp = await fetch(parsed.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyObj),
-        signal: controller.signal
-      })
-      if (!resp.ok) {
-        return { ok: false, statusCode: resp.status, error: `HTTP ${resp.status}` }
-      }
-      return { ok: true, statusCode: resp.status }
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        return { ok: false, error: 'Webhook 请求超时（10s）' }
-      }
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error)
-      }
-    } finally {
-      clearTimeout(timer)
-    }
   }
 
   /** 若右侧工作台当前正停在该账号已加载完毕的 /billing/<ID>/payment 页面，直接复用前台只读提取，不另起隐藏窗 */
@@ -950,40 +904,24 @@ export function createCollectorModule(deps: {
   }
 
   async function notifyRoundSummary(
-    cfg: CollectorConfig,
     trigger: 'scheduled' | 'manual_batch',
     targetSessionIds?: string[]
   ): Promise<void> {
     const db = deps.storage.getCached()
-    const rates = db.exchangeRates?.rates
-    const alerts: string[] = []
+    const targetSet =
+      Array.isArray(targetSessionIds) && targetSessionIds.length > 0
+        ? new Set(targetSessionIds)
+        : null
+    let debtAccounts = 0
     for (const [sid, snap] of Object.entries(db.billingLatest)) {
-      const gCur = resolveGcpCurrency(snap)
-      const aCur = resolveAisCurrency(snap)
-      const gUsd = snap.gcpBalance !== null ? convertToUsd(snap.gcpBalance, gCur, rates) : 0
-      const aUsd = snap.aisBalance !== null ? convertToUsd(snap.aisBalance, aCur, rates) : 0
-      const trialUsd =
-        snap.gcpTrialRemaining !== null ? convertToUsd(snap.gcpTrialRemaining, gCur, rates) : 0
+      if (targetSet && !targetSet.has(sid)) continue
       const hasDebt =
         (snap.gcpBalance !== null && snap.gcpBalance < 0) ||
         (snap.aisBalance !== null && snap.aisBalance < 0)
-      const totalAvailUsd = gUsd + aUsd + trialUsd
-      if (hasDebt) {
-        const gStr =
-          snap.gcpBalance !== null ? formatCurrencyAmount(snap.gcpBalance, gCur, { signed: true }) : '—'
-        const aStr =
-          snap.aisBalance !== null ? formatCurrencyAmount(snap.aisBalance, aCur, { signed: true }) : '—'
-        alerts.push(`欠款账号 ${sid}: GCP=${gStr}, AIS=${aStr}`)
-      } else if (
-        cfg.lowBalanceAlertThreshold > 0 &&
-        (snap.gcpBalance !== null || snap.aisBalance !== null) &&
-        totalAvailUsd < cfg.lowBalanceAlertThreshold
-      ) {
-        alerts.push(`低余额账号 ${sid}: 折算综合余 $${totalAvailUsd.toFixed(2)} USD`)
-      }
+      if (hasDebt) debtAccounts += 1
     }
 
-    const summaryText = `${db.settings.appName} 本轮采集完成：共 ${state.totalCount} 账号，成功 ${state.okCount}，待人工 ${state.needLoginCount}，代理离线跳过 ${state.skippedProxyCount}，未读到 ${state.failedCount}。预警项：${alerts.length} 条`
+    const summaryText = `${db.settings.appName} 本轮采集完成：共 ${state.totalCount} 账号，成功 ${state.okCount}，待人工 ${state.needLoginCount}，代理离线跳过 ${state.skippedProxyCount}，未读到 ${state.failedCount}。欠费账号：${debtAccounts} 个`
 
     try {
       if (Notification.isSupported()) {
@@ -994,28 +932,6 @@ export function createCollectorModule(deps: {
       }
     } catch {
       // ignore desktop notification failure
-    }
-
-    if (cfg.webhookUrl) {
-      const res = await postWebhook(cfg.webhookUrl, {
-        msg_type: 'text',
-        content: { text: summaryText },
-        text: `${summaryText}${alerts.length > 0 ? `\n${alerts.slice(0, 15).join('\n')}` : ''}`,
-        summary: {
-          appName: db.settings.appName,
-          total: state.totalCount,
-          ok: state.okCount,
-          needLogin: state.needLoginCount,
-          skippedProxy: state.skippedProxyCount,
-          failed: state.failedCount,
-          alerts: alerts.slice(0, 20)
-        }
-      })
-      if (res.ok) {
-        appendLog('info', `已推送本轮账单汇总至 Webhook (HTTP ${res.statusCode})`)
-      } else {
-        appendLog('warn', `Webhook 告警推送失败：${res.error || '未知错误'}`)
-      }
     }
 
     if (deps.telegram) {
@@ -1192,7 +1108,6 @@ export function createCollectorModule(deps: {
             })
           })
           await notifyRoundSummary(
-            cfg,
             trigger,
             targets.map((t) => t.id)
           )
@@ -1252,17 +1167,6 @@ export function createCollectorModule(deps: {
       recentLogs: [...state.recentLogs],
       flaggedAccounts: [...state.flaggedAccounts]
     }
-  }
-
-  async function testWebhook(urlOverride?: string): Promise<CollectorWebhookTestResult> {
-    const db = await deps.storage.load()
-    const targetUrl = (urlOverride ?? db.collectorConfig.webhookUrl).trim()
-    const msg = `[${db.settings.appName}] Webhook 告警通道测试成功（${new Date().toLocaleString()}）`
-    return postWebhook(targetUrl, {
-      msg_type: 'text',
-      content: { text: msg },
-      text: msg
-    })
   }
 
   async function initScheduler(): Promise<void> {
@@ -1620,10 +1524,6 @@ export function createCollectorModule(deps: {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return clearLogs()
     })
-    ipcMain.handle(COLLECTOR_CHANNELS.testWebhook, (e, urlOverride?: string) => {
-      assertMainWindowSender(e.sender, deps.getMainWindow)
-      return testWebhook(urlOverride)
-    })
   }
 
   function dispose(): void {
@@ -1651,7 +1551,6 @@ export function createCollectorModule(deps: {
     collectOneAccountNow,
     stop,
     clearLogs,
-    testWebhook,
     initScheduler,
     registerIpc,
     dispose

@@ -7,6 +7,8 @@ export interface PaginationBarProps {
   pageSize: number
   pageSizeOptions?: number[]
   compact?: boolean
+  /** 紧凑模式下在较宽侧栏（>=430px）里压成单行横向分页栏，省出更多纵向列表空间 */
+  singleRow?: boolean
   unitLabel?: string
   /** 是否在只有 1 页时依然显示（紧凑模式默认总条目超过最小档才显示，表格模式建议始终显示总数） */
   alwaysShow?: boolean
@@ -20,6 +22,7 @@ export default function PaginationBar({
   pageSize,
   pageSizeOptions = [20, 50, 100, 200],
   compact = false,
+  singleRow = false,
   unitLabel = '条',
   alwaysShow = false,
   onPageChange,
@@ -53,6 +56,111 @@ export default function PaginationBar({
   }
 
   if (compact) {
+    if (singleRow) {
+      return (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '6px 10px',
+            borderTop: '1px solid var(--cd-border)',
+            background: 'var(--cd-surface-subtle)',
+            fontSize: 11,
+            color: 'var(--cd-text-muted)',
+            flexShrink: 0
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span className="cd-num" style={{ whiteSpace: 'nowrap' }}>
+              {startIdx}–{endIdx} / {total} {unitLabel}
+            </span>
+            {onPageSizeChange && (
+              <select
+                className="cd-select"
+                style={{ width: 74, height: 22, fontSize: 11, padding: '0 4px' }}
+                value={pageSize}
+                onChange={(e) => onPageSizeChange(Number(e.target.value) || pageSize)}
+              >
+                {pageSizeOptions.map((sz) => (
+                  <option key={sz} value={sz}>
+                    {sz}/页
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+              disabled={safePage <= 1}
+              title="首页"
+              onClick={() => onPageChange(1)}
+            >
+              «
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              disabled={safePage <= 1}
+              title="上一页"
+              onClick={() => onPageChange(safePage - 1)}
+            >
+              ‹
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={totalPages}
+              value={jumpDraft}
+              onChange={(e) => setJumpDraft(e.target.value)}
+              onBlur={commitJump}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitJump()
+              }}
+              aria-label="跳转页码"
+              title="输入页码按回车直达"
+              className="cd-input cd-num"
+              style={{
+                width: 40,
+                height: 22,
+                padding: '0 4px',
+                textAlign: 'center',
+                fontSize: 11
+              }}
+            />
+            <span className="cd-num" style={{ whiteSpace: 'nowrap' }}>
+              / {totalPages}
+            </span>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              disabled={safePage >= totalPages}
+              title="下一页"
+              onClick={() => onPageChange(safePage + 1)}
+            >
+              ›
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+              disabled={safePage >= totalPages}
+              title="末页"
+              onClick={() => onPageChange(totalPages)}
+            >
+              »
+            </button>
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div
         style={{

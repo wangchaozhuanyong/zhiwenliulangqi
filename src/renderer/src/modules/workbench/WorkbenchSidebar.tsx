@@ -49,7 +49,15 @@ function normalizeCardKey(card: string | undefined): string {
   return (card ?? '').replace(/[\s-]+/g, '').toLowerCase()
 }
 
-export default function WorkbenchSidebar(): React.JSX.Element {
+export interface WorkbenchSidebarProps {
+  /** 当前侧栏像素宽度（>= 430px 自动切换为两行完整卡片布局 + 单行底部常驻分页） */
+  sidebarWidth?: number
+}
+
+export default function WorkbenchSidebar({
+  sidebarWidth = 304
+}: WorkbenchSidebarProps): React.JSX.Element {
+  const isWide = sidebarWidth >= 430
   const { message } = AntdApp.useApp()
   const sessions = useSessionsStore((s) => s.sessions)
   const activeId = useSessionsStore((s) => s.activeId)
@@ -861,7 +869,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
             return (
               <div
                 key={s.id}
-                className={`cd-acc-card ${isSelected ? 'selected' : ''}`}
+                className={`cd-acc-card ${isWide ? 'wide' : ''} ${isSelected ? 'selected' : ''}`}
                 onClick={() => {
                   if (!isEditing) void selectSession(s.id)
                 }}
@@ -904,21 +912,59 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                         }}
                       />
                     ) : (
-                      <span
-                        className="cd-acc-name"
-                        title="双击或点铅笔自定义改名"
-                        onDoubleClick={(e) => {
-                          e.stopPropagation()
-                          setEditingId(s.id)
-                          setEditingName(s.name)
-                        }}
-                      >
-                        {s.name}
-                      </span>
+                      <>
+                        <span
+                          className="cd-acc-name"
+                          style={isWide ? { flexShrink: 0, maxWidth: '58%' } : undefined}
+                          title="双击或点铅笔自定义改名"
+                          onDoubleClick={(e) => {
+                            e.stopPropagation()
+                            setEditingId(s.id)
+                            setEditingName(s.name)
+                          }}
+                        >
+                          {s.name}
+                        </span>
+                        {isWide && (s.note || meta?.email || s.pageTitle) && (
+                          <span
+                            className="cd-acc-inline-note cd-mono"
+                            title={[s.note, meta?.email].filter(Boolean).join(' · ') || s.pageTitle || undefined}
+                          >
+                            · {s.note || meta?.email || s.pageTitle}
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                    {isWide && (
+                      <span
+                        className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}
+                        style={
+                          pxOffline
+                            ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)', cursor: 'pointer' }
+                            : pxOver || !boundPx
+                              ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
+                              : { cursor: 'pointer' }
+                        }
+                        title="点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openProxyPicker(s.id)
+                        }}
+                      >
+                        {!boundPx
+                          ? meta?.allowDirectBypass
+                            ? '直连·免熔断'
+                            : '未绑代理'
+                          : pxOffline
+                            ? `⚠ ${boundPx.country} 离线`
+                            : pxOver
+                              ? `${boundPx.country}·超额 ${boundPx.boundCount}/${boundPx.maxBindings}`
+                              : `${boundPx.country}·${shortType} ${boundPx.boundCount}/${boundPx.maxBindings}`}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="cd-btn-icon"
@@ -964,40 +1010,42 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                   </div>
                 </div>
 
-                <div className="cd-acc-sub">
-                  <span
-                    className="cd-mono"
-                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    title={[s.note, meta?.email].filter(Boolean).join(' · ') || s.pageTitle || undefined}
-                  >
-                    {s.note || meta?.email || s.pageTitle || '点击打开右侧真浏览器'}
-                  </span>
-                  <span
-                    className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}
-                    style={
-                      pxOffline
-                        ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)', cursor: 'pointer' }
-                        : pxOver || !boundPx
-                          ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
-                          : { cursor: 'pointer' }
-                    }
-                    title="点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      openProxyPicker(s.id)
-                    }}
-                  >
-                    {!boundPx
-                      ? meta?.allowDirectBypass
-                        ? '直连·免熔断'
-                        : '未绑代理'
-                      : pxOffline
-                        ? `⚠ ${boundPx.country} 离线`
-                        : pxOver
-                          ? `${boundPx.country}·超额 ${boundPx.boundCount}/${boundPx.maxBindings}`
-                          : `${boundPx.country}·${shortType} ${boundPx.boundCount}/${boundPx.maxBindings}`}
-                  </span>
-                </div>
+                {!isWide && (
+                  <div className="cd-acc-sub">
+                    <span
+                      className="cd-mono"
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      title={[s.note, meta?.email].filter(Boolean).join(' · ') || s.pageTitle || undefined}
+                    >
+                      {s.note || meta?.email || s.pageTitle || '点击打开右侧真浏览器'}
+                    </span>
+                    <span
+                      className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}
+                      style={
+                        pxOffline
+                          ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)', cursor: 'pointer' }
+                          : pxOver || !boundPx
+                            ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
+                            : { cursor: 'pointer' }
+                      }
+                      title="点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        openProxyPicker(s.id)
+                      }}
+                    >
+                      {!boundPx
+                        ? meta?.allowDirectBypass
+                          ? '直连·免熔断'
+                          : '未绑代理'
+                        : pxOffline
+                          ? `⚠ ${boundPx.country} 离线`
+                          : pxOver
+                            ? `${boundPx.country}·超额 ${boundPx.boundCount}/${boundPx.maxBindings}`
+                            : `${boundPx.country}·${shortType} ${boundPx.boundCount}/${boundPx.maxBindings}`}
+                    </span>
+                  </div>
+                )}
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                   {b?.gcpBalance !== null && b?.gcpBalance !== undefined && (
@@ -1208,14 +1256,15 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         )}
       </div>
 
-      {/* 百号/千号左侧栏紧凑分页条（超过最小每页数自动出现，跨页跳转自动定位当前选中号） */}
+      {/* 左侧底部分页栏（拉宽时自动单行紧凑排布且常驻显示，支持 10/20/50/100/200 条每页与页码直达） */}
       <PaginationBar
         compact
+        singleRow={isWide}
         total={visibleSessions.length}
         page={safePage}
         pageSize={pageSize}
-        pageSizeOptions={[20, 50, 100, 200]}
-        alwaysShow={sidebarDensity === 'compact' && visibleSessions.length > 20}
+        pageSizeOptions={[10, 20, 50, 100, 200]}
+        alwaysShow={isWide || visibleSessions.length > 10}
         unitLabel="个"
         onPageChange={setPage}
         onPageSizeChange={(sz) => {

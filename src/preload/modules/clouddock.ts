@@ -30,7 +30,6 @@ import {
   type CollectorConfig,
   type CollectorRunState,
   type CollectorStartPayload,
-  type CollectorWebhookTestResult,
   type CreateSavedAddressPayload,
   type CreateTwoFaPayload,
   type ExchangeRatesSnapshot,
@@ -159,7 +158,6 @@ export interface CloudDockPreloadApi {
     startNow: (payload?: CollectorStartPayload) => Promise<CollectorRunState>
     stop: () => Promise<CollectorRunState>
     clearLogs: () => Promise<CollectorRunState>
-    testWebhook: (urlOverride?: string) => Promise<CollectorWebhookTestResult>
     onStateChanged: (callback: (state: CollectorRunState) => void) => () => void
     onConfigChanged: (callback: (cfg: CollectorConfig) => void) => () => void
   }
@@ -355,7 +353,6 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       startNow: (payload) => ipcRenderer.invoke(COLLECTOR_CHANNELS.startNow, payload),
       stop: () => ipcRenderer.invoke(COLLECTOR_CHANNELS.stop),
       clearLogs: () => ipcRenderer.invoke(COLLECTOR_CHANNELS.clearLogs),
-      testWebhook: (urlOverride) => ipcRenderer.invoke(COLLECTOR_CHANNELS.testWebhook, urlOverride),
       onStateChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, st: CollectorRunState): void => {
           callback(st)

@@ -1,6 +1,6 @@
-// Phase 5 全自动定时账单采集调度中心：调度周期、并发与随机错峰间隔、省流量拦截、遇验证自动停手、实时队列进度、异常跳转与 Webhook 测试
+// Phase 5 全自动定时账单采集调度中心：调度周期、按分组定向采集、并发与随机错峰间隔、省流量拦截、遇验证自动停手、实时队列进度、异常跳转与 Telegram 联动
 import { useEffect, useMemo, useState } from 'react'
-import { App as AntdApp, Input, InputNumber, Select, Slider, Switch } from 'antd'
+import { App as AntdApp, InputNumber, Select, Slider, Switch } from 'antd'
 import { WORKSPACE_VIEW_UNGROUPED } from '../../../../shared/sessions'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
@@ -35,11 +35,8 @@ export default function SchedulerView(): React.JSX.Element {
   const startCollectorNow = useCloudDockStore((s) => s.startCollectorNow)
   const stopCollector = useCloudDockStore((s) => s.stopCollector)
   const clearCollectorLogs = useCloudDockStore((s) => s.clearCollectorLogs)
-  const testCollectorWebhook = useCloudDockStore((s) => s.testCollectorWebhook)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
-  const [webhookDraft, setWebhookDraft] = useState(config.webhookUrl)
-  const [testingHook, setTestingHook] = useState(false)
   const [flaggedFilter, setFlaggedFilter] = useState<string>('all')
   const [flaggedPage, setFlaggedPage] = useState(1)
   const [flaggedPageSize, setFlaggedPageSize] = useState(20)
@@ -114,12 +111,6 @@ export default function SchedulerView(): React.JSX.Element {
     return filteredFlagged.slice(start, start + flaggedPageSize)
   }, [filteredFlagged, safeFlaggedPage, flaggedPageSize])
 
-  const [prevWebhookUrl, setPrevWebhookUrl] = useState(config.webhookUrl)
-  if (prevWebhookUrl !== config.webhookUrl) {
-    setPrevWebhookUrl(config.webhookUrl)
-    setWebhookDraft(config.webhookUrl)
-  }
-
   const pct =
     runState.totalCount > 0
       ? Math.min(100, Math.round((runState.processedCount / runState.totalCount) * 100))
@@ -151,26 +142,6 @@ export default function SchedulerView(): React.JSX.Element {
       return
     }
     await startCollectorNow()
-  }
-
-  const handleTestWebhook = async (): Promise<void> => {
-    const url = webhookDraft.trim()
-    if (!url) {
-      message.warning('请先填写 Webhook 地址（飞书 / 钉钉 / Telegram 机器人地址）')
-      return
-    }
-    setTestingHook(true)
-    try {
-      await updateCollectorConfig({ webhookUrl: url })
-      const res = await testCollectorWebhook(url)
-      if (res.ok) {
-        message.success(`Webhook 测试推送成功（HTTP ${res.statusCode}）`)
-      } else {
-        message.error(`Webhook 测试失败：${res.error || '请检查地址或网络'}`)
-      }
-    } finally {
-      setTestingHook(false)
-    }
   }
 
   return (
@@ -432,19 +403,6 @@ export default function SchedulerView(): React.JSX.Element {
             />
           </div>
 
-          <div style={{ marginTop: 12 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              低余额预警阈值（按汇率折算美元 USD，0 = 关闭）
-            </div>
-            <InputNumber
-              min={0}
-              max={10000}
-              style={{ width: 160 }}
-              value={config.lowBalanceAlertThreshold}
-              onChange={(v) => void updateCollectorConfig({ lowBalanceAlertThreshold: v ?? 20 })}
-            />
-          </div>
-
           <div className="cd-setting-row" style={{ marginTop: 10 }}>
             <div>
               <div style={{ fontWeight: 600 }}>✈️ Telegram 自动汇总与独立欠费预警</div>
@@ -461,34 +419,6 @@ export default function SchedulerView(): React.JSX.Element {
             >
               前往设置配置
             </button>
-          </div>
-
-          <div style={{ marginTop: 12 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              其他 Webhook 告警（飞书 / 钉钉 / 自定义）
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <Input
-                value={webhookDraft}
-                onChange={(e) => setWebhookDraft(e.target.value)}
-                onBlur={() => {
-                  if (webhookDraft.trim() !== config.webhookUrl) {
-                    void updateCollectorConfig({ webhookUrl: webhookDraft.trim() })
-                  }
-                }}
-                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
-              />
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 32 }}
-                disabled={testingHook}
-                onClick={() => void handleTestWebhook()}
-              >
-                {testingHook ? '发送中...' : '测试推送'}
-              </button>
-            </div>
           </div>
         </div>
 

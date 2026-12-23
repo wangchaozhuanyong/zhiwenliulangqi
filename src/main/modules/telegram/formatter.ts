@@ -133,11 +133,45 @@ export function formatOriginalAndUsd(
 
 /**
  * 将单平台已归一化的余额（正=余，负=欠）格式化为不含原始正负混淆的直观文本：
- * - GCP 余额 8 MYR -> `GCP余 RM8.00(=$1.80)`
- * - GCP 欠费 19.59 MYR -> `🔴GCP欠费 RM19.59(=$4.40)`
- * - AS 余额 69 MYR -> `AS余 RM69.00(=$15.51)`
- * - AS 欠费 12.30 USD -> `🔴AS欠费 $12.30`
+ * - GCP 余额 8 MYR -> `余 RM8.00 (=$1.80)`
+ * - GCP 欠费 19.59 MYR -> `🔴 <b>欠费 RM19.59</b> (=$4.40)`
+ * - AS 欠费 12.30 USD -> `🔴 <b>欠费 $12.30</b>`
  */
+export function formatNormalizedPlatformLine(
+  platform: 'gcp' | 'ais',
+  balance: number | null | undefined,
+  debt: number | null | undefined,
+  currency: string,
+  rates: Record<string, number>
+): string {
+  const label = platform === 'gcp' ? 'GCP' : 'AS'
+  if (balance === null || balance === undefined || !Number.isFinite(balance)) {
+    return `• ${label}：未采集`
+  }
+  const cur = (currency || 'USD').trim().toUpperCase()
+  const actualDebt =
+    typeof debt === 'number' && Number.isFinite(debt) && debt > 0
+      ? debt
+      : balance < 0
+        ? roundCurrency(Math.abs(balance))
+        : 0
+  if (actualDebt > 0) {
+    const orig = formatCurrencyAmount(actualDebt, cur, { compact: true })
+    const usdSuffix =
+      cur === 'USD'
+        ? ''
+        : ` (=${formatCurrencyAmount(convertToUsd(actualDebt, cur, rates), 'USD', { compact: true })})`
+    return `• ${label}：🔴 <b>欠费 ${orig}</b>${usdSuffix}`
+  }
+  const orig = formatCurrencyAmount(balance, cur, { compact: true })
+  const usdSuffix =
+    cur === 'USD'
+      ? ''
+      : ` (=${formatCurrencyAmount(convertToUsd(balance, cur, rates), 'USD', { compact: true })})`
+  return `• ${label}：余 ${orig}${usdSuffix}`
+}
+
+/** 兼容旧单行格式导出（保留单测与日志可读性） */
 export function formatNormalizedPlatformStatus(
   platform: 'gcp' | 'ais',
   balance: number | null | undefined,
@@ -181,7 +215,7 @@ export function resolvePlatformDebt(
   }
 }
 
-/** 将多条 HTML 段落按条目边界打包成 <= maxLen 字符的消息分片 */
+/** 将多条 HTML 段落按条目边界打包成 <= maxLen 字符的消息分片（条目之间以空行分隔，阅读清爽不拥挤） */
 export function packTelegramChunks(
   buildHeader: (page: number, totalPages: number) => string,
   blocks: string[],
@@ -190,9 +224,10 @@ export function packTelegramChunks(
   if (blocks.length === 0) {
     return [buildHeader(1, 1)]
   }
-  // 预留分页标题行长度（约 24 字符）
+  const separator = '\n\n'
+  // 预留分页标题行长度
   const sampleHeader = buildHeader(99, 99)
-  const headerBudget = sampleHeader.length + 2
+  const headerBudget = sampleHeader.length + separator.length
   const bodyLimit = Math.max(400, maxLen - headerBudget)
 
   const groups: string[][] = []
@@ -201,7 +236,7 @@ export function packTelegramChunks(
 
   for (const rawBlock of blocks) {
     const block = rawBlock.length > bodyLimit ? `${rawBlock.slice(0, bodyLimit - 1)}…` : rawBlock
-    const addLen = current.length === 0 ? block.length : block.length + 1
+    const addLen = current.length === 0 ? block.length : block.length + separator.length
     if (current.length > 0 && currentLen + addLen > bodyLimit) {
       groups.push(current)
       current = [block]
@@ -214,7 +249,9 @@ export function packTelegramChunks(
   if (current.length > 0) groups.push(current)
 
   const totalPages = groups.length
-  return groups.map((group, idx) => `${buildHeader(idx + 1, totalPages)}\n${group.join('\n')}`)
+  return groups.map(
+    (group, idx) => `${buildHeader(idx + 1, totalPages)}${separator}${group.join(separator)}`
+  )
 }
 
 /** 构建「采集完成汇总报表」消息分片（HTML 格式，零 GCP/AS 原始正负显示） */
@@ -284,37 +321,35 @@ export function buildSummaryMessageChunks(
     const label = escapeTelegramHtml(resolveAccountLabel(item.row))
     const card = escapeTelegramHtml(formatBankCardForTarget(item.row.meta?.bankCard, cardMode))
     const b = item.row.billing
-    const gcpStr = formatNormalizedPlatformStatus(
-      'gcp',
-      b?.gcpBalance,
-      b?.gcpDebt,
-      item.gCur,
-      input.rates
-    )
-    const aisStr = formatNormalizedPlatformStatus(
-      'ais',
-      b?.aisBalance,
-      b?.aisDebt,
-      item.aCur,
-      input.rates
-    )
-    const trialPart =
-      input.includeTrialCredits && b?.gcpTrialRemaining && b.gcpTrialRemaining > 0
-        ? ` | 赠 ${formatOriginalAndUsd(b.gcpTrialRemaining, item.gCur, input.rates)}${b.gcpTrialDaysLeft !== null ? `(${b.gcpTrialDaysLeft}天)` : ''}`
-        : ''
-    const icon = item.totalRowDebtUsd > 0 ? '🔴' : item.hasData ? '✅' : '⚪'
-    return `${icon} <b>${idx + 1}.</b> <code>${label}</code> | 银行卡 <code>${card}</code>\n   ${gcpStr} ---- ${aisStr}${trialPart}`
+    const lines: string[] = [
+      `<b>${idx + 1}.</b> <code>${label}</code>`,
+      `卡号：<code>${card}</code>`,
+      formatNormalizedPlatformLine('gcp', b?.gcpBalance, b?.gcpDebt, item.gCur, input.rates),
+      formatNormalizedPlatformLine('ais', b?.aisBalance, b?.aisDebt, item.aCur, input.rates)
+    ]
+    if (input.includeTrialCredits && b?.gcpTrialRemaining && b.gcpTrialRemaining > 0) {
+      const origTrial = formatCurrencyAmount(b.gcpTrialRemaining, item.gCur, { compact: true })
+      const usdTrial =
+        item.gCur === 'USD'
+          ? ''
+          : `=${formatCurrencyAmount(convertToUsd(b.gcpTrialRemaining, item.gCur, input.rates), 'USD', { compact: true })}`
+      const daysText = b.gcpTrialDaysLeft !== null ? `${b.gcpTrialDaysLeft}天` : ''
+      const metaParen = [usdTrial, daysText].filter(Boolean).join(' · ')
+      lines.push(`• 赠金：${origTrial}${metaParen ? ` (${metaParen})` : ''}`)
+    }
+    return lines.join('\n')
   })
 
   return packTelegramChunks(
     (page, totalPages) => {
       const pageTag = totalPages > 1 ? `（第 ${page}/${totalPages} 页）` : ''
+      const summaryLine = input.includeTrialCredits
+        ? `可用 <b>${creditStr}</b> ｜ 欠费 <b>${debtStr}</b> ｜ 赠金 ${trialStr}`
+        : `可用 <b>${creditStr}</b> ｜ 欠费 <b>${debtStr}</b>`
       return [
-        `📊 <b>${escapeTelegramHtml(input.appName)} 账单采集汇总${pageTag}</b>`,
-        `🕒 ${formatNotifyTimestamp(input.nowMs)} · ${escapeTelegramHtml(input.triggerLabel)}`,
-        `📌 ${statusParts.join(' · ')}`,
-        `💰 合计可用 <b>${creditStr}</b> | 合计欠费 <b>${debtStr}</b>${input.includeTrialCredits ? ` | 赠金 ${trialStr}` : ''}`,
-        `──────────────`
+        `📊 <b>${escapeTelegramHtml(input.appName)} · 账单汇总${pageTag}</b>`,
+        `${formatNotifyTimestamp(input.nowMs)} · ${escapeTelegramHtml(input.triggerLabel)}`,
+        `<blockquote>${statusParts.join(' · ')}\n${summaryLine}</blockquote>`
       ].join('\n')
     },
     blocks,
@@ -417,8 +452,8 @@ export function evaluateDebtAlerts(params: {
       thresholdUsd,
       isEscalated,
       deltaUsd,
-      gcpLine: formatNormalizedPlatformStatus('gcp', b?.gcpBalance, b?.gcpDebt, gCur, rates),
-      aisLine: formatNormalizedPlatformStatus('ais', b?.aisBalance, b?.aisDebt, aCur, rates)
+      gcpLine: formatNormalizedPlatformLine('gcp', b?.gcpBalance, b?.gcpDebt, gCur, rates),
+      aisLine: formatNormalizedPlatformLine('ais', b?.aisBalance, b?.aisDebt, aCur, rates)
     })
   }
 
@@ -430,7 +465,7 @@ export function evaluateDebtAlerts(params: {
   return { hits, nextCooldownState: nextCooldown }
 }
 
-/** 构建「独立欠费特别预警」消息分片（只报欠费多少，绝不附带正负混淆的原始显示） */
+/** 构建「独立欠费特别预警」消息分片（按账号归并，同一账号双平台欠费合并为 1 块，绝不重复刷屏） */
 export function buildDebtAlertChunks(params: {
   appName: string
   hits: TelegramDebtAlertHit[]
@@ -446,26 +481,61 @@ export function buildDebtAlertChunks(params: {
   const gcpRule = cfg.gcpDebtThresholdUsd <= 0 ? '任意欠费(>$0)' : `≥$${cfg.gcpDebtThresholdUsd}`
   const aisRule = cfg.aisDebtThresholdUsd <= 0 ? '任意欠费(>$0)' : `≥$${cfg.aisDebtThresholdUsd}`
 
-  const blocks = hits.map((hit, idx) => {
-    const label = escapeTelegramHtml(hit.accountLabel)
-    const card = escapeTelegramHtml(formatBankCardForTarget(hit.bankCard, cardMode))
-    const debtAmt = formatOriginalAndUsd(hit.debtOriginal, hit.currency, rates)
-    const escalatedTag = hit.isEscalated ? ` ⬆️欠费扩大 +$${hit.deltaUsd.toFixed(2)}` : ''
-    return [
-      `🔴 <b>${idx + 1}.</b> <code>${label}</code> | 银行卡 <code>${card}</code>`,
-      `   ⚠️ <b>${hit.platformLabel} 欠费 ${debtAmt}</b>${escalatedTag}`,
-      `   双平台状态：${hit.gcpLine} ---- ${hit.aisLine}`
-    ].join('\n')
+  // 按账号合并：同一账号同时欠 GCP 和 AS 时只显示 1 个卡片块，简洁清晰不重复
+  const grouped = new Map<
+    string,
+    {
+      accountLabel: string
+      bankCard: string
+      gcpHit?: TelegramDebtAlertHit
+      aisHit?: TelegramDebtAlertHit
+      gcpLine: string
+      aisLine: string
+    }
+  >()
+  for (const hit of hits) {
+    const existing = grouped.get(hit.sessionId) ?? {
+      accountLabel: hit.accountLabel,
+      bankCard: hit.bankCard,
+      gcpLine: hit.gcpLine,
+      aisLine: hit.aisLine
+    }
+    if (hit.platform === 'gcp') existing.gcpHit = hit
+    else existing.aisHit = hit
+    grouped.set(hit.sessionId, existing)
+  }
+
+  const formatHitLine = (label: string, hit: TelegramDebtAlertHit): string => {
+    const cur = (hit.currency || 'USD').trim().toUpperCase()
+    const orig = formatCurrencyAmount(hit.debtOriginal, cur, { compact: true })
+    const usdSuffix =
+      cur === 'USD'
+        ? ''
+        : ` (=${formatCurrencyAmount(convertToUsd(hit.debtOriginal, cur, rates), 'USD', { compact: true })})`
+    const escalated = hit.isEscalated ? ` ⬆️+$${hit.deltaUsd.toFixed(2)}` : ''
+    return `• ${label}：🔴 <b>欠费 ${orig}</b>${usdSuffix}${escalated}`
+  }
+
+  const accountGroups = [...grouped.values()]
+  const blocks = accountGroups.map((g, idx) => {
+    const label = escapeTelegramHtml(g.accountLabel)
+    const card = escapeTelegramHtml(formatBankCardForTarget(g.bankCard, cardMode))
+    const lines: string[] = [
+      `<b>${idx + 1}.</b> <code>${label}</code>`,
+      `卡号：<code>${card}</code>`,
+      g.gcpHit ? formatHitLine('GCP', g.gcpHit) : g.gcpLine,
+      g.aisHit ? formatHitLine('AS', g.aisHit) : g.aisLine
+    ]
+    return lines.join('\n')
   })
 
   return packTelegramChunks(
     (page, totalPages) => {
       const pageTag = totalPages > 1 ? `（第 ${page}/${totalPages} 页）` : ''
       return [
-        `🚨 <b>${escapeTelegramHtml(appName)} 欠费特别预警${pageTag}</b>`,
-        `🕒 ${formatNotifyTimestamp(nowMs)} · 命中 <b>${hits.length}</b> 项`,
-        `🎯 规则：GCP ${gcpRule} · AS ${aisRule}`,
-        `──────────────`
+        `🚨 <b>${escapeTelegramHtml(appName)} · 欠费预警${pageTag}</b>`,
+        `${formatNotifyTimestamp(nowMs)} · 共 <b>${accountGroups.length}</b> 个账号命中（${hits.length} 项）`,
+        `<blockquote>阈值：GCP ${gcpRule} ｜ AS ${aisRule}</blockquote>`
       ].join('\n')
     },
     blocks,
@@ -546,21 +616,38 @@ export function buildAnomalyAlertChunks(params: {
     error: '⚠️ 未识别金额'
   }
 
+  let itemIdx = 0
   for (const item of flagged) {
+    itemIdx += 1
     const meta = accountMeta[item.sessionId]
     const label = escapeTelegramHtml(resolveAccountLabel({ sessionName: item.name, meta }))
     const card = escapeTelegramHtml(formatBankCardForTarget(meta?.bankCard, cardMode))
     blocks.push(
-      `${reasonLabel[item.reason]} <code>${label}</code> | 银行卡 <code>${card}</code>\n   ${escapeTelegramHtml(item.detail)}`
+      [
+        `<b>${itemIdx}.</b> <code>${label}</code>`,
+        `卡号：<code>${card}</code>`,
+        `• ${reasonLabel[item.reason]}：${escapeTelegramHtml(item.detail)}`
+      ].join('\n')
     )
   }
 
   for (const t of trialHits) {
+    itemIdx += 1
     const label = escapeTelegramHtml(t.accountLabel)
     const card = escapeTelegramHtml(formatBankCardForTarget(t.bankCard, cardMode))
-    const amt = formatOriginalAndUsd(t.trialRemaining, t.currency, rates)
+    const orig = formatCurrencyAmount(t.trialRemaining, t.currency, { compact: true })
+    const usd =
+      t.currency === 'USD'
+        ? ''
+        : `=${formatCurrencyAmount(convertToUsd(t.trialRemaining, t.currency, rates), 'USD', { compact: true })}`
+    const days = t.trialDaysLeft !== null ? `剩${t.trialDaysLeft}天` : ''
+    const paren = [usd, days].filter(Boolean).join(' · ')
     blocks.push(
-      `🎁 <b>赠金提醒</b> <code>${label}</code> | 银行卡 <code>${card}</code>\n   当前赠金 ${amt}${t.trialDaysLeft !== null ? `（剩 ${t.trialDaysLeft} 天）` : ''} · ${escapeTelegramHtml(t.reasons.join(' / '))}`
+      [
+        `<b>${itemIdx}.</b> <code>${label}</code>`,
+        `卡号：<code>${card}</code>`,
+        `• 🎁 赠金提醒：${orig}${paren ? ` (${paren})` : ''} · ${escapeTelegramHtml(t.reasons.join(' / '))}`
+      ].join('\n')
     )
   }
 
@@ -570,9 +657,8 @@ export function buildAnomalyAlertChunks(params: {
     (page, totalPages) => {
       const pageTag = totalPages > 1 ? `（第 ${page}/${totalPages} 页）` : ''
       return [
-        `⚠️ <b>${escapeTelegramHtml(appName)} 账号异常 / 赠金提醒${pageTag}</b>`,
-        `🕒 ${formatNotifyTimestamp(nowMs)} · 共 <b>${blocks.length}</b> 项需关注`,
-        `──────────────`
+        `⚠️ <b>${escapeTelegramHtml(appName)} · 异常与赠金提醒${pageTag}</b>`,
+        `${formatNotifyTimestamp(nowMs)} · 共 <b>${blocks.length}</b> 项需关注`
       ].join('\n')
     },
     blocks,

@@ -25,7 +25,6 @@ import {
   type CollectorConfig,
   type CollectorRunState,
   type CollectorStartPayload,
-  type CollectorWebhookTestResult,
   type CreateSavedAddressPayload,
   type CreateTwoFaPayload,
   type ExchangeRatesSnapshot,
@@ -165,7 +164,6 @@ interface CloudDockState {
   startCollectorNow: (payload?: CollectorStartPayload) => Promise<CollectorRunState>
   stopCollector: () => Promise<CollectorRunState>
   clearCollectorLogs: () => Promise<CollectorRunState>
-  testCollectorWebhook: (urlOverride?: string) => Promise<CollectorWebhookTestResult>
   // Phase 6 Vertex API Key Automation Actions
   startVtApi: (sessionId: string) => Promise<VtApiActionResult>
   resumeVtApi: (taskId: string) => Promise<VtApiActionResult>
@@ -590,10 +588,6 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     const collectorState = await window.api.cloudDock.collector.clearLogs()
     set({ collectorState })
     return collectorState
-  },
-
-  testCollectorWebhook: async (urlOverride) => {
-    return window.api.cloudDock.collector.testWebhook(urlOverride)
   },
 
   startVtApi: async (sessionId) => {

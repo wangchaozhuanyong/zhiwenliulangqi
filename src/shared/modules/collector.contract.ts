@@ -14,8 +14,6 @@ export interface CollectorConfig {
   stopOnAuthChallenge: boolean
   collectGcpVt: boolean
   collectAiStudio: boolean
-  lowBalanceAlertThreshold: number
-  webhookUrl: string
   /** 最近一次定时/完整采集结束的墙钟时间戳（用于重启软件与休眠唤醒后精准续算下次触发时间） */
   lastCompletedRunAt?: number | null
 }
@@ -32,8 +30,6 @@ export const DEFAULT_COLLECTOR_CONFIG: CollectorConfig = {
   stopOnAuthChallenge: true,
   collectGcpVt: true,
   collectAiStudio: true,
-  lowBalanceAlertThreshold: 20,
-  webhookUrl: '',
   lastCompletedRunAt: null
 }
 
@@ -79,12 +75,6 @@ export interface CollectorStartPayload {
   sessionIds?: string[]
 }
 
-export interface CollectorWebhookTestResult {
-  ok: boolean
-  statusCode?: number
-  error?: string
-}
-
 export const COLLECTOR_CHANNELS = {
   getConfig: 'clouddock:collector:get-config',
   updateConfig: 'clouddock:collector:update-config',
@@ -92,7 +82,6 @@ export const COLLECTOR_CHANNELS = {
   startNow: 'clouddock:collector:start-now',
   stop: 'clouddock:collector:stop',
   clearLogs: 'clouddock:collector:clear-logs',
-  testWebhook: 'clouddock:collector:test-webhook',
   stateChanged: 'clouddock:collector:state-changed',
   configChanged: 'clouddock:collector:config-changed'
 } as const

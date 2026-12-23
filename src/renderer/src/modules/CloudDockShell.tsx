@@ -183,7 +183,7 @@ export default function CloudDockShell(): React.JSX.Element {
             ) : (
               <>
                 <div style={{ width: sidebarWidth, flexShrink: 0, height: '100%' }}>
-                  <WorkbenchSidebar />
+                  <WorkbenchSidebar sidebarWidth={sidebarWidth} />
                 </div>
                 <div
                   className="cd-divider"

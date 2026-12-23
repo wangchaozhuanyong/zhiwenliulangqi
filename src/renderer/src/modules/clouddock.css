@@ -500,6 +500,22 @@
   background: var(--cd-bg-active);
   border-color: var(--cd-brand);
 }
+.cd-acc-card.wide {
+  padding: 6px 9px;
+  gap: 4px;
+}
+.cd-acc-card.wide .cd-mini-tag.card {
+  max-width: none;
+}
+.cd-acc-inline-note {
+  font-size: 11px;
+  color: var(--cd-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex-shrink: 1;
+}
 
 .cd-acc-name {
   font-weight: 600;
