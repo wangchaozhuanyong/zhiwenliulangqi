@@ -245,6 +245,12 @@ export function createBillingLedgerModule(deps: {
       }
 
       if (!extracted.ok) {
+        if (
+          extracted.billingAccountId &&
+          /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/i.test(extracted.billingAccountId.trim())
+        ) {
+          snap.gcpBillingAccountId = extracted.billingAccountId.trim().toUpperCase()
+        }
         if (extracted.noBillingAccount) {
           snap.gcpTrialRemaining = null
           snap.gcpTrialDaysLeft = null

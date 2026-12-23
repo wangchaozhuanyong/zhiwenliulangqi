@@ -109,7 +109,25 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutMs = FRAME_JS_TIMEO
   }
 }
 
-/** 遍历 WebContents 主帧及全部跨域 payments.google.com 子帧，提取纯文本与链接 */
+function isPaymentsEmbedUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false
+  const lower = rawUrl.toLowerCase()
+  if (
+    lower.includes('auth_warmup') ||
+    lower.startsWith('about:') ||
+    lower.startsWith('javascript:')
+  ) {
+    return false
+  }
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase()
+    return host === 'payments.google.com' || host === 'pay.google.com'
+  } catch {
+    return lower.includes('payments.google.com/') || lower.includes('pay.google.com/')
+  }
+}
+
+/** 遍历 WebContents 主帧及全部跨域 payments.google.com / pay.google.com 子帧，提取纯文本与链接 */
 export async function collectBillingFrames(wc: WebContents): Promise<FrameTextSnapshot[]> {
   if (wc.isDestroyed()) return []
   const frames = wc.mainFrame?.framesInSubtree ?? []
@@ -118,10 +136,8 @@ export async function collectBillingFrames(wc: WebContents): Promise<FrameTextSn
   for (const frame of frames) {
     if (frame.isDestroyed()) continue
     const url = frame.url || ''
-    const lower = url.toLowerCase()
     const isTop = frame === wc.mainFrame
-    const isPaymentsEmbed =
-      lower.includes('payments.google.com/payments/') && !lower.includes('auth_warmup')
+    const isPaymentsEmbed = !isTop && isPaymentsEmbedUrl(url)
 
     if (!isTop && !isPaymentsEmbed) continue
 
@@ -163,6 +179,8 @@ export interface BillingDiscoveryState {
   noBillingAccount: boolean
   billingAccountId: string | null
   hasPaymentIframeReady: boolean
+  readyPaymentFrameCount: number
+  paymentFrameCount: number
   topTextPreview: string
 }
 
@@ -178,6 +196,8 @@ export async function inspectBillingPageState(wc: WebContents): Promise<BillingD
       noBillingAccount: false,
       billingAccountId: null,
       hasPaymentIframeReady: false,
+      readyPaymentFrameCount: 0,
+      paymentFrameCount: 0,
       topTextPreview: ''
     }
   }
@@ -229,19 +249,35 @@ export async function inspectBillingPageState(wc: WebContents): Promise<BillingD
       topText.includes('同意并继续'))
 
   const payFrames = frames.filter((f) => !f.isTop && f.text.trim().length > 15)
-  const hasPaymentIframeReady = payFrames.some((f) => {
+  const readyPayFrames = payFrames.filter((f) => {
     const fl = f.text.toLowerCase()
     return (
       f.text.includes('您的余额') ||
+      f.text.includes('您有一笔余额') ||
+      f.text.includes('您的餘額') ||
+      f.text.includes('您有一筆餘額') ||
+      f.text.includes('没有结欠金额') ||
       f.text.includes('赠金余额') ||
+      f.text.includes('贈金餘額') ||
       f.text.includes('后付费') ||
+      f.text.includes('後付費') ||
       f.text.includes('预付费') ||
+      f.text.includes('預付費') ||
+      f.text.includes('随用随付') ||
       fl.includes('your balance') ||
+      fl.includes('you have a credit') ||
+      fl.includes('you have a balance') ||
+      fl.includes('no balance due') ||
       fl.includes('credit balance') ||
       fl.includes('postpaid') ||
-      fl.includes('prepaid')
+      fl.includes('prepaid') ||
+      fl.includes('pay as you go') ||
+      fl.includes('pospago') ||
+      fl.includes('prepago') ||
+      fl.includes('saldo')
     )
   })
+  const hasPaymentIframeReady = readyPayFrames.length > 0
 
   return {
     href,
@@ -250,12 +286,14 @@ export async function inspectBillingPageState(wc: WebContents): Promise<BillingD
     noBillingAccount,
     billingAccountId,
     hasPaymentIframeReady,
+    readyPaymentFrameCount: readyPayFrames.length,
+    paymentFrameCount: payFrames.length,
     topTextPreview: splitCleanLines(topText).slice(0, 10).join(' | ').slice(0, 260)
   }
 }
 
 /** 解析单个 payments.google.com 嵌入式子帧（精准区分「后付费 Google Cloud」与「预付费 Cloud Prepay / AI Studio」） */
-function parsePaymentsEmbeddedIframe(
+export function parsePaymentsEmbeddedIframe(
   frame: FrameTextSnapshot
 ): { kind: 'gcp_postpaid' | 'ai_studio_prepay'; rawText: string; amount: number; currency: string; billingAccountId: string | null } | null {
   const text = frame.text
@@ -266,86 +304,148 @@ function parsePaymentsEmbeddedIframe(
   const idMatch = BILLING_ID_RE.exec(text)
   const billingAccountId = idMatch ? idMatch[1].toUpperCase() : null
 
+  const isExplicitPostpaid =
+    lower.includes('postpaid') ||
+    lower.includes('pay as you go') ||
+    lower.includes('pospago') ||
+    text.includes('后付费') ||
+    text.includes('後付費') ||
+    text.includes('随用随付') ||
+    text.includes('隨用隨付')
+
   const isPrepayAiStudio =
-    lower.includes('cloud prepay') ||
-    lower.includes('gemini api') ||
-    lower.includes('ai studio') ||
-    lower.includes('buy credits') ||
-    lower.includes('prepaid') ||
-    text.includes('预付费') ||
-    text.includes('购买点数') ||
-    text.includes('赠金余额') ||
-    text.includes('自动充值') ||
-    text.includes('预扣服务费')
+    !isExplicitPostpaid &&
+    (lower.includes('cloud prepay') ||
+      lower.includes('gemini api') ||
+      lower.includes('ai studio') ||
+      lower.includes('buy credits') ||
+      lower.includes('prepaid') ||
+      lower.includes('prepago') ||
+      lower.includes('recarga automática') ||
+      text.includes('预付费') ||
+      text.includes('預付費') ||
+      text.includes('购买点数') ||
+      text.includes('赠金余额') ||
+      text.includes('贈金餘額') ||
+      text.includes('自动充值') ||
+      text.includes('自動儲值') ||
+      text.includes('预扣服务费'))
 
   const isPostpaidGcp =
     !isPrepayAiStudio &&
-    (lower.includes('postpaid') ||
-      lower.includes('pay as you go') ||
+    (isExplicitPostpaid ||
       lower.includes('your balance') ||
+      lower.includes('you have a credit') ||
+      lower.includes('you have a balance') ||
       lower.includes('no balance due') ||
-      text.includes('后付费') ||
-      text.includes('随用随付') ||
+      lower.includes('balance due') ||
+      lower.includes('su saldo') ||
+      lower.includes('tiene un saldo') ||
       text.includes('您的余额') ||
-      text.includes('没有结欠金额'))
+      text.includes('您有一笔余额') ||
+      text.includes('您的餘額') ||
+      text.includes('您有一筆餘額') ||
+      text.includes('没有结欠金额') ||
+      text.includes('沒有結欠金額'))
 
   if (!isPrepayAiStudio && !isPostpaidGcp) return null
 
-  // 严格只抓顶部余额区标签对应的金额，严禁误抓「起付金额 threshold」「充入了 recharged」或下方「交易历史」行
+  // 严格只抓顶部余额区标签对应的金额，严禁误抓「起付金额 threshold」「充入了 recharged」「最近一次付款」或下方「交易历史」行
   const targetLabels = isPrepayAiStudio
     ? [
         '赠金余额',
+        '贈金餘額',
         '预付余额',
+        '預付餘額',
         '可用余额',
+        '可用餘額',
         '当前余额',
         '您的余额',
         'credit balance',
         'prepaid balance',
         'available balance',
         'your balance',
-        'current balance'
+        'current balance',
+        'saldo de crédito',
+        'saldo disponible'
       ]
     : [
+        '您有一笔余额',
+        '您有一筆餘額',
         '您的余额',
+        '您的餘額',
         '当前余额',
+        '目前餘額',
+        '当前结余',
         '结欠金额',
+        '結欠金額',
         '应付金额',
+        '應付金額',
         '账单余额',
+        'you have a credit',
+        'you have a balance',
+        'your credit',
         'your balance',
         'current balance',
         'balance due',
-        'amount due'
+        'amount due',
+        'tiene un saldo',
+        'su saldo',
+        'saldo actual'
       ]
 
   const ignorePatterns = [
     '起付金额',
+    '起付金額',
     'threshold',
     '充入了',
     'recharged',
     'added ',
     '自动充值',
+    '自動儲值',
     'auto-recharge',
+    '最近一次付款',
+    '付款金额',
+    '付款金額',
+    '手动支付',
+    '手動支付',
+    'last payment',
+    'manual payment',
+    'último pago',
     '交易',
-    'transactions'
+    'transactions',
+    '验证您的支付方式',
+    '驗證您的付款方式',
+    'verify your payment'
+  ]
+
+  const zeroDuePhrases = [
+    '没有结欠金额',
+    '沒有結欠金額',
+    'no balance due',
+    'sin saldo pendiente'
   ]
 
   let candidate: string | null = null
-  for (let i = 0; i < Math.min(lines.length, 12); i += 1) {
+  for (let i = 0; i < Math.min(lines.length, 16); i += 1) {
     const l = lines[i]
     const ll = l.toLowerCase()
     if (ignorePatterns.some((ig) => ll.includes(ig))) continue
+    // 跳过「没有结欠金额 / No balance due」副标题，防止误命中「结欠金额 / balance due」
+    if (zeroDuePhrases.some((zp) => ll.includes(zp))) continue
     if (targetLabels.some((lbl) => ll.includes(lbl))) {
-      // 优先检查本行与紧随其后的下一行（Google Payments 常见两行结构：Line0="您的余额", Line1="MYR 0.00"）
+      // 优先检查本行与紧随其后的下一行（Google Payments 常见两行结构：Line0="您有一笔余额", Line1="-US$29.97"）
       candidate = matchMoneyToken(l) || matchMoneyToken(lines[i + 1] || '')
       if (candidate) break
     }
   }
 
-  // 兜底：若标题变体未命中，只在前 4 行里找首个合法金额（绝不扫描下面的交易表和说明文字）
+  // 兜底：若标题变体未命中，在前 8 行里跳过告警条/起付/充值/历史付款找首个合法金额（适配冻卡红框把余额往下顶 2~3 行的场景）
   if (!candidate) {
-    for (let i = 0; i < Math.min(lines.length, 4); i += 1) {
+    for (let i = 0; i < Math.min(lines.length, 8); i += 1) {
       const ll = lines[i].toLowerCase()
       if (ignorePatterns.some((ig) => ll.includes(ig))) continue
+      if (zeroDuePhrases.some((zp) => ll.includes(zp))) continue
       const m = matchMoneyToken(lines[i])
       if (m) {
         candidate = m
