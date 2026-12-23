@@ -2168,10 +2168,35 @@ export async function applyOrgPolicyServiceAppendOnce(
         continue;
       }
 
+      const diagPath = (location.pathname || '').replace(/^.*orgpolicies\\//, '');
+      const diagRadios = [...document.querySelectorAll('mat-radio-button, [role="radio"], input[type="radio"]')]
+        .filter(isVisible)
+        .map((el) => labelOf(el.closest('mat-radio-button, label, .mdc-form-field') || el).slice(0, 24))
+        .filter(Boolean)
+        .slice(0, 8);
+      const diagToggles = [...document.querySelectorAll('mat-slide-toggle, [role="switch"]')]
+        .filter(isVisible)
+        .map((el) => labelOf(el).slice(0, 24) || 'switch')
+        .slice(0, 4);
+      const diagBtns = findButtons()
+        .filter((el) => !el.closest('nav, header, [role="navigation"], cfc-left-nav'))
+        .map((el) => labelOf(el).slice(0, 20))
+        .filter(Boolean)
+        .slice(0, 16);
+      const diagInputs = [...document.querySelectorAll('input, textarea')]
+        .filter((el) => isVisible(el) && !el.closest('cfc-search-bar, [role="search"], header'))
+        .map((el) => (el.getAttribute('type') || el.tagName.toLowerCase()) + ':' + ((el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 20)))
+        .slice(0, 8);
       return {
         ok: false,
         reason: 'not_found',
-        detail: '未在策略编辑页找到可写入 ' + svc + ' 的 allowedServices 输入框'
+        detail:
+          '未在策略编辑页找到可写入 ' + svc + ' 的 allowedServices 输入框' +
+          ' [页=' + diagPath.slice(0, 60) +
+          ' | 单选=' + diagRadios.join('/') +
+          ' | 开关=' + diagToggles.join('/') +
+          ' | 按钮=' + diagBtns.join('/') +
+          ' | 输入=' + diagInputs.join('/') + ']'
       };
     }
 
