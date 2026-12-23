@@ -107,6 +107,11 @@ export function isGoogleAuthUrl(rawUrl: string): boolean {
   }
 }
 
+export function isValidOrganizationId(raw: string | null | undefined): raw is string {
+  if (!raw || typeof raw !== 'string') return false
+  return /^\d{6,16}$/.test(raw.trim())
+}
+
 export function extractProjectIdFromUrl(rawUrl: string): string | null {
   try {
     const u = new URL(rawUrl)
@@ -139,8 +144,12 @@ export const VT_OFFICIAL_URLS = {
     `https://console.cloud.google.com/apis/credentials?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   serviceAccounts: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  serviceAccountCreate: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   projectIam: (projectId: string): string =>
-    `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=zh-CN`
+    `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  orgIam: (organizationId: string): string =>
+    `https://console.cloud.google.com/iam-admin/iam?organizationId=${encodeURIComponent(organizationId)}&hl=zh-CN`
 } as const
 
 /** 强制清洗交付元数据对象：确保脱敏且详情 URL 严格落于 Google 官方 HTTPS 控制台 */

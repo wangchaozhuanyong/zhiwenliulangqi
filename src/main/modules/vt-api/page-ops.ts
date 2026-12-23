@@ -15,6 +15,7 @@ import {
 import { hasVertexPredictRole } from './call-test'
 import {
   extractProjectIdFromUrl,
+  isValidOrganizationId,
   isValidProjectId,
   isValidServiceAccountEmail,
   isValidUserEmail,
@@ -633,8 +634,22 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
     };
 
     const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
@@ -777,16 +792,31 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
     const buttons = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
-    const createBtns = buttons.filter((el) => {
+    const rawCreateBtns = buttons.filter((el) => {
       const txt = labelOf(el);
       return /^(?:\\+?\\s*)?(?:创建\\s*api\\s*密钥|建立\\s*api\\s*金鑰|create\\s*api\\s*key)$/i.test(txt);
     });
+    const createBtns = rawCreateBtns.filter((b) => !rawCreateBtns.some((o) => o !== b && o.contains(b)));
 
     const policyConstraintFound =
       lowerBody.includes(constraintName) ||
@@ -952,19 +982,34 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
     const buttons = [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
-    const editBtns = buttons.filter((el) => {
+    const rawEditBtns = buttons.filter((el) => {
       const txt = labelOf(el);
       return /^(?:管理政策|管理策略|编辑政策|编辑策略|管理規則|manage policy|edit policy)$/i.test(txt);
     });
+    const editBtns = rawEditBtns.filter((b) => !rawEditBtns.some((o) => o !== b && o.contains(b)));
 
-    const missingAdminText =
-      /orgpolicy\\.policy\\.set|organization policy administrator|组织政策管理员|組織政策管理員|additional permissions required|需要额外权限|需要額外權限|you don'?t have permission to edit/i.test(
+    const explicitDeniedText =
+      /orgpolicy\\.policy\\.set|additional permissions required|需要额外权限|需要額外權限|you don'?t have permission to edit|没有足够的权限修改/i.test(
         bodyText
       );
 
@@ -976,7 +1021,7 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
         !b.classList.contains('mdc-button--disabled')
     );
 
-    const canEdit = enabledEditBtns.length >= 1 && !missingAdminText;
+    const canEdit = enabledEditBtns.length >= 1 && !explicitDeniedText;
 
     // 关键：严格在「限制条件详情 / Constraint details」之前截取有效/已配置策略正文，
     // 避免把内置托管限制条件的 CEL 说明（条件 !(size(resource.targets)...)）和顶部「试运行」标签误判为复杂规则！
@@ -1122,8 +1167,22 @@ export async function inspectApisCredentialsPage(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
@@ -1342,8 +1401,22 @@ export async function createVertexApiKeyViaCredentialsOnce(
           el.classList.contains('mdc-button--disabled') ||
           el.classList.contains('mdc-list-item--disabled')
       );
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
     const setInputVal = (input, val) => {
@@ -1770,176 +1843,387 @@ export async function createVertexApiKeyViaCredentialsOnce(
   }
 }
 
-/** Step 4 写入原语：用户通过原生策略变更确认 Sheet 后，在项目级组织策略编辑页追加目标服务并提交一次 */
+/** Step 4 写入原语：在项目级组织策略编辑页保留已有 allowedServices 并追加目标服务（兼容 2026 托管限制条件列表参数 UI） */
 export async function applyOrgPolicyServiceAppendOnce(
   wc: WebContents,
-  serviceToAppend: string
+  servicesToEnsure: string[] | string
 ): Promise<ClickActionOutcome> {
   if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
-  const svcJson = JSON.stringify(serviceToAppend)
+  const normalizedList = [
+    ...new Set(
+      (Array.isArray(servicesToEnsure) ? servicesToEnsure : [servicesToEnsure])
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => /^[a-z0-9-]+\.googleapis\.com$/.test(s))
+    )
+  ]
+  if (normalizedList.length === 0) {
+    return { ok: false, reason: 'error', detail: '缺少有效的 allowedServices 服务名' }
+  }
+  const listJson = JSON.stringify(normalizedList)
 
   return (await wc.executeJavaScript(`(async () => {
-    const targetSvc = ${svcJson};
+    const desiredServices = ${listJson};
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isVisible = (el) => {
+      if (!el) return false;
       const r = el.getBoundingClientRect();
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    const dedupNested = (list) => list.filter((b) => !list.some((o) => o !== b && o.contains(b)));
+    const findButtons = (root = document) =>
+      dedupNested([...root.querySelectorAll('button, a[role="button"], a.mdc-button, [role="button"]')].filter(isVisible));
+    const setInputVal = (input, val) => {
+      const proto =
+        input.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
 
-    // 1. 若还在详情页，点击唯一「管理政策 / Manage policy」按钮或链接进入编辑页
-    const findButtons = () =>
-      [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
-
-    const editBtns = findButtons().filter((el) =>
-      /^(?:管理政策|管理策略|编辑政策|编辑策略|manage policy|edit policy)$/i.test(labelOf(el))
-    );
-    if (editBtns.length === 1) {
-      if (editBtns[0].disabled || editBtns[0].getAttribute('aria-disabled') === 'true') {
-        return { ok: false, reason: 'disabled', detail: '策略编辑按钮不可用（权限不足）' };
+    // 1. 若还在详情页，点击「管理政策 / Manage policy」进入编辑页
+    if (!/\\/edit(?:\\?|#|$)/i.test(location.href || '')) {
+      const editBtns = findButtons().filter((el) =>
+        /^(?:管理政策|管理策略|编辑政策|编辑策略|管理規則|manage policy|edit policy)$/i.test(labelOf(el))
+      );
+      if (editBtns.length >= 1) {
+        if (isDisabled(editBtns[0])) {
+          return { ok: false, reason: 'disabled', detail: '「管理政策」按钮不可用（缺少组织政策管理员权限）' };
+        }
+        editBtns[0].click();
+        for (let w = 0; w < 14; w += 1) {
+          await sleep(400);
+          if (/\\/edit(?:\\?|#|$)/i.test(location.href || '')) break;
+        }
+        await sleep(900);
       }
-      editBtns[0].click();
-      await sleep(1600);
     }
 
-    // 2. 选择「覆盖父级政策 / Override parent's policy」（仅针对所选项目）
-    const radios = [...document.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isVisible);
-    const overrideRadio = radios.find((el) => {
-      const container = el.closest('label, mat-radio-button, .mdc-form-field, div') || el;
-      const txt = labelOf(container);
-      return /override parent|覆盖父|覆蓋父|自定义|自訂|customize/i.test(txt);
-    });
-    if (overrideRadio) {
-      const checked =
-        overrideRadio.checked === true || overrideRadio.getAttribute('aria-checked') === 'true';
-      if (!checked) {
-        overrideRadio.click();
+    // 等待编辑表单单选框挂载
+    for (let w = 0; w < 10; w += 1) {
+      const radiosNow = [...document.querySelectorAll('input[type="radio"], [role="radio"], mat-radio-button')].filter(isVisible);
+      if (radiosNow.length > 0) break;
+      await sleep(350);
+    }
+
+    // 2. 选择「覆盖父级政策 / Override parent's policy」（仅作用于当前所选项目）
+    const clickRadioMatching = async (re, excludeRe = null, root = document) => {
+      const radios = [...root.querySelectorAll('mat-radio-button, input[type="radio"], [role="radio"]')].filter(isVisible);
+      for (const el of radios) {
+        const container = el.closest('mat-radio-button, label, .mdc-form-field, div') || el;
+        const txt = labelOf(container);
+        if (!re.test(txt)) continue;
+        if (excludeRe && excludeRe.test(txt)) continue;
+        const input = el.tagName === 'INPUT' ? el : container.querySelector('input[type="radio"]');
+        const checked =
+          (input && input.checked === true) ||
+          el.getAttribute('aria-checked') === 'true' ||
+          el.classList.contains('mat-mdc-radio-checked');
+        if (!checked) {
+          (input || el).scrollIntoView?.({ block: 'center' });
+          (input || el).click();
+          await sleep(750);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    await clickRadioMatching(/override\\s*parent|覆盖父|覆蓋父/i);
+
+    // 3. 确保存在规则（若尚无规则卡片则点「添加规则 / Add a rule」），并保持「强制执行 / 开」
+    const findRuleAddBtn = () =>
+      findButtons().find((el) =>
+        /^(?:\\+?\\s*)?(?:添加规则|新增規則|add\\s*a\\s*rule)$/i.test(labelOf(el))
+      );
+
+    const hasEnforceRadioOrParam = () => {
+      const hasEnforce = [...document.querySelectorAll('mat-radio-button, input[type="radio"], [role="radio"]')]
+        .filter(isVisible)
+        .some((el) => {
+          const txt = labelOf(el.closest('mat-radio-button, label, .mdc-form-field, div') || el);
+          return /^(?:开|开启|開啟|on|enforce|enforced|强制执行|強制執行)(?:\\s*[（(].*[）)])?$/i.test(txt);
+        });
+      const hasParam = /allowedservices|允许的服务|允许列表|默认参数|用户定义|user[- ]?defined|参数|parameters/i.test(
+        (document.body?.innerText || '').slice(0, 14000)
+      );
+      return hasEnforce || hasParam;
+    };
+
+    if (!hasEnforceRadioOrParam()) {
+      const editRuleBtn = findButtons().find((el) =>
+        /编辑规则|編輯規則|edit\\s*rule/i.test(metaLabelOf(el))
+      );
+      if (editRuleBtn && !isDisabled(editRuleBtn)) {
+        editRuleBtn.scrollIntoView?.({ block: 'center' });
+        editRuleBtn.click();
         await sleep(800);
       }
     }
 
-    // 3. 确认规则保持「强制执行 / Enforced」，绝不改成关闭强制
-    const bodyText = (document.body?.innerText || '').toLowerCase();
-    if (/condition\\s*:|条件规则|conditional rule/.test(bodyText)) {
-      return { ok: false, reason: 'complex', detail: '编辑页检测到条件规则，已停止自动提交' };
+    if (!hasEnforceRadioOrParam()) {
+      const addRuleBtn = findRuleAddBtn();
+      if (addRuleBtn && !isDisabled(addRuleBtn)) {
+        addRuleBtn.scrollIntoView?.({ block: 'center' });
+        addRuleBtn.click();
+        await sleep(950);
+      }
     }
 
-    // 4. 若页面有「添加规则 / Add a rule」或参数「编辑 / Edit」且尚无参数输入框，先点一次打开规则/参数编辑器
-    const findAllowedInput = () => {
+    // 确保规则强制执行开关为「开 / 强制执行 / On / Enforced」
+    await clickRadioMatching(
+      /^(?:开|开启|開啟|on|enforce|enforced|强制执行|強制執行)(?:\\s*[（(].*[）)])?$/i,
+      /未强制|未強制|not\\s*enforced|关|關|off/i
+    );
+
+    // 若参数区（参数 / Parameters / allowedServices）处于折叠面板状态，先展开
+    const collapsedParamHeaders = [
+      ...document.querySelectorAll('mat-expansion-panel-header[aria-expanded="false"], [role="button"][aria-expanded="false"], button[aria-expanded="false"]')
+    ].filter((el) => isVisible(el) && /allowedservices|参数|參數|parameters?|规则|規則|rule/i.test(metaLabelOf(el)));
+    for (const hdr of collapsedParamHeaders) {
+      hdr.scrollIntoView?.({ block: 'center' });
+      hdr.click();
+      await sleep(550);
+    }
+
+    // 4. 展开「参数 / allowedServices」并切到「用户定义 / 自定义 / 覆盖默认值」或点击「编辑参数」
+    const findParamInputs = () => {
       const inputs = [...document.querySelectorAll('input[type="text"], input:not([type]), textarea')].filter(isVisible);
       return inputs.filter((el) => {
+        if (el.closest('cfc-search-bar, [role="search"], header')) return false;
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (['search', 'checkbox', 'radio', 'hidden'].includes(t)) return false;
         const meta = [
           el.getAttribute('aria-label') || '',
           el.getAttribute('placeholder') || '',
           el.getAttribute('name') || '',
-          labelOf(el.closest('mat-form-field, .cfc-form-field, label, div') || el)
+          labelOf(el.closest('mat-form-field, .cfc-form-field, cfc-form-field, label, div') || el)
         ]
           .join(' ')
           .toLowerCase();
-        return /allowedservices|allowed\\s*services|service|服务|服務|值|value/i.test(meta);
+        if (/搜索|search|过滤|filter|条件|condition|title|标题|描述|description/.test(meta) && !/allowed|service|服务|值|value|项|item|参数|param/.test(meta)) {
+          return false;
+        }
+        return (
+          /allowedservices|allowed\\s*services|service|服务|服務|值|value|项|item|参数|param|googleapis/.test(meta) ||
+          Boolean(el.closest('mat-form-field, cfc-form-field, .cfc-form-field, [class*="param"], [class*="rule"]'))
+        );
       });
     };
 
-    let svcInputs = findAllowedInput();
-    if (svcInputs.length === 0) {
-      const addRuleOrEditBtn = findButtons().find((el) =>
-        /^(?:\\+?\\s*)?(?:添加规则|新增規則|add\\s*a\\s*rule|编辑|編輯|edit|添加值|新增值|添加服务|add\\s*value|add\\s*allowed\\s*service)$/i.test(
+    for (let step = 0; step < 3; step += 1) {
+      await clickRadioMatching(
+        /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
+        /parent|父|inherit|继承|繼承/i
+      );
+      const customCheckboxes = [...document.querySelectorAll('mat-checkbox, input[type="checkbox"], [role="checkbox"]')].filter(isVisible);
+      for (const cb of customCheckboxes) {
+        const ctn = cb.closest('mat-checkbox, label, .mdc-form-field, div') || cb;
+        const txt = labelOf(ctn);
+        if (/override\\s*default|覆盖默认|覆蓋預設|自定义参数|custom\\s*param|allowedservices/i.test(txt)) {
+          const inp = cb.tagName === 'INPUT' ? cb : ctn.querySelector('input[type="checkbox"]');
+          const checked = inp ? inp.checked : cb.getAttribute('aria-checked') === 'true';
+          if (!checked) {
+            (inp || cb).click();
+            await sleep(600);
+          }
+        }
+      }
+      if (findParamInputs().length > 0) break;
+      const paramEditBtn = findButtons().find((el) =>
+        !el.closest('nav, [role="navigation"], header') &&
+        /^(?:\\+?\\s*)?(?:编辑参数|編輯參數|配置参数|设置参数|添加参数|edit\\s*parameters?|configure\\s*parameters?|set\\s*parameters?|add\\s*parameter|编辑|編輯|edit)$/i.test(
           labelOf(el)
         )
       );
-      if (addRuleOrEditBtn) {
-        addRuleOrEditBtn.click();
+      if (paramEditBtn && !isDisabled(paramEditBtn)) {
+        paramEditBtn.scrollIntoView?.({ block: 'center' });
+        paramEditBtn.click();
         await sleep(750);
-        // 若展开了参数编辑面板，优先选择「User-defined / 用户定义」并再次点击「编辑 / 添加值」
-        const paramEditBtn = findButtons().find((el) =>
-          /^(?:编辑|編輯|edit|添加值|新增值|add\\s*value|add\\s*allowed\\s*service)$/i.test(labelOf(el))
+        await clickRadioMatching(
+          /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
+          /parent|父|inherit|继承|繼承/i
         );
-        if (paramEditBtn) {
-          paramEditBtn.click();
-          await sleep(650);
-        }
-        const userDefRadio = [...document.querySelectorAll('input[type="radio"], [role="radio"]')]
-          .filter(isVisible)
-          .find((el) => {
-            const container = el.closest('label, mat-radio-button, .mdc-form-field, div') || el;
-            return /user[- ]?defined|用户定义|使用者自訂|自定义|自訂/i.test(labelOf(container));
-          });
-        if (userDefRadio) {
-          const checked =
-            userDefRadio.checked === true || userDefRadio.getAttribute('aria-checked') === 'true';
-          if (!checked) {
-            userDefRadio.click();
-            await sleep(500);
-          }
-        }
-        svcInputs = findAllowedInput();
       }
+      if (findParamInputs().length > 0) break;
+      const addItemInit = findButtons().find((el) =>
+        /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|添加服务|add\\s*item|add\\s*value|add\\s*allowed\\s*service|添加|add)$/i.test(
+          labelOf(el)
+        )
+      );
+      if (addItemInit && !isDisabled(addItemInit)) {
+        addItemInit.scrollIntoView?.({ block: 'center' });
+        addItemInit.click();
+        await sleep(600);
+      }
+      if (findParamInputs().length > 0) break;
+      await sleep(300);
     }
 
-    if (svcInputs.length === 0) {
+    // 读取表单内当前已有的服务值（兼容独立多输入框 + chip 芯片列表 + textarea）
+    const readPresentServices = () => {
+      const set = new Set();
+      for (const inp of findParamInputs()) {
+        const hits = (inp.value || '').match(/[a-z0-9-]+\\.googleapis\\.com/gi) || [];
+        for (const h of hits) set.add(h.toLowerCase());
+      }
+      const chips = [...document.querySelectorAll('mat-chip, mat-chip-row, cfc-chip, .mdc-evolution-chip, [class*="chip"]')].filter(isVisible);
+      for (const ch of chips) {
+        const hits = (ch.textContent || '').match(/[a-z0-9-]+\\.googleapis\\.com/gi) || [];
+        for (const h of hits) set.add(h.toLowerCase());
+      }
+      return set;
+    };
+
+    const findAddItemBtn = () =>
+      findButtons().find((el) =>
+        /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|添加服务|add\\s*item|add\\s*value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
+          labelOf(el)
+        )
+      );
+
+    // 逐项填入缺失的 allowedServices（每条服务独占一个输入框或芯片；若为多行/JSON textarea 则按原格式追加）
+    for (const svc of desiredServices) {
+      if (readPresentServices().has(svc)) continue;
+
+      let inputs = findParamInputs();
+      let emptyInput = inputs.find((el) => el.tagName !== 'TEXTAREA' && !(el.value || '').trim());
+      if (!emptyInput) {
+        const addBtn = findAddItemBtn();
+        if (addBtn && !isDisabled(addBtn)) {
+          addBtn.scrollIntoView?.({ block: 'center' });
+          addBtn.click();
+          await sleep(550);
+          inputs = findParamInputs();
+          emptyInput = inputs.find((el) => el.tagName !== 'TEXTAREA' && !(el.value || '').trim());
+        }
+      }
+
+      if (emptyInput) {
+        setInputVal(emptyInput, svc);
+        const isChipInput = Boolean(
+          emptyInput.closest('mat-chip-grid, mat-chip-list, cfc-chip-input, [class*="chip"]') ||
+            emptyInput.getAttribute('role') === 'combobox'
+        );
+        if (isChipInput) {
+          emptyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+          emptyInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        }
+        emptyInput.blur();
+        await sleep(450);
+        continue;
+      }
+
+      const textarea = inputs.find((el) => el.tagName === 'TEXTAREA');
+      if (textarea) {
+        const cur = (textarea.value || '').trim();
+        let nextVal = svc;
+        if (cur.startsWith('[')) {
+          try {
+            const arr = JSON.parse(cur);
+            if (Array.isArray(arr)) {
+              if (!arr.includes(svc)) arr.push(svc);
+              nextVal = JSON.stringify(arr, null, 2);
+            }
+          } catch {
+            nextVal = cur ? cur + '\\n' + svc : svc;
+          }
+        } else {
+          nextVal = cur ? cur + '\\n' + svc : svc;
+        }
+        setInputVal(textarea, nextVal);
+        textarea.blur();
+        await sleep(450);
+        continue;
+      }
+
       return {
         ok: false,
         reason: 'not_found',
-        detail: '未在策略编辑页找到 allowedServices 输入控件，请人工核对'
+        detail: '未在策略编辑页找到可写入 ' + svc + ' 的 allowedServices 输入框'
       };
     }
 
-    // 仅向空输入框或唯一 allowedServices 框追加 aiplatform.googleapis.com（绝不覆盖已有服务）
-    const emptyInput = svcInputs.find((el) => !(el.value || '').trim());
-    const targetInput = emptyInput || (svcInputs.length === 1 ? svcInputs[0] : null);
-    if (!targetInput) {
+    const presentAfter = readPresentServices();
+    const missingAfter = desiredServices.filter((s) => !presentAfter.has(s));
+    if (missingAfter.length > 0) {
       return {
         ok: false,
-        reason: 'ambiguous',
-        detail: '匹配到多个非空策略输入框，为避免覆盖已有 allowedServices 已停手'
+        reason: 'not_found',
+        detail: 'allowedServices 写入后未能核实服务项：' + missingAfter.join(', ')
       };
     }
 
-    const curVal = (targetInput.value || '').trim();
-    const nextVal = curVal
-      ? curVal.toLowerCase().includes(targetSvc)
-        ? curVal
-        : curVal + ',' + targetSvc
-      : targetSvc;
-
-    targetInput.focus();
-    const proto =
-      targetInput.tagName === 'TEXTAREA'
-        ? window.HTMLTextAreaElement.prototype
-        : window.HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) setter.call(targetInput, nextVal);
-    else targetInput.value = nextVal;
-    targetInput.dispatchEvent(new Event('input', { bubbles: true }));
-    targetInput.dispatchEvent(new Event('change', { bubbles: true }));
-    targetInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await sleep(600);
-
-    // 5. 若有规则卡片内「完成 / Done」按钮先点一次
-    const doneBtn = findButtons().find((el) => /^(?:完成|done)$/i.test(labelOf(el)));
-    if (doneBtn) {
-      doneBtn.click();
-      await sleep(500);
+    // 5. 若规则卡片或参数弹窗内有「完成 / Done / 确定 / OK」按钮先依次确认
+    for (let c = 0; c < 2; c += 1) {
+      const doneBtn = findButtons().find((el) => /^(?:完成|done|确定|確定|ok)$/i.test(labelOf(el)));
+      if (doneBtn && !isDisabled(doneBtn)) {
+        doneBtn.scrollIntoView?.({ block: 'center' });
+        doneBtn.click();
+        await sleep(600);
+      } else {
+        break;
+      }
     }
 
-    // 6. 单次点击「设置政策 / 保存 / Set policy / Save」提交
+    // 6. 点击页面底部「设置政策 / Set policy / 保存 / Save」提交一次
     const saveBtns = findButtons().filter((el) =>
-      /^(?:设置政策|設定政策|保存|儲存|set policy|save)$/i.test(labelOf(el))
+      /^(?:设置政策|設定政策|保存|儲存|set\\s*policy|save)$/i.test(labelOf(el))
     );
     if (saveBtns.length === 0) {
       return { ok: false, reason: 'not_found', detail: '未找到策略提交按钮（设置政策 / Save）' };
     }
-    if (saveBtns.length > 1) {
-      return { ok: false, reason: 'ambiguous', detail: '匹配到多个提交按钮，为防误操作已停止' };
-    }
-    if (saveBtns[0].disabled || saveBtns[0].getAttribute('aria-disabled') === 'true') {
+    const usableSaves = saveBtns.filter((b) => !isDisabled(b));
+    if (usableSaves.length === 0) {
       return { ok: false, reason: 'disabled', detail: '策略提交按钮处于禁用状态，请人工检查表单校验' };
     }
-    saveBtns[0].click();
+    const finalSave = usableSaves[usableSaves.length - 1];
+    finalSave.scrollIntoView?.({ block: 'center' });
+    finalSave.click();
+    await sleep(1100);
+
+    // 若弹出二次确认弹窗（如「确认设置政策」），单次确认
+    const confirmDlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+    if (confirmDlgs.length === 1) {
+      const dlgBtns = findButtons(confirmDlgs[0]).filter((el) =>
+        /^(?:设置政策|設定政策|确认|確認|保存|儲存|set\\s*policy|confirm|save)$/i.test(labelOf(el))
+      );
+      if (dlgBtns.length === 1 && !isDisabled(dlgBtns[0])) {
+        dlgBtns[0].click();
+        await sleep(800);
+      }
+    }
     return { ok: true };
   })()`)) as ClickActionOutcome
 }
@@ -1955,17 +2239,33 @@ export async function clickCreateApiKeyOnce(wc: WebContents): Promise<ClickActio
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
-    const findCreateBtns = () =>
-      [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
+    const findCreateBtns = () => {
+      const raw = [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
         .filter(isVisible)
         .filter((el) =>
           /^(?:\\+?\\s*)?(?:创建\\s*api\\s*密钥|建立\\s*api\\s*金鑰|create\\s*api\\s*key)$/i.test(labelOf(el))
         );
+      return raw.filter((b) => !raw.some((o) => o !== b && o.contains(b)));
+    };
 
     const btns = findCreateBtns();
     if (btns.length === 0) {
@@ -2494,8 +2794,22 @@ export async function inspectProjectIamPage(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
 
@@ -2670,8 +2984,22 @@ export async function grantProjectIamRoleOnce(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const labelOf = (el) =>
-      ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
         .replace(/\\s+/g, ' ')
         .trim();
     const setVal = (input, val) => {
@@ -3009,5 +3337,716 @@ export async function grantProjectIamRoleOnce(
     }
 
     return { ok: true };
+  })()`)) as IamGrantOutcome
+}
+
+export interface OrgDiscoverySnapshot {
+  organizationId: string | null
+  organizationDomain: string | null
+  source: string
+}
+
+/**
+ * Step 4A 辅助探测：从当前 Google Cloud 控制台页或 /cloud-resource-manager 识别当前企业所属的 6~16 位数字组织 ID。
+ * 优先按邮箱域名（如 flashcastsdn.net）精确匹配，绝不把项目编号或文件夹 ID 误当组织 ID。
+ */
+export async function inspectOrganizationIdOnConsole(
+  wc: WebContents,
+  preferredDomain?: string | null
+): Promise<OrgDiscoverySnapshot> {
+  if (wc.isDestroyed()) {
+    return { organizationId: null, organizationDomain: null, source: 'destroyed' }
+  }
+  const domainLit = JSON.stringify((preferredDomain || '').trim().toLowerCase())
+
+  const raw = (await wc.executeJavaScript(`(async () => {
+    const preferredDomain = ${domainLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isOrgId = (v) => typeof v === 'string' && /^\\d{6,16}$/.test(v.trim());
+
+    const scanOnce = () => {
+      // 1. 当前 URL 参数
+      try {
+        const u = new URL(location.href || '');
+        const q = u.searchParams.get('organizationId')?.trim() || '';
+        if (isOrgId(q)) return { organizationId: q, organizationDomain: preferredDomain || null, source: 'url' };
+      } catch {}
+
+      // 2. 页面内带 organizationId= 或 organizations/<id> 的显式链接/属性
+      const attrEls = [
+        ...document.querySelectorAll('a[href*="organizationId="], [data-organization-id], [data-org-id], [data-resource-id*="organizations/"], [href*="organizations/"]')
+      ];
+      for (const el of attrEls) {
+        const vals = [
+          el.getAttribute('data-organization-id') || '',
+          el.getAttribute('data-org-id') || '',
+          el.getAttribute('data-resource-id') || '',
+          el.getAttribute('href') || ''
+        ];
+        for (const v of vals) {
+          if (isOrgId(v)) {
+            return { organizationId: v.trim(), organizationDomain: preferredDomain || null, source: 'attr' };
+          }
+          const m = /(?:organizationId=|organizations\\/)(\\d{6,16})\\b/i.exec(v);
+          if (m && isOrgId(m[1])) {
+            return { organizationId: m[1], organizationDomain: preferredDomain || null, source: 'href' };
+          }
+        }
+      }
+
+      // 3. 在资源管理树/项目选择器表格行中按企业域名精确匹配组织行（ID 列为纯 6~16 位数字）
+      const rows = [...document.querySelectorAll('table tr, [role="row"]')].filter(isVisible);
+      const extractRowOrgId = (row) => {
+        const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')].map((c) =>
+          (c.textContent || '').replace(/\\s+/g, ' ').trim()
+        );
+        for (const cell of cells) {
+          if (isOrgId(cell)) return cell;
+          const m = /organizations\\/(\\d{6,16})\\b/i.exec(cell);
+          if (m && isOrgId(m[1])) return m[1];
+        }
+        const rowHtml = row.getAttribute('data-id') || row.getAttribute('data-resource-id') || '';
+        const hm = /organizations\\/(\\d{6,16})\\b/i.exec(rowHtml);
+        if (hm && isOrgId(hm[1])) return hm[1];
+        return null;
+      };
+
+      if (preferredDomain) {
+        for (const row of rows) {
+          const txt = (row.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          if (!txt.includes(preferredDomain)) continue;
+          const id = extractRowOrgId(row);
+          if (id) return { organizationId: id, organizationDomain: preferredDomain, source: 'table_domain' };
+          // 兜底：若组织行用 div/span 渲染非 td 单元格，直接在包含组织域名的行内提取 8~16 位纯数字组织 ID
+          const digitMatch = txt.match(/\\b(\\d{8,16})\\b/);
+          if (digitMatch && isOrgId(digitMatch[1])) {
+            return { organizationId: digitMatch[1], organizationDomain: preferredDomain, source: 'table_domain_text' };
+          }
+        }
+      }
+
+      for (const row of rows) {
+        const txt = (row.textContent || '').replace(/\\s+/g, ' ').trim();
+        const iconHint = [...row.querySelectorAll('mat-icon, svg, [aria-label]')]
+          .map((el) => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase())
+          .join(' ');
+        const isOrgRow =
+          /domain|corporate_fare|business|organization|组织|組織/.test(iconHint) ||
+          /(?:^|\\s)(?:组织|組織|organization)(?:\\s|$)/i.test(txt);
+        if (!isOrgRow) continue;
+        const id = extractRowOrgId(row);
+        if (id) return { organizationId: id, organizationDomain: preferredDomain || null, source: 'table_org_row' };
+      }
+
+      return null;
+    };
+
+    const first = scanOnce();
+    if (first) return first;
+
+    // 4. 若在 /cloud-resource-manager 页面顶部存在组织下拉且当前未选中目标域，尝试切换到目标域后再扫一次
+    if (preferredDomain && /cloud-resource-manager/i.test(location.href || '')) {
+      const orgDrop = [...document.querySelectorAll('button, [role="combobox"], cfc-select')]
+        .filter(isVisible)
+        .find((el) => {
+          const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+          return /无组织|無組織|no\\s*organization|选择组织|select\\s*an?\\s*organization/.test(txt);
+        });
+      if (orgDrop) {
+        orgDrop.click();
+        await sleep(750);
+        const opt = [...document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container [role="menuitem"]')]
+          .filter(isVisible)
+          .find((el) => (el.textContent || '').toLowerCase().includes(preferredDomain));
+        if (opt) {
+          opt.click();
+          await sleep(1600);
+          const second = scanOnce();
+          if (second) return second;
+        } else {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        }
+      }
+    }
+
+    return { organizationId: null, organizationDomain: preferredDomain || null, source: 'not_found' };
+  })()`)) as OrgDiscoverySnapshot
+
+  return {
+    organizationId: isValidOrganizationId(raw?.organizationId) ? raw.organizationId.trim() : null,
+    organizationDomain: raw?.organizationDomain ? redactSensitiveText(raw.organizationDomain).slice(0, 120) : null,
+    source: raw?.source || 'unknown'
+  }
+}
+
+/**
+ * Step 4A 组织管理员授权原语：在 /iam-admin/iam?organizationId=<orgId> 页面为当前已登录组织管理员
+ * 临时授予 roles/orgpolicy.policyAdmin（组织政策管理员）。仅使用官方「授予访问权限」UI；
+ * 若当前账号不是组织管理员（按钮禁用或缺失），立即返回 permission_denied 绝不强行绕过。
+ */
+export async function grantOrgPolicyAdminOnce(
+  wc: WebContents,
+  targetEmail: string
+): Promise<IamGrantOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
+  const emailLit = JSON.stringify(targetEmail.trim().toLowerCase())
+
+  return (await wc.executeJavaScript(`(async () => {
+    const targetEmail = ${emailLit};
+    const targetRoleId = 'roles/orgpolicy.policyAdmin';
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    const setVal = (input, val) => {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // 0. 等待组织 IAM 工具栏与表格挂载完成（冷启动或代理较慢时 Angular 渲染可能耗时 4~10 秒）
+    let topGrantBtns = [];
+    for (let wait = 0; wait < 22; wait += 1) {
+      const pageLowerNow = (document.body?.innerText || '').slice(0, 12000).toLowerCase();
+      if (/resourcemanager\\.organizations\\.setiampolicy|permission denied|您没有足够的权限|没有足够的权限/.test(pageLowerNow)) {
+        return { ok: false, reason: 'permission_denied', detail: '当前账号无组织级 IAM 修改权限' };
+      }
+      const allButtonsNow = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+      const grantBtnsNow = allButtonsNow.filter((el) =>
+        /^(?:\\+?\\s*)?(?:授予访问权限|授予存取權|grant\\s*access)$/i.test(labelOf(el))
+      );
+      topGrantBtns = grantBtnsNow.filter((b) => !grantBtnsNow.some((o) => o !== b && o.contains(b)));
+      if (topGrantBtns.length > 0) break;
+      const hasSpinner = Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+      const hasTableRows = document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"]').length > 0;
+      if (!hasSpinner && hasTableRows && wait >= 4) break;
+      await sleep(500);
+    }
+
+    // 1. 校验唯一可用的「授予访问权限 / Grant access」按钮
+    if (topGrantBtns.length === 0) {
+      return { ok: false, reason: 'permission_denied', detail: '组织 IAM 页未找到可用的「授予访问权限」按钮（当前身份非组织管理员）' };
+    }
+    if (isDisabled(topGrantBtns[0])) {
+      return { ok: false, reason: 'permission_denied', detail: '组织 IAM「授予访问权限」按钮处于禁用态（当前身份无权修改组织 IAM）' };
+    }
+
+    topGrantBtns[0].click();
+    await sleep(1100);
+
+    const findDrawer = () => {
+      const panels = [
+        ...document.querySelectorAll(
+          'cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container, form'
+        )
+      ].filter((el) => {
+        if (!isVisible(el)) return false;
+        const txt = (el.innerText || '').toLowerCase();
+        return /new\\s*principals?|新的主账号|新的主體|assign\\s*roles?|分配角色|指派角色|select\\s*a\\s*role|选择角色|選取角色/.test(
+          txt
+        );
+      });
+      if (panels.length === 0) return document.body;
+      return panels.find((p) => !panels.some((o) => o !== p && p.contains(o))) || panels[panels.length - 1];
+    };
+
+    const drawer = findDrawer();
+    const drawerLower = (drawer.innerText || '').toLowerCase();
+    if (/resourcemanager\\.organizations\\.setiampolicy|permission denied|没有足够的权限/.test(drawerLower)) {
+      return { ok: false, reason: 'permission_denied', detail: '当前账号缺少组织级 IAM setIamPolicy 权限' };
+    }
+
+    // 2. 在「新的主账号 / New principals」填入当前组织管理员邮箱
+    const inputs = [...drawer.querySelectorAll('input[type="text"], input:not([type]), textarea')].filter(isVisible);
+    const principalInput =
+      inputs.find((el) => {
+        const meta = (
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '') +
+          ' ' +
+          (el.getAttribute('name') || '') +
+          ' ' +
+          labelOf(el.closest('mat-form-field, .cfc-form-field, label, div') || el)
+        ).toLowerCase();
+        return /new\\s*principals?|principals?|新的主账号|主账号|新的主體|主體|成员|成員/.test(meta);
+      }) || inputs[0];
+
+    if (!principalInput) {
+      return { ok: false, reason: 'not_found', detail: '组织授权抽屉未找到「新的主账号」输入框' };
+    }
+
+    setVal(principalInput, targetEmail);
+    await sleep(600);
+
+    const acOption = [...document.querySelectorAll('[role="option"], mat-option')]
+      .filter(isVisible)
+      .find((el) => (el.textContent || '').toLowerCase().includes(targetEmail));
+    if (acOption) {
+      acOption.click();
+      await sleep(450);
+    } else {
+      principalInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      principalInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      principalInput.blur();
+      await sleep(500);
+    }
+
+    // 3. 打开「选择角色 / Select a role」并精确选中「组织政策管理员 / Organization Policy Administrator」
+    const roleTrigger = [...drawer.querySelectorAll('button, [role="combobox"], [role="button"], input')]
+      .filter(isVisible)
+      .find((el) => {
+        const txt = (
+          (el.innerText || el.textContent || '') +
+          ' ' +
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '')
+        )
+          .replace(/\\s+/g, ' ')
+          .trim();
+        return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+      });
+
+    if (!roleTrigger) {
+      return { ok: false, reason: 'not_found', detail: '组织授权抽屉未找到「选择角色」控件' };
+    }
+
+    roleTrigger.click();
+    await sleep(750);
+
+    const getRolePickerScopes = () => {
+      const overlayScopes = [
+        ...document.querySelectorAll(
+          '.cdk-overlay-pane, .cdk-overlay-container, [role="listbox"], [role="menu"], .cfc-menu-panel, mat-menu-panel, cfc-role-picker, cfc-select-menu'
+        )
+      ].filter((el) => isVisible(el) && !el.contains(drawer));
+      if (overlayScopes.length > 0) return overlayScopes;
+      return drawer !== document.body ? [drawer] : [];
+    };
+
+    const findRoleOptions = () => {
+      const scopes = getRolePickerScopes();
+      if (scopes.length === 0) return [];
+      const seen = new Set();
+      const exactMatched = [];
+      const fallbackMatched = [];
+      for (const scope of scopes) {
+        const candidates = [...scope.querySelectorAll('mat-option, [role="option"], [role="menuitem"], li, button, tr')];
+        for (const el of candidates) {
+          if (seen.has(el) || !isVisible(el)) continue;
+          if (el.tagName === 'TR' && el.closest('table') && !el.closest('.cdk-overlay-container, .cfc-menu-panel, cfc-role-picker, [role="listbox"], [role="menu"]')) {
+            continue;
+          }
+          const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+          const titleTxt = (
+            (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+          )
+            .replace(/\\s+/g, ' ')
+            .trim();
+          if (/^(?:organization\\s*policy\\s*administrator|组织政策管理员|組織政策管理員)$/i.test(titleTxt)) {
+            seen.add(el);
+            exactMatched.push(el);
+            continue;
+          }
+          const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!fullTxt || fullTxt.length > 320) continue;
+          const matchesAdmin =
+            /^(?:organization\\s*policy\\s*administrator|组织政策管理员|組織政策管理員)(?:\\s|$|[（(,:：])/i.test(titleTxt) ||
+            fullTxt.toLowerCase().includes(targetRoleId.toLowerCase());
+          const excluded =
+            /viewer|查看者|檢視者|troubleshooter|问题排查|問題排解|custom|自定义|自訂|tag|标签|標籤/i.test(
+              titleTxt || fullTxt
+            );
+          if (matchesAdmin && !excluded) {
+            seen.add(el);
+            fallbackMatched.push(el);
+          }
+        }
+      }
+      return exactMatched.length > 0 ? exactMatched : fallbackMatched;
+    };
+
+    const findRoleFilterInput = () => {
+      const overlayRoots = [
+        ...document.querySelectorAll('.cdk-overlay-pane, .cdk-overlay-container, [role="listbox"], [role="menu"], [role="dialog"]')
+      ].filter(isVisible);
+      const searchIn = (root) =>
+        [...root.querySelectorAll('input')].filter(isVisible).filter((el) => {
+          if (el === principalInput) return false;
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          if (['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t)) return false;
+          const meta = (
+            (el.getAttribute('aria-label') || '') +
+            ' ' +
+            (el.getAttribute('placeholder') || '') +
+            ' ' +
+            (el.getAttribute('name') || '')
+          ).toLowerCase();
+          return /filter|过滤|筛选|篩選|搜索|search|role|角色|服务|service|权限|permission/.test(meta);
+        });
+      for (let idx = overlayRoots.length - 1; idx >= 0; idx -= 1) {
+        const hits = searchIn(overlayRoots[idx]);
+        if (hits.length > 0) return hits[hits.length - 1];
+        const anyInputs = [...overlayRoots[idx].querySelectorAll('input')].filter(isVisible).filter((el) => {
+          if (el === principalInput) return false;
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          return !['checkbox', 'radio', 'hidden', 'submit', 'button'].includes(t);
+        });
+        if (anyInputs.length > 0) return anyInputs[anyInputs.length - 1];
+      }
+      const drawerHits = searchIn(drawer);
+      return drawerHits.length > 0 ? drawerHits[drawerHits.length - 1] : null;
+    };
+
+    let readyFilter = null;
+    for (let w = 0; w < 10; w += 1) {
+      readyFilter = findRoleFilterInput();
+      if (readyFilter) break;
+      await sleep(350);
+    }
+
+    let roleOptions = [];
+    const queries = [targetRoleId, 'Organization Policy Administrator', '组织政策管理员', '組織政策管理員'];
+    for (const q of queries) {
+      const filterInput = findRoleFilterInput() || readyFilter;
+      if (filterInput) {
+        setVal(filterInput, '');
+        await sleep(150);
+        setVal(filterInput, q);
+        filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'r', bubbles: true }));
+      }
+      for (let poll = 0; poll < 10; poll += 1) {
+        await sleep(450);
+        roleOptions = findRoleOptions();
+        if (roleOptions.length > 0) break;
+      }
+      if (roleOptions.length > 0) break;
+
+      // 若出现「查看其他结果 / View more results」先点展开再查
+      const scopes = getRolePickerScopes();
+      for (const scope of scopes) {
+        const moreBtn = [...scope.querySelectorAll('button, a, mat-option, [role="option"], [role="button"]')]
+          .filter(isVisible)
+          .find((el) => /查看其他结果|查看更多结果|檢視其他結果|view\\s*(?:more|other)\\s*results|show\\s*more/i.test(labelOf(el)));
+        if (moreBtn) {
+          moreBtn.click();
+          await sleep(900);
+          roleOptions = findRoleOptions();
+          break;
+        }
+      }
+      if (roleOptions.length > 0) break;
+    }
+
+    if (roleOptions.length === 0) {
+      return {
+        ok: false,
+        reason: 'not_found',
+        detail: '组织角色选择器中未匹配到「组织政策管理员 / Organization Policy Administrator (roles/orgpolicy.policyAdmin)」'
+      };
+    }
+
+    const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
+    (topRoleOptions[0] || roleOptions[0]).click();
+    await sleep(700);
+
+    // 4. 在授权抽屉点击唯一的「保存 / Save」提交一次
+    const freshDrawer = findDrawer();
+    const saveScopes = [
+      freshDrawer,
+      freshDrawer.closest('.cdk-overlay-pane, cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container'),
+      document.querySelector('.cdk-overlay-container')
+    ].filter(Boolean);
+    let topSaveBtns = [];
+    for (const scope of saveScopes) {
+      const saveBtns = [...scope.querySelectorAll('button, [role="button"]')]
+        .filter(isVisible)
+        .filter((el) => /^(?:保存|儲存|save)$/i.test(labelOf(el)));
+      topSaveBtns = saveBtns.filter((b) => !saveBtns.some((o) => o !== b && o.contains(b)));
+      if (topSaveBtns.length > 0) break;
+    }
+
+    if (topSaveBtns.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '组织授权抽屉未找到「保存 / Save」按钮' };
+    }
+    const saveBtn = topSaveBtns[0];
+    if (isDisabled(saveBtn)) {
+      return { ok: false, reason: 'disabled', detail: '组织授权抽屉「保存」按钮不可点击' };
+    }
+
+    saveBtn.click();
+    await sleep(2200);
+
+    const postText = (document.body?.innerText || '').slice(0, 12000).toLowerCase();
+    if (/resourcemanager\\.organizations\\.setiampolicy|permission denied|policy update failed|没有足够的权限/.test(postText)) {
+      return { ok: false, reason: 'permission_denied', detail: '提交保存组织 IAM 策略被拒绝' };
+    }
+
+    return { ok: true };
+  })()`)) as IamGrantOutcome
+}
+
+/**
+ * Step 4A 清理原语：在 /iam-admin/iam?organizationId=<orgId> 页面仅撤回 targetEmail 的
+ * 「组织政策管理员 / Organization Policy Administrator (roles/orgpolicy.policyAdmin)」角色，
+ * 严格不动其他任何组织角色（例如绝不触碰 Organization Administrator / 组织管理员）。
+ */
+export async function revokeOrgPolicyAdminOnce(
+  wc: WebContents,
+  targetEmail: string
+): Promise<IamGrantOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
+  const emailLit = JSON.stringify(targetEmail.trim().toLowerCase())
+
+  return (await wc.executeJavaScript(`(async () => {
+    const targetEmail = ${emailLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const labelOf = (el) => {
+      const text = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      const iconText = [...el.querySelectorAll('mat-icon, .material-icons, .google-material-icons')]
+        .map((ic) => (ic.textContent || '').trim())
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const isIconOnly = !text || (Boolean(iconText) && text === iconText);
+      if (isIconOnly && (aria || title)) return aria || title;
+      return text || aria || title;
+    };
+    const metaLabelOf = (el) =>
+      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
+        .join(' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    const setVal = (input, val) => {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const findPrincipalRow = () => {
+      const rows = [...document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"], [role="row"]')].filter(isVisible);
+      return rows.find((row) => (row.textContent || '').toLowerCase().includes(targetEmail)) || null;
+    };
+
+    // 等待组织 IAM 主表加载完成（最多 10 秒），避免冷渲染未结束就误判未定位到账号
+    let row = null;
+    for (let wait = 0; wait < 20; wait += 1) {
+      row = findPrincipalRow();
+      if (row) break;
+      const hasAnyRows = document.querySelectorAll('table tbody tr, [role="rowgroup"] [role="row"]').length > 0;
+      const hasSpinner = Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+      if (hasAnyRows && !hasSpinner && wait >= 3) break;
+      await sleep(500);
+    }
+
+    // 确保处于「按主账号查看 / View by principals」视图
+    if (!row) {
+      const byPrincipalTab = [...document.querySelectorAll('button, [role="tab"], a')]
+        .filter(isVisible)
+        .find((el) => /按主账号查看|依主體檢視|view\\s*by\\s*principals/i.test(labelOf(el)));
+      if (byPrincipalTab) {
+        byPrincipalTab.click();
+        await sleep(900);
+        row = findPrincipalRow();
+      }
+    }
+
+    // 若表格分页较多未直接出现，用表头过滤框定位目标邮箱
+    if (!row) {
+      const filterInput = [...document.querySelectorAll('input')].filter(isVisible).find((el) => {
+        if (el.closest('cfc-search-bar, [role="search"], header')) return false;
+        const meta = (
+          (el.getAttribute('aria-label') || '') +
+          ' ' +
+          (el.getAttribute('placeholder') || '') +
+          ' ' +
+          (el.getAttribute('name') || '')
+        ).toLowerCase();
+        return /filter|过滤|篩選|筛选|搜索|search/.test(meta);
+      });
+      if (filterInput) {
+        setVal(filterInput, targetEmail);
+        filterInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        await sleep(1200);
+        row = findPrincipalRow();
+      }
+    }
+
+    if (!row) {
+      return { ok: false, reason: 'not_found', detail: '组织 IAM 表格中未定位到账号 ' + targetEmail };
+    }
+
+    // 点击该主账号行内的「编辑主账号 / Edit principal」铅笔按钮
+    const rowButtons = [...row.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const editBtn =
+      rowButtons.find((b) => {
+        const meta = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + labelOf(b)).toLowerCase();
+        return /编辑|編輯|edit/.test(meta);
+      }) ||
+      rowButtons.find((b) =>
+        [...b.querySelectorAll('mat-icon, svg')].some((ic) => /edit|create|pencil/i.test((ic.textContent || '') + ' ' + (ic.getAttribute('data-icon-name') || '')))
+      );
+
+    if (!editBtn || isDisabled(editBtn)) {
+      return { ok: false, reason: 'permission_denied', detail: '未能点击该账号的「编辑主账号」按钮' };
+    }
+
+    editBtn.scrollIntoView?.({ block: 'center' });
+    editBtn.click();
+    await sleep(1200);
+
+    // 定位打开的「编辑权限 / Edit access」侧滑抽屉
+    const panels = [
+      ...document.querySelectorAll('cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container, form')
+    ].filter((el) => {
+      if (!isVisible(el)) return false;
+      const txt = (el.innerText || '').toLowerCase();
+      return txt.includes(targetEmail) || /编辑权限|編輯存取權|edit\\s*access|分配角色|assign\\s*roles/.test(txt);
+    });
+    const drawer =
+      panels.find((p) => !panels.some((o) => o !== p && p.contains(o))) ||
+      panels[panels.length - 1] ||
+      document.body;
+
+    // 找出抽屉里所有单个角色的删除垃圾桶按钮
+    const isDeleteRoleBtn = (btn) => {
+      const aria = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + labelOf(btn)).toLowerCase();
+      if (/删除角色|移除角色|刪除角色|delete\\s*role|remove\\s*role/.test(aria)) return true;
+      const iconText = [...btn.querySelectorAll('mat-icon, svg')]
+        .map((ic) => ((ic.textContent || '') + ' ' + (ic.getAttribute('data-icon-name') || '')).toLowerCase())
+        .join(' ');
+      return /delete|trash|remove_circle/.test(iconText) && !/删除主账号|delete\\s*principal|移除主账号/.test(aria);
+    };
+
+    const allDelBtns = [...drawer.querySelectorAll('button, [role="button"]')].filter((b) => isVisible(b) && isDeleteRoleBtn(b));
+    const topDelBtns = allDelBtns.filter((b) => !allDelBtns.some((o) => o !== b && o.contains(b)));
+
+    const matchesPolicyAdminRole = (txt) => {
+      const clean = (txt || '').replace(/\\s+/g, ' ').trim();
+      const hasPolicyAdmin =
+        /组织政策管理员|組織政策管理員|organization\\s*policy\\s*administrator|roles\\/orgpolicy\\.policyadmin/i.test(clean);
+      const hasOtherDangerous =
+        /\\borganization\\s+administrator\\b|组织管理员|組織管理員|billing\\s*account|结算账号|所有者|\\bowner\\b/i.test(clean);
+      return hasPolicyAdmin && !hasOtherDangerous;
+    };
+
+    // 对每个删除按钮向上寻找仅包裹该单条角色的最近容器（绝不跨多条角色）
+    let removedCount = 0;
+    for (const delBtn of topDelBtns) {
+      let node = delBtn.parentElement;
+      let singleRoleContainer = null;
+      for (let depth = 0; depth < 6 && node && node !== drawer; depth += 1) {
+        const innerDels = topDelBtns.filter((d) => node.contains(d));
+        if (innerDels.length > 1) break;
+        const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (txt.length >= 4 && txt.length <= 260) {
+          singleRoleContainer = node;
+          if (/组织政策管理员|組織政策管理員|organization\\s*policy\\s*administrator|roles\\/orgpolicy\\.policyadmin/i.test(txt)) {
+            break;
+          }
+        }
+        node = node.parentElement;
+      }
+
+      if (singleRoleContainer && matchesPolicyAdminRole(singleRoleContainer.innerText || singleRoleContainer.textContent || '')) {
+        delBtn.scrollIntoView?.({ block: 'center' });
+        delBtn.click();
+        removedCount += 1;
+        await sleep(500);
+      }
+    }
+
+    if (removedCount === 0) {
+      // 已不存在该角色，取消关闭抽屉即可
+      const cancelBtn = [...drawer.querySelectorAll('button, [role="button"]')]
+        .filter(isVisible)
+        .find((b) => /^(?:取消|cancel|关闭|close)$/i.test(labelOf(b)));
+      if (cancelBtn) cancelBtn.click();
+      return { ok: true, detail: '账号当前已无组织政策管理员角色，无需撤回' };
+    }
+
+    // 点击「保存 / Save」提交撤回
+    const saveScopes = [
+      drawer,
+      drawer.closest('.cdk-overlay-pane, cfc-side-panel, cfc-panel, mat-sidenav, [role="dialog"], mat-dialog-container'),
+      document.querySelector('.cdk-overlay-container')
+    ].filter(Boolean);
+    let topSaveBtns = [];
+    for (const scope of saveScopes) {
+      const saveBtns = [...scope.querySelectorAll('button, [role="button"]')]
+        .filter(isVisible)
+        .filter((el) => /^(?:保存|儲存|save)$/i.test(labelOf(el)));
+      topSaveBtns = saveBtns.filter((b) => !saveBtns.some((o) => o !== b && o.contains(b)));
+      if (topSaveBtns.length > 0) break;
+    }
+
+    if (topSaveBtns.length === 0 || isDisabled(topSaveBtns[0])) {
+      return { ok: false, reason: 'not_found', detail: '撤回角色后未找到可用的「保存」按钮' };
+    }
+
+    topSaveBtns[0].click();
+    await sleep(2000);
+    return { ok: true, detail: '已撤回临时组织政策管理员角色（保留其他所有原有角色）' };
   })()`)) as IamGrantOutcome
 }

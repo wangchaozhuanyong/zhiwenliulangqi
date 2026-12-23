@@ -8,7 +8,7 @@
 // 6. 走经实测跑通的「API 和服务 → 凭证 → 创建凭据 → API 密钥」，限制 Agent Platform API 并绑定 vertex-express；
 // 7. 提交后回读凭证列表核对名称、绑定账号和 API 限制；提交超时先查列表防重；密钥明文严格留在 Google 控制台。
 
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import { randomBytes } from 'node:crypto'
 import {
   VT_API_CHANNELS,
@@ -23,7 +23,6 @@ import {
   type VtApiKeyCreationIamCheck,
   type VtApiPauseReason,
   type VtApiPolicyBlockInfo,
-  type VtApiPolicyChangeSummary,
   type VtApiRecordManualTestPayload,
   type VtApiStepId,
   type VtApiTaskState,
@@ -34,26 +33,30 @@ import { SESSION_ID_RE } from '../../../shared/sessions'
 import type { ResolvedTheme } from '../../../shared/appearance'
 import type { SessionBrowserRegistry } from '../../browser/registry'
 import { t } from '../../i18n'
-import {
-  showVtPolicyConfirmSheet,
-  showVtProjectPickerSheet
-} from '../../workspacePickerWindow'
+import { showVtProjectPickerSheet } from '../../workspacePickerWindow'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
+import {
+  fillAndCreateServiceAccountStep1,
+  grantVertexRoleAndFinishSaCreate
+} from '../vt-sa/page-ops'
 import {
   applyOrgPolicyServiceAppendOnce,
   clickCreateApiKeyOnce,
   clickEnableVertexApiOnce,
   createVertexApiKeyViaCredentialsOnce,
+  grantOrgPolicyAdminOnce,
   inspectApiKeyDetailPage,
   inspectApisCredentialsPage,
   inspectGeminiApiKeysPage,
+  inspectOrganizationIdOnConsole,
   inspectOrgPolicyPage,
   inspectProjectBillingLink,
   inspectProjectsOnConsole,
   inspectVertexApiLibrary,
   openProjectSwitcherReadOnly,
+  revokeOrgPolicyAdminOnce,
   type ApiKeyRowMetadata
 } from './page-ops'
 import {
@@ -676,25 +679,12 @@ export function createVtApiModule(deps: {
         return false
       }
 
-      const mainWin = deps.getMainWindow()
-      if (!mainWin || mainWin.isDestroyed()) {
-        pauseTask('session_switched', '主窗口不可用')
-        return false
-      }
-      const { response } = await dialog.showMessageBox(mainWin, {
-        type: 'question',
-        title: t('vtApi.dialogs.enableApiTitle'),
-        message: t('vtApi.dialogs.enableApiMessage', { projectId }),
-        detail: t('vtApi.dialogs.enableApiDetail'),
-        buttons: [t('vtApi.dialogs.cancel'), t('vtApi.dialogs.enableApiConfirm')],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true
-      })
-      if (response !== 1) {
-        pauseTask('project_access_denied', `用户未确认启用 ${VT_API_TARGET_SERVICE}`)
-        return false
-      }
+      pushTimeline(
+        'check_readiness',
+        'info',
+        `检测到 ${VT_API_TARGET_SERVICE} 未启用，正在自动单独启用（仅启用此 1 项）…`
+      )
+      updateTask({ statusMessage: `正在自动启用 ${VT_API_TARGET_SERVICE}…` })
 
       const preClick = guard.assertReadyForAction({
         requireOfficialConsole: true,
@@ -758,6 +748,380 @@ export function createVtApiModule(deps: {
     return false
   }
 
+  /**
+   * Step 4A 内部协同器：全自动处理项目级组织策略 iam.managed.disableServiceAccountApiKeyCreation。
+   * - 若当前已登录账号拥有编辑权：直接保留强制执行并保留已有 allowedServices 追加 aiplatform.googleapis.com；
+   * - 若当前已登录账号为企业组织管理员但尚未获得临时 roles/orgpolicy.policyAdmin：
+   *   自动定位组织 ID → 前往组织 IAM 临时授予自身「组织政策管理员」→ 等待生效并完成项目策略编辑 → finally 中自动撤回该临时角色；
+   * - 若当前账号无组织管理员权限（例如子邮箱）：立即安全返回策略页并暂停交由授权管理员处理。
+   */
+  async function autoResolveOrgPolicyForProject(
+    projectId: string,
+    initialSnap: Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null,
+    signal: AbortSignal
+  ): Promise<'resolved' | 'paused'> {
+    if (!currentTask) return 'paused'
+    const policyUrl = VT_OFFICIAL_URLS.orgPolicyDisableSaApiKey(projectId)
+    let policySnap = initialSnap
+    let tempOrgGrant: { orgId: string; email: string } | null = null
+
+    const waitAndInspectPolicy = async (
+      navigateFirst: boolean,
+      maxWaitMs = 11_000
+    ): Promise<Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null> => {
+      if (navigateFirst) {
+        const nav = await guard.navigateLockedTab(policyUrl, signal)
+        if (!nav.ok) {
+          pauseTask(nav.reason, nav.detail)
+          return null
+        }
+      }
+      let snap: Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null = null
+      const started = Date.now()
+      while (!signal.aborted && Date.now() - started < maxWaitMs) {
+        await abortableSleep(850, signal)
+        const ready = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!ready.ok) {
+          pauseTask(ready.reason, ready.detail)
+          return null
+        }
+        snap = await inspectOrgPolicyPage(ready.wc)
+        recordObservedEmail(snap.loggedInEmail)
+        if (snap.needMfa || snap.needLogin || snap.needTos || snap.accessDenied || !snap.loading) {
+          break
+        }
+      }
+      return snap
+    }
+
+    const discoverOrganizationId = async (orgDomain: string | null): Promise<string | null> => {
+      // 1. 先检查当前页是否已有 organizationId 线索（零导航成本）
+      const curReady = guard.assertReadyForAction({ requireOfficialConsole: true })
+      if (curReady.ok) {
+        const here = await inspectOrganizationIdOnConsole(curReady.wc, orgDomain)
+        if (here.organizationId) return here.organizationId
+      }
+
+      // 2. 导航至 /cloud-resource-manager 读取组织行 ID（不传 expectedProjectId）
+      const navRm = await guard.navigateLockedTab(VT_OFFICIAL_URLS.resourceManager(), signal)
+      if (!navRm.ok) return null
+      const rmStart = Date.now()
+      while (!signal.aborted && Date.now() - rmStart < 8500) {
+        await abortableSleep(750, signal)
+        const rmReady = guard.assertReadyForAction({ requireOfficialConsole: true })
+        if (!rmReady.ok) return null
+        const found = await inspectOrganizationIdOnConsole(rmReady.wc, orgDomain)
+        if (found.organizationId) return found.organizationId
+      }
+
+      // 3. 兜底只读展开项目选择器再扫一次组织节点
+      const switchReady = guard.assertReadyForAction({ requireOfficialConsole: true })
+      if (switchReady.ok) {
+        await openProjectSwitcherReadOnly(switchReady.wc)
+        await abortableSleep(1400, signal)
+        const afterSwitch = guard.assertReadyForAction({ requireOfficialConsole: true })
+        if (afterSwitch.ok) {
+          const found = await inspectOrganizationIdOnConsole(afterSwitch.wc, orgDomain)
+          if (found.organizationId) return found.organizationId
+        }
+      }
+      return null
+    }
+
+    type PendingPause = {
+      reason: VtApiPauseReason
+      detail?: string
+      opts?: { policyBlockInfo?: VtApiPolicyBlockInfo | null }
+      returnToPolicyPage?: boolean
+    }
+    let pendingPause: PendingPause | null = null
+    let resolvedOk = false
+
+    try {
+      if (!policySnap) {
+        policySnap = await waitAndInspectPolicy(true)
+        if (!policySnap || signal.aborted) return 'paused'
+      }
+
+      if (policySnap.needMfa) {
+        pendingPause = { reason: 'mfa_required' }
+        return 'paused'
+      }
+      if (policySnap.needLogin) {
+        pendingPause = { reason: 'login_required' }
+        return 'paused'
+      }
+      if (policySnap.needTos) {
+        pendingPause = { reason: 'tos_acceptance_required' }
+        return 'paused'
+      }
+      if (policySnap.alreadyAllowsTarget) {
+        pushTimeline(
+          'handle_policy',
+          'ok',
+          `组织策略 ${VT_API_CONSTRAINT_NAME} 已允许 ${VT_API_TARGET_SERVICE}（当前 allowedServices：${
+            policySnap.existingAllowedServices.join(', ') || '未强制限制'
+          }）`
+        )
+        resolvedOk = true
+        return 'resolved'
+      }
+
+      const makeBlockInfo = (snap: Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null): VtApiPolicyBlockInfo =>
+        buildPolicyBlockInfo(
+          projectId,
+          `项目 ${projectId} 强制执行 ${VT_API_CONSTRAINT_NAME}，当前 allowedServices（${
+            snap?.existingAllowedServices.join(', ') || '默认'
+          }）未包含 ${VT_API_TARGET_SERVICE}`,
+          snap?.existingAllowedServices || []
+        )
+
+      if (policySnap.isComplex) {
+        pendingPause = {
+          reason: 'policy_complex',
+          detail: policySnap.complexReason || makeBlockInfo(policySnap).diagnostic,
+          opts: { policyBlockInfo: makeBlockInfo(policySnap) }
+        }
+        return 'paused'
+      }
+
+      // 若「管理政策」禁用或当前身份暂缺组织政策管理员权限：尝试使用当前已登录组织管理员身份走官方组织 IAM 临时授权
+      if (!policySnap.canEdit) {
+        const loggedEmail = currentTask.loggedInEmail
+        const isEnterpriseUser = Boolean(
+          loggedEmail && !/@(?:gmail|googlemail)\.com$/i.test(loggedEmail)
+        )
+
+        if (isEnterpriseUser && loggedEmail) {
+          const orgDomain = loggedEmail.split('@')[1]?.toLowerCase() || null
+          pushTimeline(
+            'handle_policy',
+            'info',
+            `项目 ${projectId}「管理政策」当前受限，尝试以当前登录账号 ${loggedEmail} 核查组织管理员临时授权…`
+          )
+          updateTask({
+            statusMessage: `正在识别企业组织 ${orgDomain || ''} 并自动临时授予组织政策管理员…`
+          })
+
+          const orgId = await discoverOrganizationId(orgDomain)
+          if (signal.aborted) return 'paused'
+
+          if (orgId) {
+            pushTimeline(
+              'handle_policy',
+              'info',
+              `已识别所属企业组织 ${orgDomain || ''}（ID: ${orgId}），前往组织 IAM 检查授权…`
+            )
+            const navOrgIam = await guard.navigateLockedTab(VT_OFFICIAL_URLS.orgIam(orgId), signal)
+            if (navOrgIam.ok) {
+              await abortableSleep(2200, signal)
+              const iamReady = guard.assertReadyForAction({ requireOfficialConsole: true })
+              if (iamReady.ok) {
+                const granted = await grantOrgPolicyAdminOnce(iamReady.wc, loggedEmail)
+                if (granted.ok) {
+                  tempOrgGrant = { orgId, email: loggedEmail }
+                  pushTimeline(
+                    'handle_policy',
+                    'ok',
+                    `已临时授予 ${loggedEmail} 组织政策管理员（roles/orgpolicy.policyAdmin），等待 Google IAM 生效…`
+                  )
+                  updateTask({
+                    statusMessage: `临时组织政策管理员已授予，正在等待生效并自动放行 ${VT_API_TARGET_SERVICE}…`
+                  })
+
+                  // 返回项目策略页轮询等待 IAM 生效（最多 ~55 秒，定期刷新页面）
+                  const propStart = Date.now()
+                  let reloadedCount = 0
+                  while (!signal.aborted && Date.now() - propStart < 55_000) {
+                    const refreshed = await waitAndInspectPolicy(true, 9500)
+                    if (!refreshed || signal.aborted) return 'paused'
+                    policySnap = refreshed
+                    if (policySnap.alreadyAllowsTarget) {
+                      pushTimeline('handle_policy', 'ok', `组织策略已允许 ${VT_API_TARGET_SERVICE}`)
+                      resolvedOk = true
+                      return 'resolved'
+                    }
+                    if (policySnap.canEdit) {
+                      pushTimeline('handle_policy', 'ok', '临时组织政策管理员权限已生效，立即自动修改项目策略…')
+                      break
+                    }
+                    reloadedCount += 1
+                    updateTask({
+                      statusMessage: `等待组织政策管理员权限生效中（第 ${reloadedCount} 次刷新）…`
+                    })
+                    await abortableSleep(4500, signal)
+                  }
+                } else if (granted.reason === 'permission_denied') {
+                  pushTimeline(
+                    'handle_policy',
+                    'warn',
+                    `账号 ${loggedEmail} 无组织级 IAM 授权权（非组织管理员），返回策略页等待授权管理员处理`
+                  )
+                  await guard.navigateLockedTab(policyUrl, signal)
+                } else {
+                  pushTimeline(
+                    'handle_policy',
+                    'warn',
+                    `组织 IAM 自动临时授权未完成（${granted.detail || granted.reason}），返回策略页`
+                  )
+                  await guard.navigateLockedTab(policyUrl, signal)
+                }
+              }
+            }
+          } else {
+            pushTimeline(
+              'handle_policy',
+              'warn',
+              `未能在控制台识别所属企业组织 ID，返回项目策略页暂停`
+            )
+            await guard.navigateLockedTab(policyUrl, signal)
+          }
+        }
+
+        if (!policySnap || (!policySnap.canEdit && !policySnap.alreadyAllowsTarget)) {
+          const blockInfo = makeBlockInfo(policySnap)
+          pendingPause = {
+            reason: 'policy_admin_required',
+            detail: `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} · 需保留强制执行并在 allowedServices 保留现有项后加入 ${VT_API_TARGET_SERVICE}`,
+            opts: { policyBlockInfo: blockInfo },
+            returnToPolicyPage: true
+          }
+          return 'paused'
+        }
+      }
+
+      // 已具备项目策略编辑权：全自动保留强制执行并保留已有 allowedServices 追加 aiplatform.googleapis.com（免弹窗）
+      const existing = policySnap.existingAllowedServices
+      const desiredServices = [
+        ...new Set([
+          ...(existing.length > 0 ? existing : ['generativelanguage.googleapis.com']),
+          VT_API_TARGET_SERVICE
+        ])
+      ]
+      const blockInfo = makeBlockInfo(policySnap)
+
+      pushTimeline(
+        'handle_policy',
+        'info',
+        `正在自动更新项目 ${projectId} 组织策略（保持强制执行，allowedServices = ${desiredServices.join(', ')}）…`
+      )
+      updateTask({
+        statusMessage: `正在自动修改项目 ${projectId} 组织策略，追加 ${VT_API_TARGET_SERVICE}…`
+      })
+
+      const preWrite = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (!preWrite.ok) {
+        pendingPause = { reason: preWrite.reason, detail: preWrite.detail }
+        return 'paused'
+      }
+
+      const applied = await applyOrgPolicyServiceAppendOnce(preWrite.wc, desiredServices)
+      if (!applied.ok) {
+        if (applied.reason === 'complex') {
+          pendingPause = {
+            reason: 'policy_complex',
+            detail: applied.detail,
+            opts: { policyBlockInfo: blockInfo },
+            returnToPolicyPage: true
+          }
+        } else if (applied.reason === 'ambiguous') {
+          pendingPause = { reason: 'ambiguous_control', detail: applied.detail, returnToPolicyPage: true }
+        } else if (applied.reason === 'disabled') {
+          pendingPause = {
+            reason: 'policy_admin_required',
+            detail: applied.detail,
+            opts: { policyBlockInfo: blockInfo },
+            returnToPolicyPage: true
+          }
+        } else {
+          pendingPause = { reason: 'dom_changed', detail: applied.detail, returnToPolicyPage: true }
+        }
+        return 'paused'
+      }
+
+      pushTimeline('handle_policy', 'info', `已提交项目 ${projectId} 组织策略变更，等待生效…`)
+      const settleStart = Date.now()
+      let settledOk = false
+      while (!signal.aborted && Date.now() - settleStart < 35_000) {
+        await abortableSleep(2600, signal)
+        const postPol = await waitAndInspectPolicy(true, 9000)
+        if (!postPol || signal.aborted) return 'paused'
+        if (postPol.alreadyAllowsTarget) {
+          settledOk = true
+          break
+        }
+      }
+
+      if (!settledOk) {
+        pendingPause = {
+          reason: 'policy_admin_required',
+          detail: '策略已提交但控制台尚未同步完成，请稍候点「继续」复检',
+          opts: { policyBlockInfo: blockInfo },
+          returnToPolicyPage: true
+        }
+        return 'paused'
+      }
+
+      pushTimeline(
+        'handle_policy',
+        'ok',
+        `项目 ${projectId} 组织策略变更已生效（allowedServices 已放行 ${VT_API_TARGET_SERVICE}）`
+      )
+      resolvedOk = true
+      return 'resolved'
+    } finally {
+      // 无论策略编辑成功或准备暂停，只要前面临时授予过 roles/orgpolicy.policyAdmin 且未被用户强行中止，
+      // 立即在 pauseTask 之前自动撤回该临时角色（绝不动其他角色）
+      if (tempOrgGrant && !signal.aborted) {
+        const { orgId, email } = tempOrgGrant
+        tempOrgGrant = null
+        try {
+          pushTimeline('handle_policy', 'info', `正在自动撤回 ${email} 的临时组织政策管理员权限…`)
+          updateTask({ statusMessage: `正在自动撤回临时组织政策管理员权限…` })
+          const navRevoke = await guard.navigateLockedTab(VT_OFFICIAL_URLS.orgIam(orgId), signal)
+          if (navRevoke.ok) {
+            await abortableSleep(2400, signal)
+            const revReady = guard.assertReadyForAction({ requireOfficialConsole: true })
+            if (revReady.ok) {
+              const rev = await revokeOrgPolicyAdminOnce(revReady.wc, email)
+              if (rev.ok) {
+                pushTimeline(
+                  'handle_policy',
+                  'ok',
+                  rev.detail || `已自动撤回 ${email} 的临时组织政策管理员（roles/orgpolicy.policyAdmin）`
+                )
+              } else {
+                pushTimeline(
+                  'handle_policy',
+                  'warn',
+                  `临时组织政策管理员自动撤回未确认（${rev.detail || rev.reason}），后续可在组织 IAM 手动核查`
+                )
+              }
+            }
+          }
+          if (!resolvedOk && pendingPause?.returnToPolicyPage && !signal.aborted) {
+            await guard.navigateLockedTab(policyUrl, signal)
+          }
+        } catch {
+          pushTimeline(
+            'handle_policy',
+            'warn',
+            `自动撤回临时组织政策管理员时出现异常，建议完成后在组织 IAM 核查 ${email} 的角色`
+          )
+        }
+      }
+      if (!resolvedOk && pendingPause) {
+        pauseTask(pendingPause.reason, pendingPause.detail, pendingPause.opts)
+      }
+    }
+  }
+
   /** Step 4：严格区分「组织策略拦截」与「建 Key IAM 权限不足」，并预检跑通入口 /apis/credentials */
   async function runStepHandlePolicy(signal: AbortSignal): Promise<boolean> {
     if (!currentTask?.projectId) return false
@@ -773,6 +1137,8 @@ export function createVtApiModule(deps: {
       expectedServiceAccount: expectedSa,
       statusMessage: t('vtApi.status.handling_policy')
     })
+
+    let triedOrgAutoResolve = false
 
     // 4A. 检查目标项目组织策略 iam.managed.disableServiceAccountApiKeyCreation（个人 @gmail.com 账号无组织，跳过此页省去 11 秒等待）
     const isPersonalGmail = Boolean(
@@ -833,124 +1199,9 @@ export function createVtApiModule(deps: {
       }
 
       if (!policySnap.accessDenied && policySnap.enforcementState !== 'unknown') {
-        if (policySnap.alreadyAllowsTarget) {
-          pushTimeline(
-            'handle_policy',
-            'ok',
-            `组织策略 ${VT_API_CONSTRAINT_NAME} 已允许 ${VT_API_TARGET_SERVICE}（当前 allowedServices：${
-              policySnap.existingAllowedServices.join(', ') || '未强制限制'
-            }）`
-          )
-        } else {
-          const blockInfo = buildPolicyBlockInfo(
-            projectId,
-            `项目 ${projectId} 强制执行 ${VT_API_CONSTRAINT_NAME}，当前 allowedServices（${
-              policySnap.existingAllowedServices.join(', ') || '默认'
-            }）未包含 ${VT_API_TARGET_SERVICE}`,
-            policySnap.existingAllowedServices
-          )
-
-          if (policySnap.isComplex) {
-            pauseTask('policy_complex', policySnap.complexReason || blockInfo.diagnostic, {
-              policyBlockInfo: blockInfo
-            })
-            return false
-          }
-
-          // 无组织策略管理员权限（如企业主账号仅组织管理员或子账号）→ 报告具体策略和项目交授权管理员处理
-          if (!policySnap.canEdit) {
-            pauseTask(
-              'policy_admin_required',
-              `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} · 需保留强制执行并在 allowedServices 保留现有项后加入 ${VT_API_TARGET_SERVICE}`,
-              { policyBlockInfo: blockInfo }
-            )
-            return false
-          }
-
-          // 当前账号具备组织策略管理员编辑权 → 弹原生变更摘要 Sheet 经用户确认后仅对当前项目追加 aiplatform.googleapis.com
-          const existing = policySnap.existingAllowedServices
-          const resulting = [...new Set([...existing, VT_API_TARGET_SERVICE])]
-          const summary: VtApiPolicyChangeSummary = {
-            projectId,
-            constraintName: VT_API_CONSTRAINT_NAME,
-            enforcement: 'ENFORCED',
-            existingAllowedServices: existing,
-            serviceToAppend: VT_API_TARGET_SERVICE,
-            resultingAllowedServices: resulting,
-            pageUrl: policyUrl
-          }
-          const mainWin = deps.getMainWindow()
-          if (!mainWin || mainWin.isDestroyed()) {
-            pauseTask('session_switched', '主窗口不可用')
-            return false
-          }
-          const confirmRes = await showVtPolicyConfirmSheet(mainWin, summary, {
-            getResolvedTheme: deps.getResolvedTheme
-          })
-          if (confirmRes.status !== 'vt-policy-confirmed') {
-            pauseTask('policy_admin_required', '用户取消自动提交策略变更，可由授权管理员修改后点「继续」', {
-              policyBlockInfo: blockInfo
-            })
-            return false
-          }
-
-          const preWrite = guard.assertReadyForAction({
-            requireOfficialConsole: true,
-            expectedProjectId: projectId
-          })
-          if (!preWrite.ok) {
-            pauseTask(preWrite.reason, preWrite.detail)
-            return false
-          }
-          const applied = await applyOrgPolicyServiceAppendOnce(preWrite.wc, VT_API_TARGET_SERVICE)
-          if (!applied.ok) {
-            if (applied.reason === 'complex') {
-              pauseTask('policy_complex', applied.detail, { policyBlockInfo: blockInfo })
-            } else if (applied.reason === 'ambiguous') {
-              pauseTask('ambiguous_control', applied.detail)
-            } else if (applied.reason === 'disabled') {
-              pauseTask('policy_admin_required', applied.detail, { policyBlockInfo: blockInfo })
-            } else {
-              pauseTask('dom_changed', applied.detail)
-            }
-            return false
-          }
-
-          pushTimeline('handle_policy', 'info', `已提交项目 ${projectId} 组织策略变更，等待生效…`)
-          const settleStart = Date.now()
-          let settledOk = false
-          while (!signal.aborted && Date.now() - settleStart < 30_000) {
-            await abortableSleep(2500, signal)
-            const navRecheck = await guard.navigateLockedTab(policyUrl, signal)
-            if (!navRecheck.ok) {
-              pauseTask(navRecheck.reason, navRecheck.detail)
-              return false
-            }
-            await abortableSleep(1600, signal)
-            const chk = guard.assertReadyForAction({
-              requireOfficialConsole: true,
-              expectedProjectId: projectId
-            })
-            if (!chk.ok) {
-              pauseTask(chk.reason, chk.detail)
-              return false
-            }
-            const postPol = await inspectOrgPolicyPage(chk.wc)
-            if (postPol.alreadyAllowsTarget) {
-              settledOk = true
-              break
-            }
-          }
-          if (!settledOk) {
-            pauseTask(
-              'policy_admin_required',
-              '策略已提交但控制台尚未同步完成，请稍候点「继续」复检',
-              { policyBlockInfo: blockInfo }
-            )
-            return false
-          }
-          pushTimeline('handle_policy', 'ok', `项目 ${projectId} 组织策略变更已生效`)
-        }
+        triedOrgAutoResolve = true
+        const outcome = await autoResolveOrgPolicyForProject(projectId, policySnap, signal)
+        if (outcome !== 'resolved') return false
       } else {
         pushTimeline(
           'handle_policy',
@@ -961,69 +1212,81 @@ export function createVtApiModule(deps: {
     }
 
     // 4B. 导航到实测跑通的入口「API 和服务 → 凭证」（/apis/credentials?project=<pid>）核对建 Key 权限并采集基线
-    const navCreds = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
-    if (!navCreds.ok) {
-      pauseTask(navCreds.reason, navCreds.detail)
-      return false
-    }
-
     let credSnap = null as Awaited<ReturnType<typeof inspectApisCredentialsPage>> | null
-    const cWait = Date.now()
-    while (!signal.aborted && Date.now() - cWait < 12_000) {
-      await abortableSleep(850, signal)
-      const ready = guard.assertReadyForAction({
-        requireOfficialConsole: true,
-        expectedProjectId: projectId
-      })
-      if (!ready.ok) {
-        pauseTask(ready.reason, ready.detail)
+    for (let credPass = 0; credPass < 2; credPass += 1) {
+      const navCreds = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+      if (!navCreds.ok) {
+        pauseTask(navCreds.reason, navCreds.detail)
         return false
       }
-      credSnap = await inspectApisCredentialsPage(ready.wc)
-      recordObservedEmail(credSnap.loggedInEmail)
-      if (
-        credSnap.needMfa ||
-        credSnap.needLogin ||
-        credSnap.needTos ||
-        credSnap.accessDenied ||
-        credSnap.billingRestricted ||
-        credSnap.createCredentialsButtonState !== 'not_found'
-      ) {
-        break
+
+      credSnap = null
+      const cWait = Date.now()
+      while (!signal.aborted && Date.now() - cWait < 12_000) {
+        await abortableSleep(850, signal)
+        const ready = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!ready.ok) {
+          pauseTask(ready.reason, ready.detail)
+          return false
+        }
+        credSnap = await inspectApisCredentialsPage(ready.wc)
+        recordObservedEmail(credSnap.loggedInEmail)
+        if (
+          credSnap.needMfa ||
+          credSnap.needLogin ||
+          credSnap.needTos ||
+          credSnap.accessDenied ||
+          credSnap.billingRestricted ||
+          credSnap.createCredentialsButtonState !== 'not_found'
+        ) {
+          break
+        }
       }
+
+      if (!credSnap || signal.aborted) return false
+      if (credSnap.needMfa) {
+        pauseTask('mfa_required')
+        return false
+      }
+      if (credSnap.needLogin) {
+        pauseTask('login_required')
+        return false
+      }
+      if (credSnap.needTos) {
+        pauseTask('tos_acceptance_required')
+        return false
+      }
+      if (credSnap.billingRestricted) {
+        pauseTask('billing_restricted')
+        return false
+      }
+
+      // 区分 1：页面明确报告组织策略不允许使用 API 密钥 → 若尚未走过组织管理员自动放行，先尝试一次
+      if (credSnap.policyBlocked) {
+        if (!isPersonalGmail && !triedOrgAutoResolve && credPass === 0) {
+          triedOrgAutoResolve = true
+          const outcome = await autoResolveOrgPolicyForProject(projectId, null, signal)
+          if (outcome === 'resolved') continue
+          return false
+        }
+        const blockInfo = buildPolicyBlockInfo(
+          projectId,
+          `凭证页检测到组织策略 ${VT_API_CONSTRAINT_NAME} 限制 API 密钥创建`
+        )
+        pauseTask(
+          'policy_admin_required',
+          `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`,
+          { policyBlockInfo: blockInfo }
+        )
+        return false
+      }
+      break
     }
 
     if (!credSnap || signal.aborted) return false
-    if (credSnap.needMfa) {
-      pauseTask('mfa_required')
-      return false
-    }
-    if (credSnap.needLogin) {
-      pauseTask('login_required')
-      return false
-    }
-    if (credSnap.needTos) {
-      pauseTask('tos_acceptance_required')
-      return false
-    }
-    if (credSnap.billingRestricted) {
-      pauseTask('billing_restricted')
-      return false
-    }
-
-    // 区分 1：页面明确报告组织策略不允许使用 API 密钥
-    if (credSnap.policyBlocked) {
-      const blockInfo = buildPolicyBlockInfo(
-        projectId,
-        `凭证页检测到组织策略 ${VT_API_CONSTRAINT_NAME} 限制 API 密钥创建`
-      )
-      pauseTask(
-        'policy_admin_required',
-        `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`,
-        { policyBlockInfo: blockInfo }
-      )
-      return false
-    }
 
     // 区分 2：非组织策略拦截，而是当前账号缺少建 Key 所需的 IAM 权限（典型如子邮箱仅有 Agent Platform User）
     if (
@@ -1424,18 +1687,18 @@ export function createVtApiModule(deps: {
         return false
       }
       if (created.outcome === 'vertex_express_sa_missing') {
-        // 新建/个人项目尚未自动初始化 vertex-express 服务账号时，自动切往「Gemini 平台 → API 密钥」
-        // 点击一次原生「创建 API 密钥」（由 Google 自动初始化 vertex-express 并签发受限 Vertex API Key）
+        // Fallback A：新建项目尚未初始化 vertex-express 时，先尝试「Gemini 平台 → API 密钥」一键自动初始化并创建
         pushTimeline(
           'create_key',
           'info',
-          `项目尚未初始化 ${expectedSa}，尝试通过「Gemini 平台 → API 密钥」一键自动初始化并创建…`
+          `项目尚未初始化 ${expectedSa}，先尝试通过「Gemini 平台 → API 密钥」自动初始化并创建…`
         )
         const navGem = await guard.navigateLockedTab(VT_OFFICIAL_URLS.geminiApiKeys(projectId), signal)
+        let gemPolicyBlocked = false
         if (navGem.ok) {
           let gemSnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
           const gStart = Date.now()
-          while (!signal.aborted && Date.now() - gStart < 12_000) {
+          while (!signal.aborted && Date.now() - gStart < 10_000) {
             await abortableSleep(850, signal)
             const gReady = guard.assertReadyForAction({
               requireOfficialConsole: true,
@@ -1479,13 +1742,98 @@ export function createVtApiModule(deps: {
             }
             updateTask({ writeCommitted: false })
           } else if (gemSnap?.policyBlocked) {
-            const blockInfo = buildPolicyBlockInfo(
-              projectId,
-              `Gemini 平台页面提示组织策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`
-            )
-            pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
-            return false
+            gemPolicyBlocked = true
           }
+        }
+
+        // Fallback B：若 Gemini 平台按钮仍不可用，则直接在 IAM 服务账号页自动创建 vertex-express（授 roles/aiplatform.user），
+        // 再回到已跑通的「API 和服务 → 凭证」绑定 vertex-express 完成全自动建 Key！
+        if (!gemPolicyBlocked && !signal.aborted) {
+          pushTimeline(
+            'create_key',
+            'info',
+            `Gemini 平台入口未就绪，自动前往「IAM → 创建服务账号」初始化 ${expectedSa}（授予 Vertex AI User）…`
+          )
+          updateTask({ statusMessage: `正在自动创建服务账号 ${expectedSa} 并授予调用权限…` })
+          const navSaCreate = await guard.navigateLockedTab(
+            VT_OFFICIAL_URLS.serviceAccountCreate(projectId),
+            signal
+          )
+          if (navSaCreate.ok) {
+            await abortableSleep(2400, signal)
+            const saStep1Ready = guard.assertReadyForAction({
+              requireOfficialConsole: true,
+              expectedProjectId: projectId
+            })
+            if (saStep1Ready.ok) {
+              const step1Res = await fillAndCreateServiceAccountStep1(saStep1Ready.wc, {
+                accountId: 'vertex-express',
+                displayName: 'Vertex Express'
+              })
+              if (step1Res.ok) {
+                await abortableSleep(2600, signal)
+                const saStep2Ready = guard.assertReadyForAction({
+                  requireOfficialConsole: true,
+                  expectedProjectId: projectId
+                })
+                if (saStep2Ready.ok) {
+                  const roleRes = await grantVertexRoleAndFinishSaCreate(saStep2Ready.wc)
+                  pushTimeline(
+                    'create_key',
+                    roleRes.ok ? 'ok' : 'warn',
+                    roleRes.ok
+                      ? `已自动创建 ${expectedSa} 并授予 roles/aiplatform.user，返回凭证页继续创建 API 密钥…`
+                      : `已创建 ${expectedSa}（角色授出提示：${roleRes.detail || roleRes.reason}），继续返回凭证页创建 API 密钥…`
+                  )
+                }
+                await abortableSleep(2800, signal)
+
+                const navBackCreds = await guard.navigateLockedTab(
+                  VT_OFFICIAL_URLS.apisCredentials(projectId),
+                  signal
+                )
+                if (navBackCreds.ok) {
+                  await abortableSleep(1800, signal)
+                  const retryReady = guard.assertReadyForAction({
+                    requireOfficialConsole: true,
+                    expectedProjectId: projectId
+                  })
+                  if (retryReady.ok) {
+                    const retryCreated = await createVertexApiKeyViaCredentialsOnce(retryReady.wc, {
+                      projectId,
+                      targetServiceAccount: expectedSa,
+                      displayName
+                    })
+                    if (retryCreated.writeSubmitted) {
+                      updateTask({ writeCommitted: true })
+                    }
+                    if (retryCreated.ok) {
+                      pushTimeline(
+                        'create_key',
+                        'info',
+                        `${retryCreated.detail}，正在回到凭证列表核对名称、绑定账号与 API 限制…`
+                      )
+                      return runReadbackVerification(signal, true)
+                    }
+                    if (retryCreated.outcome === 'policy_blocked') {
+                      const blockInfo = buildPolicyBlockInfo(projectId, retryCreated.detail)
+                      pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
+                      return false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (gemPolicyBlocked) {
+          const blockInfo = buildPolicyBlockInfo(
+            projectId,
+            `Gemini 平台页面提示组织策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`
+          )
+          pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
+          return false
         }
         pauseTask('vertex_express_sa_missing', created.detail)
         return false
