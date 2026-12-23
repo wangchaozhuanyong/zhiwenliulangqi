@@ -1746,9 +1746,10 @@ export function createVtApiModule(deps: {
           }
         }
 
-        // Fallback B：若 Gemini 平台按钮仍不可用，则直接在 IAM 服务账号页自动创建 vertex-express（授 roles/aiplatform.user），
+        // Fallback B：若 Gemini 平台按钮仍不可用（包括旧页面灰态或缓存提示），直接前往 IAM 服务账号页自动创建 vertex-express（授 roles/aiplatform.user），
         // 再回到已跑通的「API 和服务 → 凭证」绑定 vertex-express 完成全自动建 Key！
-        if (!gemPolicyBlocked && !signal.aborted) {
+        let fallbackFailDetail: string | null = null
+        if (!signal.aborted) {
           pushTimeline(
             'create_key',
             'info',
@@ -1820,14 +1821,17 @@ export function createVtApiModule(deps: {
                       pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
                       return false
                     }
+                    fallbackFailDetail = retryCreated.detail || null
                   }
                 }
+              } else {
+                fallbackFailDetail = step1Res.detail || null
               }
             }
           }
         }
 
-        if (gemPolicyBlocked) {
+        if (gemPolicyBlocked && !fallbackFailDetail) {
           const blockInfo = buildPolicyBlockInfo(
             projectId,
             `Gemini 平台页面提示组织策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`
@@ -1835,7 +1839,7 @@ export function createVtApiModule(deps: {
           pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
           return false
         }
-        pauseTask('vertex_express_sa_missing', created.detail)
+        pauseTask('vertex_express_sa_missing', fallbackFailDetail || created.detail)
         return false
       }
       if (created.outcome === 'api_not_enabled') {

@@ -2116,7 +2116,7 @@ export async function applyOrgPolicyServiceAppendOnce(
         if (el.closest('nav, [role="navigation"], header')) return false;
         const lbl = labelOf(el);
         if (/规则|規則|rule|条件|條件|condition|参数|參數|parameter/i.test(lbl)) return false;
-        return /^(?:\\+?\\s*)?(?:添加新项|新增項目|添加项|添加值|新增值|新值|新政策值|添加新值|添加政策值|添加服务|添加条目|add\\s*a?\\s*new\\s*(?:item|value)|add\\s*a?\\s*(?:item|value)|new\\s*(?:policy\\s*)?value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
+        return /^(?:\\+?\\s*)?(?:添加(?:一个?|新)?(?:值|项|条目|政策值|服务)|新增(?:一個?|新)?(?:值|項目|項|條目|政策值|服務)|新(?:政策)?值|add\\s*(?:a\\s*)?(?:new\\s*)?(?:item|value|policy\\s*value|allowed\\s*service)|new\\s*(?:policy\\s*)?value|新增|添加|add)$/i.test(
           lbl
         );
       });
@@ -2161,11 +2161,11 @@ export async function applyOrgPolicyServiceAppendOnce(
       return editIcon ? editIcon.closest('button, a, [role="button"]') || editIcon : null;
     };
 
-    // 检测点击 ✏️ 后弹出的参数编辑侧滑抽屉 / 弹窗（严格排除主页面「政策来源」区与 tooltip/menu 浮层）
+    // 检测点击 ✏️ 后弹出的完整参数编辑侧滑抽屉 / 弹窗（保留包含底部「保存/关闭」脚部的完整面板，不截取到内层 <form>）
     const findParamEditorOverlay = () => {
       const cands = [
         ...document.querySelectorAll(
-          'mat-dialog-container, [role="dialog"], .cdk-overlay-pane cfc-panel, .cdk-overlay-pane form, .cdk-overlay-pane, cfc-panel, mat-drawer'
+          'mat-dialog-container, [role="dialog"], .cdk-overlay-pane cfc-panel, .cdk-overlay-pane, cfc-panel, mat-drawer'
         )
       ].filter((el) => {
         if (!isVisible(el)) return false;
@@ -2177,7 +2177,7 @@ export async function applyOrgPolicyServiceAppendOnce(
         const hasControls = Boolean(
           el.querySelector('input, textarea, mat-radio-button, cfc-radio-button, [role="radio"], button')
         );
-        return hasControls && /allowedservices|参数|參數|parameter|自定义|自訂|custom|默认|預設|default|值|value/i.test(txt);
+        return hasControls && /allowedservices|修改参数值|参数|參數|parameter|用户定义|自定义|自訂|custom|默认|預設|default|值|value/i.test(txt);
       });
       const leaves = cands.filter((c) => !cands.some((o) => o !== c && c.contains(o)));
       return leaves[leaves.length - 1] || null;
@@ -2535,10 +2535,23 @@ export async function applyOrgPolicyServiceAppendOnce(
     // 5A. 若参数编辑在独立抽屉/弹窗内，先点抽屉内的「保存 / 应用 / 确定 / 完成」并等待其关闭
     const openOverlay = findParamEditorOverlay();
     if (openOverlay) {
-      const overlayConfirmBtns = findButtons(openOverlay).filter((el) =>
-        /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
-      );
-      const usableConfirm = overlayConfirmBtns.filter((b) => !isDisabled(b));
+      const findOverlaySaveBtns = () => {
+        const inPanel = findButtons(openOverlay).filter((el) =>
+          /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
+        );
+        if (inPanel.length > 0) return inPanel;
+        const cdk = document.querySelector('.cdk-overlay-container');
+        return cdk
+          ? findButtons(cdk).filter((el) =>
+              /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
+            )
+          : [];
+      };
+      let usableConfirm = findOverlaySaveBtns().filter((b) => !isDisabled(b));
+      for (let w = 0; w < 5 && usableConfirm.length === 0; w += 1) {
+        await sleep(400);
+        usableConfirm = findOverlaySaveBtns().filter((b) => !isDisabled(b));
+      }
       if (usableConfirm.length > 0) {
         const btn = usableConfirm[usableConfirm.length - 1];
         btn.scrollIntoView?.({ block: 'center' });
