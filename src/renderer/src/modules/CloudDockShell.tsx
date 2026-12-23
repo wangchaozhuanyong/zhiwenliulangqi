@@ -177,12 +177,12 @@ export default function CloudDockShell(): React.JSX.Element {
         <main className="cd-stage">
           {activeView === 'workbench' &&
             (sidebarExpanded ? (
-              <div style={{ flex: 1, minWidth: 0, height: '100%' }}>
+              <div style={{ flex: 1, minWidth: 0, minHeight: 0, height: '100%' }}>
                 <WorkbenchSidebar />
               </div>
             ) : (
               <>
-                <div style={{ width: sidebarWidth, flexShrink: 0, height: '100%' }}>
+                <div style={{ width: sidebarWidth, flexShrink: 0, minHeight: 0, height: '100%' }}>
                   <WorkbenchSidebar sidebarWidth={sidebarWidth} />
                 </div>
                 <div

@@ -293,7 +293,8 @@ export default function PaginationBar({
         padding: '10px 14px',
         borderTop: '1px solid var(--cd-border)',
         fontSize: 12,
-        color: 'var(--cd-text-muted)'
+        color: 'var(--cd-text-muted)',
+        flexShrink: 0
       }}
     >
       <span className="cd-num">
