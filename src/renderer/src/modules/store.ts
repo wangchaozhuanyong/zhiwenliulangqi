@@ -92,6 +92,12 @@ interface CloudDockState {
   twoFaDrawerOpen: boolean
   /** 右侧停靠多国地址生成器抽屉显隐状态（与 2FA 抽屉互斥切换） */
   addressDrawerOpen: boolean
+  /** 工作台左侧账号栏全宽展开大表状态（展开时收起右侧原生浏览层，双击/打开账号自动收回） */
+  sidebarExpanded: boolean
+  /** 左侧账号列表展示密度：card = 丰富卡片，compact = 极简单行（一屏 20+ 账号） */
+  sidebarDensity: 'card' | 'compact'
+  /** 全局 ⌘K / Ctrl+K 极速搜号跳转弹窗状态 */
+  quickJumpOpen: boolean
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
   proxies: ProxyPoolItem[]
@@ -117,6 +123,11 @@ interface CloudDockState {
   toggleTwoFaDrawer: () => void
   setAddressDrawerOpen: (open: boolean) => void
   toggleAddressDrawer: () => void
+  setSidebarExpanded: (expanded: boolean) => void
+  toggleSidebarExpanded: () => void
+  setSidebarDensity: (density: 'card' | 'compact') => void
+  setQuickJumpOpen: (open: boolean) => void
+  toggleQuickJump: () => void
   updateSettings: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
   updateAccountMeta: (payload: UpdateAccountMetaPayload) => Promise<AccountMeta>
   togglePin: (sessionId: string) => Promise<AccountMeta>
@@ -220,6 +231,14 @@ let unsubSavedAddresses: (() => void) | null = null
 let unsubTelegramConfig: (() => void) | null = null
 let unsubTelegramLogs: (() => void) | null = null
 
+function readInitialSidebarDensity(): 'card' | 'compact' {
+  try {
+    return window.localStorage.getItem('cd-sidebar-density') === 'compact' ? 'compact' : 'card'
+  } catch {
+    return 'card'
+  }
+}
+
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
   activeView: 'workbench',
@@ -228,6 +247,9 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   proxyPickerSessionId: null,
   twoFaDrawerOpen: false,
   addressDrawerOpen: false,
+  sidebarExpanded: false,
+  sidebarDensity: readInitialSidebarDensity(),
+  quickJumpOpen: false,
   settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
   accountMeta: {},
   proxies: [],
@@ -404,6 +426,23 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       const next = !state.addressDrawerOpen
       return { addressDrawerOpen: next, twoFaDrawerOpen: next ? false : state.twoFaDrawerOpen }
     }),
+
+  setSidebarExpanded: (expanded) => set({ sidebarExpanded: expanded }),
+
+  toggleSidebarExpanded: () => set((state) => ({ sidebarExpanded: !state.sidebarExpanded })),
+
+  setSidebarDensity: (density) => {
+    try {
+      window.localStorage.setItem('cd-sidebar-density', density)
+    } catch {
+      // ignore storage errors
+    }
+    set({ sidebarDensity: density })
+  },
+
+  setQuickJumpOpen: (open) => set({ quickJumpOpen: open }),
+
+  toggleQuickJump: () => set((state) => ({ quickJumpOpen: !state.quickJumpOpen })),
 
   updateSettings: async (patch) => {
     const next = await window.api.cloudDock.settings.update(patch)

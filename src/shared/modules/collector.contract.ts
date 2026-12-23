@@ -9,6 +9,8 @@ export interface CollectorConfig {
   saveBandwidth: boolean
   /** 极速 1 页仅采余额模式：缓存结算账号 ID，每轮只打开 /payment 1 页同步读取 GCP + 内嵌 AI Studio 余额，跳过 /credits 与 aistudio.google.com/spend */
   fastPaymentOnly?: boolean
+  /** 持久化采集目标分组 ID 列表（为空数组 = 全量账号；非空 = 仅采集所选分组，支持多选与 'ungrouped'，定时与手动共用） */
+  targetWorkspaceIds?: string[]
   stopOnAuthChallenge: boolean
   collectGcpVt: boolean
   collectAiStudio: boolean
@@ -26,6 +28,7 @@ export const DEFAULT_COLLECTOR_CONFIG: CollectorConfig = {
   jitterMaxSec: 45,
   saveBandwidth: true,
   fastPaymentOnly: true,
+  targetWorkspaceIds: [],
   stopOnAuthChallenge: true,
   collectGcpVt: true,
   collectAiStudio: true,
@@ -69,8 +72,10 @@ export interface CollectorRunState {
 }
 
 export interface CollectorStartPayload {
-  /** 仅采集指定分组（'all' 或不传 = 全量账号，'ungrouped' = 未分组） */
+  /** 仅采集指定分组（'all' 或不传 = 沿用配置中的 targetWorkspaceIds / 全量，'ungrouped' = 未分组） */
   workspaceId?: string
+  /** 指定多个目标分组 ID（优先级高于配置中的 targetWorkspaceIds） */
+  workspaceIds?: string[]
   sessionIds?: string[]
 }
 

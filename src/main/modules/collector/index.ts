@@ -121,6 +121,20 @@ export function normalizeCollectorConfig(raw: Partial<CollectorConfig>): Collect
     typeof raw.fastPaymentOnly === 'boolean'
       ? raw.fastPaymentOnly
       : (DEFAULT_COLLECTOR_CONFIG.fastPaymentOnly ?? true)
+  base.targetWorkspaceIds = Array.isArray(raw.targetWorkspaceIds)
+    ? [
+        ...new Set(
+          raw.targetWorkspaceIds
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' &&
+                id.trim().length > 0 &&
+                id.trim() !== WORKSPACE_VIEW_ALL
+            )
+            .map((id) => id.trim().slice(0, 64))
+        )
+      ].slice(0, 200)
+    : []
   base.lowBalanceAlertThreshold = Math.max(0, Math.min(100000, Number(base.lowBalanceAlertThreshold) || 0))
   base.webhookUrl = typeof base.webhookUrl === 'string' ? base.webhookUrl.trim().slice(0, 500) : ''
   base.lastCompletedRunAt =
@@ -1048,19 +1062,46 @@ export function createCollectorModule(deps: {
     }
 
     const sessionsSnap = await loadSnapshot()
+    const totalAllSessions = sessionsSnap.sessions.length
+    const wsNameMap = new Map(sessionsSnap.workspaces.map((w) => [w.id, w.name]))
     let targets = sessionsSnap.sessions
+    let scopeLabel = '全量账号'
+
+    const filterByWorkspaceIds = (wsIds: string[]): void => {
+      const cleanIds = [
+        ...new Set(wsIds.filter((id) => typeof id === 'string' && id && id !== WORKSPACE_VIEW_ALL))
+      ]
+      if (cleanIds.length === 0) return
+      const idSet = new Set(cleanIds)
+      targets = targets.filter((s) =>
+        s.workspaceId === null ? idSet.has(WORKSPACE_VIEW_UNGROUPED) : idSet.has(s.workspaceId)
+      )
+      const names = cleanIds.map((id) =>
+        id === WORKSPACE_VIEW_UNGROUPED ? '未分组' : (wsNameMap.get(id) ?? id)
+      )
+      scopeLabel = `指定分组[${names.join('、')}]`
+    }
+
     if (Array.isArray(payload?.sessionIds) && payload.sessionIds.length > 0) {
       const set = new Set(payload.sessionIds)
       targets = targets.filter((s) => set.has(s.id))
-    } else if (payload?.workspaceId && payload.workspaceId !== WORKSPACE_VIEW_ALL) {
-      targets =
-        payload.workspaceId === WORKSPACE_VIEW_UNGROUPED
-          ? targets.filter((s) => s.workspaceId === null)
-          : targets.filter((s) => s.workspaceId === payload.workspaceId)
+      scopeLabel = `手动筛选(${targets.length}个)`
+    } else if (Array.isArray(payload?.workspaceIds)) {
+      filterByWorkspaceIds(payload.workspaceIds)
+    } else if (payload?.workspaceId) {
+      if (payload.workspaceId !== WORKSPACE_VIEW_ALL) {
+        filterByWorkspaceIds([payload.workspaceId])
+      }
+    } else if (Array.isArray(cfg.targetWorkspaceIds) && cfg.targetWorkspaceIds.length > 0) {
+      // 定时自动采集与默认一键启动均严格遵守持久化的目标分组范围，自动跳过其余无关账号
+      filterByWorkspaceIds(cfg.targetWorkspaceIds)
     }
 
     if (targets.length === 0) {
-      appendLog('warn', '当前选定范围内没有谷歌账号窗口，跳过采集')
+      appendLog(
+        'warn',
+        `当前采集范围（${scopeLabel}）下没有可采集的谷歌账号窗口（总账号 ${totalAllSessions} 个），已跳过本轮采集`
+      )
       return getState()
     }
 
@@ -1084,7 +1125,7 @@ export function createCollectorModule(deps: {
     }
     appendLog(
       'info',
-      `开始新一轮错峰采集：共 ${targets.length} 个账号 | 模式=${cfg.fastPaymentOnly ? '极速1页(仅付款页)' : '完整模式(付款+赠金+AI Studio)'} | 并发=${cfg.concurrency} | 间隔=${cfg.jitterMinSec}~${cfg.jitterMaxSec}s`
+      `开始新一轮错峰采集：范围=${scopeLabel}（命中 ${targets.length}/${totalAllSessions} 个账号） | 模式=${cfg.fastPaymentOnly ? '极速1页(仅付款页)' : '完整模式(付款+赠金+AI Studio)'} | 并发=${cfg.concurrency} | 间隔=${cfg.jitterMinSec}~${cfg.jitterMaxSec}s`
     )
 
     // 每轮随机洗牌采集顺序，避免固定机械顺序触发风控特征

@@ -11,7 +11,7 @@ import {
   resolveGcpCurrency,
   type BillingSnapshot
 } from '../../../../shared/modules'
-import type { StoredSession } from '../../../../shared/sessions'
+import { WORKSPACE_VIEW_UNGROUPED, type StoredSession } from '../../../../shared/sessions'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
@@ -333,12 +333,26 @@ export default function BillingDashboardView(): React.JSX.Element {
     [collectorState.flaggedAccounts]
   )
 
+  const configuredWorkspaceIds = useMemo(
+    () => collectorConfig.targetWorkspaceIds ?? [],
+    [collectorConfig.targetWorkspaceIds]
+  )
+  const scopedDefaultSessions = useMemo(() => {
+    if (configuredWorkspaceIds.length === 0) return sessions
+    const idSet = new Set(configuredWorkspaceIds)
+    return sessions.filter((s) =>
+      s.workspaceId === null ? idSet.has(WORKSPACE_VIEW_UNGROUPED) : idSet.has(s.workspaceId)
+    )
+  }, [sessions, configuredWorkspaceIds])
+
   const isFilteredSubset =
     filtered.length < sessions.length &&
     (search.trim().length > 0 ||
       groupFilter !== 'all' ||
       statusFilter !== 'all' ||
       currencyFilter !== 'all')
+
+  const defaultCollectTargets = isFilteredSubset ? filtered : scopedDefaultSessions
 
   const handleStartCollectInPlace = async (): Promise<void> => {
     if (sessions.length === 0) {
@@ -349,19 +363,27 @@ export default function BillingDashboardView(): React.JSX.Element {
       message.warning('尚未勾选任何采集平台（GCP / AI Studio），请先点「定时策略」开启采集平台')
       return
     }
-    const targetList = isFilteredSubset ? filtered : sessions
+    const targetList = defaultCollectTargets
     if (targetList.length === 0) {
-      message.warning('当前筛选条件下没有可采集的账号')
+      message.warning(
+        isFilteredSubset
+          ? '当前筛选条件下没有可采集的账号'
+          : '「定时策略」配置的采集目标分组下没有账号，请检查分组范围'
+      )
       return
     }
     setStartingCollect(true)
     setDismissedFinishTs(null)
     try {
-      await startCollectorNow({ sessionIds: targetList.map((s) => s.id) })
+      await startCollectorNow(
+        isFilteredSubset ? { sessionIds: targetList.map((s) => s.id) } : undefined
+      )
       message.info(
         isFilteredSubset
           ? `已在本页启动采集当前筛选的 ${targetList.length} 个账号，表格和汇总将实时刷新`
-          : `已在本页启动一键采集全部 ${targetList.length} 个账号，表格和汇总将实时刷新`
+          : configuredWorkspaceIds.length > 0
+            ? `已按「定时策略」分组范围启动采集 ${targetList.length}/${sessions.length} 个账号（自动跳过其余 ${sessions.length - targetList.length} 个）`
+            : `已在本页启动一键采集全部 ${targetList.length} 个账号，表格和汇总将实时刷新`
       )
     } finally {
       setStartingCollect(false)
@@ -478,15 +500,23 @@ export default function BillingDashboardView(): React.JSX.Element {
               type="button"
               className="cd-btn cd-btn-primary"
               style={{ height: 30, padding: '0 12px' }}
-              disabled={startingCollect || (isFilteredSubset ? filtered.length === 0 : sessions.length === 0)}
-              title="停留在当前财务大盘直接执行批量采集，实时看着每一行余额与顶部总额刷新"
+              disabled={startingCollect || defaultCollectTargets.length === 0}
+              title={
+                isFilteredSubset
+                  ? '停留在当前财务大盘直接采集当前筛选命中的账号'
+                  : configuredWorkspaceIds.length > 0
+                    ? `已按「定时策略」锁定仅采指定分组的 ${defaultCollectTargets.length}/${sessions.length} 个账号（若要采集其他分组，可在下方筛选分组后点此按钮）`
+                    : '停留在当前财务大盘直接执行批量采集，实时看着每一行余额与顶部总额刷新'
+              }
               onClick={() => void handleStartCollectInPlace()}
             >
               {startingCollect
                 ? '启动中…'
                 : isFilteredSubset
                   ? `▶ 采集当前筛选 (${filtered.length})`
-                  : `▶ 一键采集全部 (${sessions.length})`}
+                  : configuredWorkspaceIds.length > 0
+                    ? `▶ 按分组采集 (${defaultCollectTargets.length}/${sessions.length})`
+                    : `▶ 一键采集全部 (${sessions.length})`}
             </button>
           )}
         </div>

@@ -18,8 +18,9 @@ import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
 import CreateAccountModal from './CreateAccountModal'
+import WorkbenchExpandedTable, { type ExpandedStatusFilter } from './WorkbenchExpandedTable'
 
-type StatusFilter = 'all' | 'debt' | 'live' | 'pinned' | 'proxied'
+type StatusFilter = ExpandedStatusFilter
 
 function parseCsvLines(text: string): BatchImportAccountRow[] {
   const rows: BatchImportAccountRow[] = []
@@ -76,6 +77,10 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
+  const sidebarExpanded = useCloudDockStore((s) => s.sidebarExpanded)
+  const setSidebarExpanded = useCloudDockStore((s) => s.setSidebarExpanded)
+  const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
+  const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
   const vtApiState = useCloudDockStore((s) => s.vtApiState)
   const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
   const startVtApi = useCloudDockStore((s) => s.startVtApi)
@@ -158,6 +163,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
       } else if (payload.key === 'proxy') {
         openProxyPicker(target.id)
       } else if (payload.key === 'runVtApi') {
+        useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtApi(target.id).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项 VT API 任务在运行，已定位到同一任务进度')
@@ -166,6 +172,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           }
         })
       } else if (payload.key === 'runVtSaJson') {
+        useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtSa(target.id).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
@@ -174,6 +181,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           }
         })
       } else if (payload.key === 'runVtSaAuto3') {
+        useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtSaAutoBatch({ sessionId: target.id, count: 3, autoTestCall: true }).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
@@ -241,6 +249,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
       if (statusFilter === 'live' && !liveSet.has(s.id)) return false
       if (statusFilter === 'pinned' && !meta?.pinned) return false
       if (statusFilter === 'proxied' && !boundPx && !s.proxy) return false
+      if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
       if (q) {
         const hay =
           `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
@@ -364,6 +373,190 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const canRenameCurrentGroup =
     activeWorkspaceId !== WORKSPACE_VIEW_ALL && activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED
 
+  const handleOpenFromExpanded = (sessionId: string): void => {
+    setSidebarExpanded(false)
+    void selectSession(sessionId)
+  }
+
+  const handleBatchMoveToWorkspace = async (
+    sessionIds: string[],
+    targetWorkspaceId: string | null
+  ): Promise<void> => {
+    for (const sid of sessionIds) {
+      await moveSessionToWorkspace(sid, targetWorkspaceId)
+    }
+  }
+
+  const sharedModals = (
+    <>
+      {/* 新建谷歌账号窗口预设弹窗 */}
+      {createOpen && (
+        <CreateAccountModal
+          open={createOpen}
+          activeWorkspaceId={activeWorkspaceId}
+          workspaces={workspaces}
+          sessionCount={sessions.length}
+          onClose={() => setCreateOpen(false)}
+        />
+      )}
+
+      {/* 批量导入弹窗 */}
+      <Modal
+        title="批量导入谷歌账号窗口"
+        open={importOpen}
+        confirmLoading={importing}
+        onOk={() => void handleBatchImport()}
+        onCancel={() => setImportOpen(false)}
+        okText="立即导入"
+        cancelText="取消"
+        width={560}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 12, color: 'var(--cd-text-muted)' }}>
+            每行一个谷歌账号，格式：
+            <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选),绑定银行卡(可选)</code>
+            <br />
+            1 个账号 = 1 个独立持久化 Cookie 窗口（内置 GCP Billing 与 AI Studio 双标签）。
+          </div>
+          <Input.TextArea
+            rows={6}
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+            style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 12 }}
+          />
+          <Checkbox
+            checked={importDualTabs}
+            onChange={(e) => setImportDualTabs(e.target.checked)}
+          >
+            每个新导入窗口默认预置「谷歌云 Billing」+「Google AI Studio」双标签
+          </Checkbox>
+          <Checkbox
+            checked={importAutoProxy}
+            onChange={(e) => setImportAutoProxy(e.target.checked)}
+          >
+            导入后立即从代理池自动匹配未满额代理（严格遵循单 IP 绑定上限）
+          </Checkbox>
+        </div>
+      </Modal>
+
+      {/* 新建/重命名分组弹窗 */}
+      <Modal
+        title={groupModalMode === 'rename' ? '重命名当前分组' : '新建账号分组'}
+        open={groupModalMode !== null}
+        onOk={() => void handleGroupModalOk()}
+        onCancel={() => setGroupModalMode(null)}
+        okText="确定"
+        cancelText="取消"
+        width={380}
+      >
+        <Input
+          value={groupInput}
+          maxLength={20}
+          placeholder="例如：主力中转 A 组、客户 B 组..."
+          onChange={(e) => setGroupInput(e.target.value)}
+          onPressEnter={() => void handleGroupModalOk()}
+        />
+      </Modal>
+
+      {/* 备注、关联邮箱与绑定银行卡编辑弹窗 */}
+      <Modal
+        title={noteTarget ? `编辑资料：${noteTarget.name}` : '编辑资料'}
+        open={noteTarget !== null}
+        onOk={async () => {
+          if (!noteTarget) return
+          await setSessionNote(noteTarget.id, noteInput.trim())
+          await updateAccountMeta({
+            sessionId: noteTarget.id,
+            email: emailInput.trim(),
+            bankCard: bankCardInput.trim()
+          })
+          setNoteTarget(null)
+          message.success('备注、邮箱与绑定银行卡已保存并实时同步')
+        }}
+        onCancel={() => setNoteTarget(null)}
+        okText="保存"
+        cancelText="取消"
+        width={460}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              窗口备注（优先显示在左侧列表）
+            </div>
+            <Input.TextArea
+              rows={2}
+              maxLength={200}
+              value={noteInput}
+              placeholder="填写客户名、用途说明或自定义备注..."
+              onChange={(e) => setNoteInput(e.target.value)}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              关联谷歌邮箱（可选，清空即移除旧邮箱显示）
+            </div>
+            <Input
+              maxLength={120}
+              value={emailInput}
+              placeholder="例如：account@gmail.com（可留空）"
+              onChange={(e) => setEmailInput(e.target.value)}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              绑定银行卡（可选 · 界面与 Telegram 通知原样显示不脱敏，本地加密存盘）
+            </div>
+            <Input
+              maxLength={64}
+              value={bankCardInput}
+              className="cd-mono"
+              placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
+              onChange={(e) => setBankCardInput(e.target.value)}
+            />
+          </div>
+        </div>
+      </Modal>
+    </>
+  )
+
+  if (sidebarExpanded) {
+    return (
+      <>
+        <WorkbenchExpandedTable
+          sessions={sessions}
+          workspaces={workspaces}
+          activeId={activeId}
+          activeWorkspaceId={activeWorkspaceId}
+          search={search}
+          statusFilter={statusFilter}
+          proxyById={proxyById}
+          wsNameMap={wsNameMap}
+          liveSet={liveSet}
+          cardUsageMap={cardUsageMap}
+          debtCount={debtCount}
+          onSearchChange={setSearch}
+          onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
+          onStatusFilterChange={setStatusFilter}
+          onCollapse={() => setSidebarExpanded(false)}
+          onOpenAccount={handleOpenFromExpanded}
+          onOpenCreate={handleOpenCreateModal}
+          onOpenImport={() => {
+            setImportDualTabs(settings.autoOpenDualTabs)
+            setImportOpen(true)
+          }}
+          onOpenEditMeta={openNoteEditModal}
+          onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
+          editingId={editingId}
+          editingName={editingName}
+          onEditingNameChange={setEditingName}
+          onCommitInlineRename={() => void commitInlineRename()}
+          onCancelInlineRename={() => setEditingId(null)}
+        />
+        {sharedModals}
+      </>
+    )
+  }
+
   return (
     <aside className="cd-workbench-sidebar" style={{ width: '100%' }}>
       <div className="cd-sb-head">
@@ -391,12 +584,38 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           </div>
         </div>
 
-        <input
-          className="cd-input"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="搜索窗口名、邮箱、备注、银行卡或代理 IP..."
-        />
+        <div className="cd-sb-row" style={{ gap: 4 }}>
+          <input
+            className="cd-input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索窗口名、邮箱、备注、银行卡或 IP..."
+          />
+          <button
+            type="button"
+            className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-soft' : ''}`}
+            style={{ height: 28, width: 28, padding: 0, flexShrink: 0, fontSize: 13 }}
+            title={
+              sidebarDensity === 'compact'
+                ? '当前：极简单行模式（点击切回详细卡片）'
+                : '切换为极简单行模式（一屏可看 22~26 个账号）'
+            }
+            onClick={() =>
+              setSidebarDensity(sidebarDensity === 'compact' ? 'card' : 'compact')
+            }
+          >
+            {sidebarDensity === 'compact' ? '▤' : '≡'}
+          </button>
+          <button
+            type="button"
+            className="cd-btn cd-btn-soft"
+            style={{ height: 28, width: 28, padding: 0, flexShrink: 0, fontSize: 13 }}
+            title="展开为全宽账号大表（一行一账号 + 分页 + 排序 + 批量移分组）"
+            onClick={() => setSidebarExpanded(true)}
+          >
+            ⤢
+          </button>
+        </div>
 
         <div className="cd-sb-row">
           <select
@@ -526,6 +745,118 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                 : boundPx?.type === 'mobile'
                   ? '移'
                   : '动'
+
+            if (sidebarDensity === 'compact') {
+              const gDebt = b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0
+              const aDebt = b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0
+              const tipParts = [
+                s.name,
+                s.note ? `备注: ${s.note}` : '',
+                meta?.email ? `邮箱: ${meta.email}` : '',
+                meta?.bankCard ? `银行卡: ${meta.bankCard}` : '',
+                wsLabel ? `分组: ${wsLabel}` : ''
+              ].filter(Boolean)
+              return (
+                <div
+                  key={s.id}
+                  className={`cd-acc-row-compact ${isSelected ? 'selected' : ''}`}
+                  title={tipParts.join('\n')}
+                  onClick={() => {
+                    if (!isEditing) void selectSession(s.id)
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation()
+                    setEditingId(s.id)
+                    setEditingName(s.name)
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    window.api.sessions.popupRowMenu({
+                      id: s.id,
+                      x: Math.round(e.clientX),
+                      y: Math.round(e.clientY),
+                      context: 'workbench'
+                    })
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
+                    <span className={`cd-dot ${isLive ? 'cd-dot-green' : 'cd-dot-gray'}`} />
+                    {isPinned && <span style={{ fontSize: 10 }}>📌</span>}
+                    {isEditing ? (
+                      <input
+                        className="cd-input"
+                        style={{ height: 22, padding: '0 6px', fontSize: 11.5 }}
+                        value={editingName}
+                        autoFocus
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditingName(e.target.value)}
+                        onBlur={() => void commitInlineRename()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void commitInlineRename()
+                          if (e.key === 'Escape') setEditingId(null)
+                        }}
+                      />
+                    ) : (
+                      <span className="cd-acc-name">{s.name}</span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                    {gDebt ? (
+                      <span
+                        className="cd-mini-tag cd-num"
+                        style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
+                      >
+                        欠{formatCurrencyAmount(Math.abs(b!.gcpBalance!), gCur, { compact: true })}
+                      </span>
+                    ) : aDebt ? (
+                      <span
+                        className="cd-mini-tag cd-num"
+                        style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
+                      >
+                        AS欠{formatCurrencyAmount(Math.abs(b!.aisBalance!), aCur, { compact: true })}
+                      </span>
+                    ) : meta?.bankCard ? (
+                      <span
+                        className="cd-mini-tag card cd-mono"
+                        style={{ maxWidth: 88 }}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openNoteEditModal(s)
+                        }}
+                      >
+                        💳{meta.bankCard}
+                      </span>
+                    ) : b?.gcpBalance !== null && b?.gcpBalance !== undefined ? (
+                      <span
+                        className="cd-mini-tag cd-num"
+                        style={{ background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }}
+                      >
+                        {formatCurrencyAmount(b.gcpBalance, gCur, { compact: true })}
+                      </span>
+                    ) : (
+                      <span
+                        className={`cd-mini-tag ${boundPx && !pxOffline ? 'proxy' : ''}`}
+                        style={
+                          pxOffline
+                            ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                            : !boundPx
+                              ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+                              : undefined
+                        }
+                      >
+                        {!boundPx
+                          ? meta?.allowDirectBypass
+                            ? '直连'
+                            : '未绑'
+                          : pxOffline
+                            ? '离线'
+                            : boundPx.country}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )
+            }
 
             return (
               <div
@@ -883,7 +1214,8 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         total={visibleSessions.length}
         page={safePage}
         pageSize={pageSize}
-        pageSizeOptions={[30, 50, 100]}
+        pageSizeOptions={[20, 50, 100, 200]}
+        alwaysShow={sidebarDensity === 'compact' && visibleSessions.length > 20}
         unitLabel="个"
         onPageChange={setPage}
         onPageSizeChange={(sz) => {
@@ -892,133 +1224,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         }}
       />
 
-      {/* 新建谷歌账号窗口预设弹窗 */}
-      {createOpen && (
-        <CreateAccountModal
-          open={createOpen}
-          activeWorkspaceId={activeWorkspaceId}
-          workspaces={workspaces}
-          sessionCount={sessions.length}
-          onClose={() => setCreateOpen(false)}
-        />
-      )}
-
-      {/* 批量导入弹窗 */}
-      <Modal
-        title="批量导入谷歌账号窗口"
-        open={importOpen}
-        confirmLoading={importing}
-        onOk={() => void handleBatchImport()}
-        onCancel={() => setImportOpen(false)}
-        okText="立即导入"
-        cancelText="取消"
-        width={560}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ fontSize: 12, color: 'var(--cd-text-muted)' }}>
-            每行一个谷歌账号，格式：
-            <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选),绑定银行卡(可选)</code>
-            <br />
-            1 个账号 = 1 个独立持久化 Cookie 窗口（内置 GCP Billing 与 AI Studio 双标签）。
-          </div>
-          <Input.TextArea
-            rows={6}
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-            style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 12 }}
-          />
-          <Checkbox
-            checked={importDualTabs}
-            onChange={(e) => setImportDualTabs(e.target.checked)}
-          >
-            每个新导入窗口默认预置「谷歌云 Billing」+「Google AI Studio」双标签
-          </Checkbox>
-          <Checkbox
-            checked={importAutoProxy}
-            onChange={(e) => setImportAutoProxy(e.target.checked)}
-          >
-            导入后立即从代理池自动匹配未满额代理（严格遵循单 IP 绑定上限）
-          </Checkbox>
-        </div>
-      </Modal>
-
-      {/* 新建/重命名分组弹窗 */}
-      <Modal
-        title={groupModalMode === 'rename' ? '重命名当前分组' : '新建账号分组'}
-        open={groupModalMode !== null}
-        onOk={() => void handleGroupModalOk()}
-        onCancel={() => setGroupModalMode(null)}
-        okText="确定"
-        cancelText="取消"
-        width={380}
-      >
-        <Input
-          value={groupInput}
-          maxLength={20}
-          placeholder="例如：主力中转 A 组、客户 B 组..."
-          onChange={(e) => setGroupInput(e.target.value)}
-          onPressEnter={() => void handleGroupModalOk()}
-        />
-      </Modal>
-
-      {/* 备注、关联邮箱与绑定银行卡编辑弹窗 */}
-      <Modal
-        title={noteTarget ? `编辑资料：${noteTarget.name}` : '编辑资料'}
-        open={noteTarget !== null}
-        onOk={async () => {
-          if (!noteTarget) return
-          await setSessionNote(noteTarget.id, noteInput.trim())
-          await updateAccountMeta({
-            sessionId: noteTarget.id,
-            email: emailInput.trim(),
-            bankCard: bankCardInput.trim()
-          })
-          setNoteTarget(null)
-          message.success('备注、邮箱与绑定银行卡已保存并实时同步')
-        }}
-        onCancel={() => setNoteTarget(null)}
-        okText="保存"
-        cancelText="取消"
-        width={460}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              窗口备注（优先显示在左侧列表）
-            </div>
-            <Input.TextArea
-              rows={2}
-              maxLength={200}
-              value={noteInput}
-              placeholder="填写客户名、用途说明或自定义备注..."
-              onChange={(e) => setNoteInput(e.target.value)}
-            />
-          </div>
-          <div>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              关联谷歌邮箱（可选，清空即移除旧邮箱显示）
-            </div>
-            <Input
-              maxLength={120}
-              value={emailInput}
-              placeholder="例如：account@gmail.com（可留空）"
-              onChange={(e) => setEmailInput(e.target.value)}
-            />
-          </div>
-          <div>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              绑定银行卡（可选 · 界面与 Telegram 通知原样显示不脱敏，本地加密存盘）
-            </div>
-            <Input
-              maxLength={64}
-              value={bankCardInput}
-              className="cd-mono"
-              placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
-              onChange={(e) => setBankCardInput(e.target.value)}
-            />
-          </div>
-        </div>
-      </Modal>
+      {sharedModals}
     </aside>
   )
 }

@@ -1,7 +1,7 @@
 // Phase 5 全自动定时账单采集调度中心：调度周期、并发与随机错峰间隔、省流量拦截、遇验证自动停手、实时队列进度、异常跳转与 Webhook 测试
 import { useEffect, useMemo, useState } from 'react'
 import { App as AntdApp, Input, InputNumber, Select, Slider, Switch } from 'antd'
-import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../../shared/sessions'
+import { WORKSPACE_VIEW_UNGROUPED } from '../../../../shared/sessions'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
@@ -38,13 +38,51 @@ export default function SchedulerView(): React.JSX.Element {
   const testCollectorWebhook = useCloudDockStore((s) => s.testCollectorWebhook)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
-  const [targetWorkspace, setTargetWorkspace] = useState<string>(WORKSPACE_VIEW_ALL)
   const [webhookDraft, setWebhookDraft] = useState(config.webhookUrl)
   const [testingHook, setTestingHook] = useState(false)
   const [flaggedFilter, setFlaggedFilter] = useState<string>('all')
   const [flaggedPage, setFlaggedPage] = useState(1)
   const [flaggedPageSize, setFlaggedPageSize] = useState(20)
   const [nowTick, setNowTick] = useState(() => Date.now())
+
+  const validWorkspaceIdSet = useMemo(
+    () => new Set([WORKSPACE_VIEW_UNGROUPED, ...workspaces.map((w) => w.id)]),
+    [workspaces]
+  )
+  const selectedWorkspaceIds = useMemo(
+    () => (config.targetWorkspaceIds ?? []).filter((id) => validWorkspaceIdSet.has(id)),
+    [config.targetWorkspaceIds, validWorkspaceIdSet]
+  )
+  const staleWorkspaceCount =
+    (config.targetWorkspaceIds ?? []).length - selectedWorkspaceIds.length
+
+  const workspaceOptions = useMemo(() => {
+    const countMap = new Map<string, number>()
+    let ungroupedCount = 0
+    for (const s of sessions) {
+      if (s.workspaceId === null) ungroupedCount += 1
+      else countMap.set(s.workspaceId, (countMap.get(s.workspaceId) ?? 0) + 1)
+    }
+    return [
+      ...workspaces.map((w) => ({
+        value: w.id,
+        label: `分组：${w.name} (${countMap.get(w.id) ?? 0})`
+      })),
+      { value: WORKSPACE_VIEW_UNGROUPED, label: `未分组账号 (${ungroupedCount})` }
+    ]
+  }, [workspaces, sessions])
+
+  const matchedSessionCount = useMemo(() => {
+    const rawTargets = config.targetWorkspaceIds ?? []
+    if (rawTargets.length === 0) return sessions.length
+    const set = new Set(rawTargets)
+    return sessions.filter((s) =>
+      s.workspaceId === null ? set.has(WORKSPACE_VIEW_UNGROUPED) : set.has(s.workspaceId)
+    ).length
+  }, [sessions, config.targetWorkspaceIds])
+
+  const skippedSessionCount = Math.max(0, sessions.length - matchedSessionCount)
+  const hasScopedGroups = (config.targetWorkspaceIds ?? []).length > 0
 
   useEffect(() => {
     if (!config.enabled || !runState.nextScheduledAt) return
@@ -87,12 +125,32 @@ export default function SchedulerView(): React.JSX.Element {
       ? Math.min(100, Math.round((runState.processedCount / runState.totalCount) * 100))
       : 0
 
+  const handleWorkspaceScopeChange = async (vals: string[]): Promise<void> => {
+    const clean = [...new Set(vals.filter((id) => validWorkspaceIdSet.has(id)))]
+    await updateCollectorConfig({ targetWorkspaceIds: clean })
+    if (clean.length === 0) {
+      message.info(`采集范围已切回「全量账号（${sessions.length} 个）」`)
+    } else {
+      const idSet = new Set(clean)
+      const hit = sessions.filter((s) =>
+        s.workspaceId === null ? idSet.has(WORKSPACE_VIEW_UNGROUPED) : idSet.has(s.workspaceId)
+      ).length
+      message.success(
+        `已锁定仅采集所选 ${clean.length} 个分组（共 ${hit}/${sessions.length} 个账号，定时与手动均生效）`
+      )
+    }
+  }
+
   const handleStart = async (): Promise<void> => {
     if (sessions.length === 0) {
       message.warning('当前还没有谷歌账号窗口，请先在工作台导入或创建账号')
       return
     }
-    await startCollectorNow({ workspaceId: targetWorkspace })
+    if (matchedSessionCount === 0) {
+      message.warning('当前选定的分组下没有账号窗口，请调整采集目标分组后再试')
+      return
+    }
+    await startCollectorNow()
   }
 
   const handleTestWebhook = async (): Promise<void> => {
@@ -131,15 +189,15 @@ export default function SchedulerView(): React.JSX.Element {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Select
-            style={{ width: 165 }}
-            value={targetWorkspace}
+            mode="multiple"
+            allowClear
+            maxTagCount={1}
+            style={{ minWidth: 210, maxWidth: 320 }}
+            value={selectedWorkspaceIds}
             disabled={runState.running}
-            onChange={setTargetWorkspace}
-            options={[
-              { value: WORKSPACE_VIEW_ALL, label: `全量账号 (${sessions.length})` },
-              { value: WORKSPACE_VIEW_UNGROUPED, label: '仅未分组账号' },
-              ...workspaces.map((w) => ({ value: w.id, label: `分组：${w.name}` }))
-            ]}
+            placeholder={`全量账号 (${sessions.length}) · 点此筛选分组`}
+            onChange={(vals) => void handleWorkspaceScopeChange(vals)}
+            options={workspaceOptions}
           />
           {runState.running ? (
             <button
@@ -161,9 +219,10 @@ export default function SchedulerView(): React.JSX.Element {
               type="button"
               className="cd-btn cd-btn-primary"
               style={{ height: 32, padding: '0 14px' }}
+              disabled={matchedSessionCount === 0}
               onClick={() => void handleStart()}
             >
-              ▶ 立即开始一轮采集
+              ▶ 立即采集（{matchedSessionCount} 个）
             </button>
           )}
         </div>
@@ -211,6 +270,56 @@ export default function SchedulerView(): React.JSX.Element {
             {config.intervalMinutes < 15 && (
               <div style={{ fontSize: 11, color: 'var(--cd-amber)', marginTop: 4 }}>
                 ⚠ 高频采集提示：建议保持下方「极速 1 页仅采余额模式」开启，减少对支付页的重复跳转。
+              </div>
+            )}
+          </div>
+
+          <div style={{ marginTop: 12, marginBottom: 12 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                marginBottom: 6
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                采集目标分组（支持多选 · 定时与手动共用）
+              </span>
+              <span
+                className={`cd-badge ${hasScopedGroups ? 'cd-badge-green' : 'cd-badge-blue'} cd-num`}
+              >
+                {hasScopedGroups
+                  ? `仅采 ${matchedSessionCount}/${sessions.length} 号`
+                  : `全量 ${sessions.length} 号`}
+              </span>
+            </div>
+            <Select
+              mode="multiple"
+              allowClear
+              maxTagCount="responsive"
+              style={{ width: '100%' }}
+              value={selectedWorkspaceIds}
+              disabled={runState.running}
+              placeholder={`留空 = 全量采集 (${sessions.length} 个)；选中分组后仅采集所选分组`}
+              onChange={(vals) => void handleWorkspaceScopeChange(vals)}
+              options={workspaceOptions}
+            />
+            <div
+              style={{
+                fontSize: 11,
+                color: hasScopedGroups ? 'var(--cd-green)' : 'var(--cd-text-muted)',
+                marginTop: 5
+              }}
+            >
+              {hasScopedGroups
+                ? `已锁定仅采集所选分组的 ${matchedSessionCount} 个账号，自动跳过其余 ${skippedSessionCount} 个账号（定时轮询与 Telegram 汇总均只针对这 ${matchedSessionCount} 个账号）。`
+                : '当前未限制分组，定时与手动将采集全部账号；若只想采部分号（如 100 号里只采 10 号），把它们放进一个分组并在上方选中即可。'}
+            </div>
+            {staleWorkspaceCount > 0 && (
+              <div style={{ fontSize: 11, color: 'var(--cd-amber)', marginTop: 4 }}>
+                ⚠ 检测到 {staleWorkspaceCount} 个已删除的旧分组配置，请点上方下拉框重新确认或清空。
               </div>
             )}
           </div>

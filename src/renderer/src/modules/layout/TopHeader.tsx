@@ -13,9 +13,11 @@ export default function TopHeader(): React.JSX.Element {
   const proxies = useCloudDockStore((s) => s.proxies)
   const sleepInactive = useCloudDockStore((s) => s.sleepInactive)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
+  const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
   const [isOsFullscreen, setIsOsFullscreen] = useState(false)
+  const shortcutLabel = windowTrafficControls ? '⌘K' : 'Ctrl+K'
 
   useEffect(() => {
     let active = true
@@ -75,6 +77,16 @@ export default function TopHeader(): React.JSX.Element {
       </div>
 
       <div className="cd-header-right">
+        <button
+          type="button"
+          className="cd-pill-btn"
+          onClick={() => setQuickJumpOpen(true)}
+          title={`极速搜号直达浏览器（快捷键 ${shortcutLabel}，支持按邮箱、银行卡尾号、备注、分组或代理 IP 秒查）`}
+        >
+          <span>🔍 速搜</span>
+          <kbd className="cd-kbd">{shortcutLabel}</kbd>
+        </button>
+
         <button
           type="button"
           className="cd-pill-btn cd-num"
