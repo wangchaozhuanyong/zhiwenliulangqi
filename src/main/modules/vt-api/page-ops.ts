@@ -2080,8 +2080,8 @@ export async function applyOrgPolicyServiceAppendOnce(
         /^(?:\\+?\\s*)?(?:添加规则|新增規則|添加政策规则|新增政策規則|add\\s*a?\\s*rule)$/i.test(labelOf(el))
       );
 
-    const findParamInputs = () => {
-      const inputs = [...document.querySelectorAll('input[type="text"], input:not([type]), textarea')].filter(isVisible);
+    const findParamInputs = (root = document) => {
+      const inputs = [...root.querySelectorAll('input[type="text"], input[type="url"], input:not([type]), textarea')].filter(isVisible);
       return inputs.filter((el) => {
         if (el.closest('cfc-search-bar, [role="search"], header, nav, [role="navigation"]')) return false;
         const t = (el.getAttribute('type') || 'text').toLowerCase();
@@ -2098,27 +2098,90 @@ export async function applyOrgPolicyServiceAppendOnce(
           return false;
         }
         return (
+          root !== document ||
           /allowedservices|allowed\\s*services|service|服务|服務|值|value|项|item|参数|param|googleapis/.test(meta) ||
           Boolean(el.closest('mat-form-field, cfc-form-field, .cfc-form-field, mat-expansion-panel, [class*="param"], [class*="rule"], form'))
         );
       });
     };
 
-    const findAddParamBtn = () =>
-      findButtons().find((el) =>
+    const findAddParamBtn = (root = document) =>
+      findButtons(root).find((el) =>
         !el.closest('nav, [role="navigation"], header') &&
         /^(?:\\+?\\s*)?(?:添加参数|新增參數|添加新参数|add\\s*a?\\s*parameter|add\\s*parameters?)$/i.test(labelOf(el))
       );
 
-    const findAddItemBtn = () =>
-      findButtons().find((el) => {
+    const findAddItemBtn = (root = document) =>
+      findButtons(root).find((el) => {
         if (el.closest('nav, [role="navigation"], header')) return false;
         const lbl = labelOf(el);
         if (/规则|規則|rule|条件|條件|condition|参数|參數|parameter/i.test(lbl)) return false;
-        return /^(?:\\+?\\s*)?(?:添加项|新增項目|添加值|新增值|新值|新政策值|添加新值|添加政策值|添加服务|add\\s*a?\\s*item|add\\s*a?\\s*value|new\\s*value|add\\s*new\\s*value|new\\s*policy\\s*value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
+        return /^(?:\\+?\\s*)?(?:添加新项|新增項目|添加项|添加值|新增值|新值|新政策值|添加新值|添加政策值|添加服务|添加条目|add\\s*a?\\s*new\\s*(?:item|value)|add\\s*a?\\s*(?:item|value)|new\\s*(?:policy\\s*)?value|add\\s*allowed\\s*service|新增|添加|add)$/i.test(
           lbl
         );
       });
+
+    // 定位规则卡「参数」表格中的 allowedServices 行及其最右侧 ✏️ 编辑图标按钮（兼容无 aria-label 的纯 SVG 图标按钮）
+    const findAllowedServicesRow = () =>
+      [...document.querySelectorAll('tr, [role="row"]')]
+        .filter(isVisible)
+        .find((tr) => !tr.querySelector('th, [role="columnheader"]') && /allowedservices/i.test(tr.innerText || '')) || null;
+
+    const findAllowedServicesPencil = () => {
+      const row = findAllowedServicesRow();
+      if (!row) return null;
+      const cells = [...row.querySelectorAll('td, [role="cell"], [role="gridcell"]')].filter(isVisible);
+      const firstCell = cells[0] || null;
+      const lastCell = cells.length >= 2 ? cells[cells.length - 1] : null;
+      const isInfoEl = (el) => {
+        const m = [
+          metaLabelOf(el),
+          el.getAttribute('data-tooltip') || '',
+          el.getAttribute('mattooltip') || ''
+        ]
+          .join(' ')
+          .toLowerCase();
+        return /参数说明|说明|說明|help|info|帮助|幫助/.test(m);
+      };
+      if (lastCell) {
+        const inLast = dedupNested(
+          [...lastCell.querySelectorAll('button, a, [role="button"], [tabindex="0"], mat-icon, ace-icon, cfc-icon')].filter(isVisible)
+        ).filter((el) => !isInfoEl(el));
+        const btnInLast = inLast.find((el) => el.matches('button, a, [role="button"]'));
+        if (btnInLast) return btnInLast;
+        if (inLast.length > 0) return inLast[0];
+      }
+      const rowBtns = dedupNested(
+        [...row.querySelectorAll('button, a, [role="button"]')].filter(isVisible)
+      ).filter((el) => !isInfoEl(el) && !(firstCell && firstCell.contains(el)));
+      if (rowBtns.length > 0) return rowBtns[rowBtns.length - 1];
+      const editIcon = [...row.querySelectorAll('mat-icon, ace-icon, cfc-icon, svg')]
+        .filter(isVisible)
+        .find((ic) => !(firstCell && firstCell.contains(ic)) && !isInfoEl(ic));
+      return editIcon ? editIcon.closest('button, a, [role="button"]') || editIcon : null;
+    };
+
+    // 检测点击 ✏️ 后弹出的参数编辑侧滑抽屉 / 弹窗（严格排除主页面「政策来源」区与 tooltip/menu 浮层）
+    const findParamEditorOverlay = () => {
+      const cands = [
+        ...document.querySelectorAll(
+          'mat-dialog-container, [role="dialog"], .cdk-overlay-pane cfc-panel, .cdk-overlay-pane form, .cdk-overlay-pane, cfc-panel, mat-drawer'
+        )
+      ].filter((el) => {
+        if (!isVisible(el)) return false;
+        if (el.matches('[role="tooltip"], [role="menu"], [role="listbox"], .mat-mdc-tooltip-panel')) return false;
+        if (el.querySelector('[role="tooltip"]') && !el.querySelector('input, textarea, mat-radio-button, cfc-radio-button')) return false;
+        const txt = (el.innerText || '').trim();
+        if (!txt || txt.length < 4) return false;
+        if (/政策来源|policy\\s*source|继承父资源的政策|override\\s*parent/i.test(txt)) return false;
+        const hasControls = Boolean(
+          el.querySelector('input, textarea, mat-radio-button, cfc-radio-button, [role="radio"], button')
+        );
+        return hasControls && /allowedservices|参数|參數|parameter|自定义|自訂|custom|默认|預設|default|值|value/i.test(txt);
+      });
+      const leaves = cands.filter((c) => !cands.some((o) => o !== c && c.contains(o)));
+      return leaves[leaves.length - 1] || null;
+    };
 
     // 严格只检查真实可见的规则表单控件，绝不扫描页面顶部说明文字里的 "allowedServices"！
     const hasRuleEditorOpen = () => {
@@ -2207,16 +2270,35 @@ export async function applyOrgPolicyServiceAppendOnce(
       await sleep(550);
     }
 
-    // 4. 展开「参数 / allowedServices」：兼容「添加参数」按钮、参数下拉选择、「用户定义/自定义」单选或复选框、「编辑参数」与「添加值」
-    for (let step = 0; step < 4; step += 1) {
-      if (findParamInputs().length > 0) break;
+    // 4. 打开「参数 → allowedServices」行最右侧 ✏️ 编辑器（或兼容旧版添加参数/自定义控件）
+    let pencilClicked = false;
+    let pencilInfo = 'none';
+    const pencilBtn = findAllowedServicesPencil();
+    if (pencilBtn && !isDisabled(pencilBtn)) {
+      pencilInfo = pencilBtn.tagName.toLowerCase() + ':' + (labelOf(pencilBtn) || pencilBtn.getAttribute('aria-label') || pencilBtn.className || 'icon').toString().slice(0, 28);
+      pencilBtn.scrollIntoView?.({ block: 'center' });
+      await sleep(200);
+      pencilBtn.click();
+      pencilClicked = true;
+      for (let w = 0; w < 10; w += 1) {
+        await sleep(350);
+        if (findParamEditorOverlay() || findParamInputs().length > 0) break;
+      }
+    }
 
-      const addParamBtn = findAddParamBtn();
+    let editorRoot = findParamEditorOverlay() || document;
+    const customModeRe = /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|指定值|指定自定义|custom|specify/i;
+    const customModeExcludeRe = /parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i;
+
+    for (let step = 0; step < 4; step += 1) {
+      editorRoot = findParamEditorOverlay() || editorRoot;
+      if (findParamInputs(editorRoot).length > 0) break;
+
+      const addParamBtn = findAddParamBtn(editorRoot);
       if (addParamBtn && !isDisabled(addParamBtn)) {
         addParamBtn.scrollIntoView?.({ block: 'center' });
         addParamBtn.click();
         await sleep(650);
-        // 若弹出参数下拉列表（如 allowedServices），选中它
         const paramOpt = [...document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container [role="menuitem"]')]
           .filter(isVisible)
           .find((el) => /allowedservices/i.test(labelOf(el)));
@@ -2226,10 +2308,12 @@ export async function applyOrgPolicyServiceAppendOnce(
         }
       }
 
-      // 若存在未选参数的参数下拉框（选择参数 / Select parameter），展开并选中 allowedServices
-      const paramDropdown = [...document.querySelectorAll('cfc-select, mat-select, [role="combobox"], button')]
-        .filter((el) => !el.closest('nav, [role="navigation"], header') && isVisible(el))
-        .find((el) => /^(?:选择参数|選取參數|select\\s*a?\\s*parameter|参数名称|parameter\\s*name)$/i.test(labelOf(el)));
+      // 兼容参数编辑器内的「值类型（默认 / 自定义）」下拉框或「选择参数」下拉框
+      const editorSelects = [...editorRoot.querySelectorAll('cfc-select, mat-select, [role="combobox"], button')]
+        .filter((el) => !el.closest('nav, [role="navigation"], header') && isVisible(el));
+      const paramDropdown = editorSelects.find((el) =>
+        /^(?:选择参数|選取參數|select\\s*a?\\s*parameter|参数名称|parameter\\s*name)$/i.test(labelOf(el))
+      );
       if (paramDropdown && !isDisabled(paramDropdown)) {
         paramDropdown.scrollIntoView?.({ block: 'center' });
         paramDropdown.click();
@@ -2245,18 +2329,39 @@ export async function applyOrgPolicyServiceAppendOnce(
         }
       }
 
-      await clickRadioMatching(
-        /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
-        /parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i
+      const valueTypeDropdown = editorSelects.find((el) =>
+        /^(?:默认|預設|default|使用默认值|use\\s*default|值类型|值類型|value\\s*type)$/i.test(labelOf(el)) ||
+        (/值类型|value\\s*type/i.test(metaLabelOf(el)) && /默认|default/i.test(labelOf(el)))
       );
+      if (valueTypeDropdown && !isDisabled(valueTypeDropdown)) {
+        valueTypeDropdown.scrollIntoView?.({ block: 'center' });
+        valueTypeDropdown.click();
+        await sleep(600);
+        const customOpt = [...document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container [role="menuitem"]')]
+          .filter(isVisible)
+          .find((el) => customModeRe.test(labelOf(el)) && !customModeExcludeRe.test(labelOf(el)));
+        if (customOpt) {
+          customOpt.click();
+          await sleep(650);
+        } else {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        }
+      }
 
-      const customCheckboxes = [...document.querySelectorAll('mat-checkbox, input[type="checkbox"], [role="checkbox"]')].filter(isVisible);
+      await clickRadioMatching(customModeRe, customModeExcludeRe, editorRoot);
+
+      const customCheckboxes = [...editorRoot.querySelectorAll('mat-checkbox, input[type="checkbox"], [role="checkbox"], mat-slide-toggle, [role="switch"]')].filter(isVisible);
       for (const cb of customCheckboxes) {
-        const ctn = cb.closest('mat-checkbox, label, .mdc-form-field, div') || cb;
+        const ctn = cb.closest('mat-checkbox, mat-slide-toggle, label, .mdc-form-field, div') || cb;
         const txt = labelOf(ctn);
-        if (/override\\s*default|覆盖默认|覆蓋預設|自定义参数|custom\\s*param|allowedservices/i.test(txt)) {
-          const inp = cb.tagName === 'INPUT' ? cb : ctn.querySelector('input[type="checkbox"]');
-          const checked = inp ? inp.checked : cb.getAttribute('aria-checked') === 'true';
+        if (/override\\s*default|覆盖默认|覆蓋預設|自定义|自訂|custom|allowedservices/i.test(txt)) {
+          const inp = cb.tagName === 'INPUT' ? cb : ctn.querySelector('input[type="checkbox"], button[role="switch"]');
+          const checked = Boolean(
+            (inp && inp.checked === true) ||
+              inp?.getAttribute?.('aria-checked') === 'true' ||
+              cb.getAttribute('aria-checked') === 'true' ||
+              cb.classList.contains('mat-mdc-slide-toggle-checked')
+          );
           if (!checked) {
             (inp || cb).click();
             await sleep(600);
@@ -2264,9 +2369,24 @@ export async function applyOrgPolicyServiceAppendOnce(
         }
       }
 
-      if (findParamInputs().length > 0) break;
+      editorRoot = findParamEditorOverlay() || editorRoot;
+      if (findParamInputs(editorRoot).length > 0) break;
 
-      const paramEditBtn = findButtons().find((el) => {
+      if (!pencilClicked) {
+        const p2 = findAllowedServicesPencil();
+        if (p2 && !isDisabled(p2)) {
+          p2.scrollIntoView?.({ block: 'center' });
+          p2.click();
+          pencilClicked = true;
+          await sleep(800);
+          editorRoot = findParamEditorOverlay() || editorRoot;
+          await clickRadioMatching(customModeRe, customModeExcludeRe, editorRoot);
+        }
+      }
+
+      if (findParamInputs(editorRoot).length > 0) break;
+
+      const paramEditBtn = findButtons(editorRoot).find((el) => {
         if (el.closest('nav, [role="navigation"], header')) return false;
         const lbl = labelOf(el);
         if (/条件|條件|condition|政策|policy/i.test(lbl)) return false;
@@ -2278,32 +2398,31 @@ export async function applyOrgPolicyServiceAppendOnce(
         paramEditBtn.scrollIntoView?.({ block: 'center' });
         paramEditBtn.click();
         await sleep(750);
-        await clickRadioMatching(
-          /user[- ]?defined|用户定义|使用者自訂|覆盖默认|覆蓋預設|override\\s*default|自定义|自訂|custom/i,
-          /parent|父|inherit|继承|繼承|google\\s*管理|google[- ]?managed/i
-        );
+        editorRoot = findParamEditorOverlay() || editorRoot;
+        await clickRadioMatching(customModeRe, customModeExcludeRe, editorRoot);
       }
 
-      if (findParamInputs().length > 0) break;
+      if (findParamInputs(editorRoot).length > 0) break;
 
-      const addItemInit = findAddItemBtn();
+      const addItemInit = findAddItemBtn(editorRoot);
       if (addItemInit && !isDisabled(addItemInit)) {
         addItemInit.scrollIntoView?.({ block: 'center' });
         addItemInit.click();
         await sleep(600);
       }
-      if (findParamInputs().length > 0) break;
+      if (findParamInputs(editorRoot).length > 0) break;
       await sleep(300);
     }
 
     // 读取表单内当前已有的服务值（兼容独立多输入框 + chip 芯片列表 + textarea）
     const readPresentServices = () => {
+      const scope = findParamEditorOverlay() || editorRoot;
       const set = new Set();
-      for (const inp of findParamInputs()) {
+      for (const inp of findParamInputs(scope)) {
         const hits = (inp.value || '').match(/[a-z0-9-]+\\.googleapis\\.com/gi) || [];
         for (const h of hits) set.add(h.toLowerCase());
       }
-      const chips = [...document.querySelectorAll('mat-chip, mat-chip-row, cfc-chip, .mdc-evolution-chip, [class*="chip"]')].filter(isVisible);
+      const chips = [...scope.querySelectorAll('mat-chip, mat-chip-row, cfc-chip, .mdc-evolution-chip, [class*="chip"]')].filter(isVisible);
       for (const ch of chips) {
         const hits = (ch.textContent || '').match(/[a-z0-9-]+\\.googleapis\\.com/gi) || [];
         for (const h of hits) set.add(h.toLowerCase());
@@ -2313,17 +2432,18 @@ export async function applyOrgPolicyServiceAppendOnce(
 
     // 逐项填入缺失的 allowedServices（每条服务独占一个输入框或芯片；若为多行/JSON textarea 则按原格式追加）
     for (const svc of desiredServices) {
+      editorRoot = findParamEditorOverlay() || editorRoot;
       if (readPresentServices().has(svc)) continue;
 
-      let inputs = findParamInputs();
+      let inputs = findParamInputs(editorRoot);
       let emptyInput = inputs.find((el) => el.tagName !== 'TEXTAREA' && !(el.value || '').trim());
       if (!emptyInput) {
-        const addBtn = findAddItemBtn();
+        const addBtn = findAddItemBtn(editorRoot);
         if (addBtn && !isDisabled(addBtn)) {
           addBtn.scrollIntoView?.({ block: 'center' });
           addBtn.click();
           await sleep(550);
-          inputs = findParamInputs();
+          inputs = findParamInputs(editorRoot);
           emptyInput = inputs.find((el) => el.tagName !== 'TEXTAREA' && !(el.value || '').trim());
         }
       }
@@ -2366,22 +2486,24 @@ export async function applyOrgPolicyServiceAppendOnce(
         continue;
       }
 
+      const diagScope = findParamEditorOverlay() || editorRoot;
       const diagPath = (location.pathname || '').replace(/^.*orgpolicies\\//, '');
-      const diagRadios = [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')]
+      const diagRadios = [...diagScope.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"], input[type="radio"]')]
         .filter(isVisible)
         .map((el) => labelOf(el.closest('mat-radio-button, cfc-radio-button, label, .mdc-form-field') || el.parentElement || el).slice(0, 24))
         .filter(Boolean)
         .slice(0, 10);
-      const diagToggles = [...document.querySelectorAll('mat-slide-toggle, [role="switch"]')]
+      const diagSelects = [...diagScope.querySelectorAll('cfc-select, mat-select, [role="combobox"]')]
         .filter(isVisible)
-        .map((el) => labelOf(el).slice(0, 24) || 'switch')
-        .slice(0, 4);
-      const diagBtns = findButtons()
+        .map((el) => labelOf(el).slice(0, 24))
+        .filter(Boolean)
+        .slice(0, 6);
+      const diagBtns = findButtons(diagScope)
         .filter((el) => !el.closest('nav, header, [role="navigation"], cfc-left-nav'))
         .map((el) => labelOf(el).slice(0, 20))
-        .filter(Boolean)
+        .filter((t) => Boolean(t) && !/帮助|排序依据|结算/.test(t))
         .slice(0, 18);
-      const diagInputs = [...document.querySelectorAll('input, textarea')]
+      const diagInputs = [...diagScope.querySelectorAll('input, textarea')]
         .filter((el) => isVisible(el) && !el.closest('cfc-search-bar, [role="search"], header'))
         .map((el) => (el.getAttribute('type') || el.tagName.toLowerCase()) + ':' + ((el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 20)))
         .slice(0, 8);
@@ -2390,9 +2512,11 @@ export async function applyOrgPolicyServiceAppendOnce(
         reason: 'not_found',
         detail:
           '未在策略编辑页找到可写入 ' + svc + ' 的 allowedServices 输入框' +
-          ' [页=' + diagPath.slice(0, 60) +
+          ' [页=' + diagPath.slice(0, 48) +
+          ' | 铅笔=' + (pencilClicked ? '已点(' + pencilInfo + ')' : '未找到') +
+          ' | 弹窗=' + (findParamEditorOverlay() ? '有' : '无') +
           ' | 单选=' + diagRadios.join('/') +
-          ' | 开关=' + diagToggles.join('/') +
+          ' | 下拉=' + diagSelects.join('/') +
           ' | 按钮=' + diagBtns.join('/') +
           ' | 输入=' + diagInputs.join('/') + ']'
       };
@@ -2408,13 +2532,36 @@ export async function applyOrgPolicyServiceAppendOnce(
       };
     }
 
-    // 5. 若规则卡片或参数弹窗内有「完成 / Done / 确定 / OK」按钮先依次确认
-    for (let c = 0; c < 2; c += 1) {
-      const doneBtn = findButtons().find((el) => /^(?:完成|done|确定|確定|ok)$/i.test(labelOf(el)));
+    // 5A. 若参数编辑在独立抽屉/弹窗内，先点抽屉内的「保存 / 应用 / 确定 / 完成」并等待其关闭
+    const openOverlay = findParamEditorOverlay();
+    if (openOverlay) {
+      const overlayConfirmBtns = findButtons(openOverlay).filter((el) =>
+        /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
+      );
+      const usableConfirm = overlayConfirmBtns.filter((b) => !isDisabled(b));
+      if (usableConfirm.length > 0) {
+        const btn = usableConfirm[usableConfirm.length - 1];
+        btn.scrollIntoView?.({ block: 'center' });
+        btn.click();
+        for (let w = 0; w < 10; w += 1) {
+          await sleep(350);
+          if (!findParamEditorOverlay()) break;
+        }
+      }
+    }
+
+    // 5B. 确认规则卡片内的「完成 / Done / 应用 / 确定」按钮（若页面底部另有「设置政策」，也可先确认内层「保存」）
+    const hasOuterSetPolicy = () =>
+      findButtons().some((el) => /^(?:设置政策|設定政策|set\\s*policy)$/i.test(labelOf(el)));
+    for (let c = 0; c < 3; c += 1) {
+      const innerRe = hasOuterSetPolicy()
+        ? /^(?:完成|done|应用|套用|apply|确定|確定|ok|保存|儲存|save)$/i
+        : /^(?:完成|done|应用|套用|apply|确定|確定|ok)$/i;
+      const doneBtn = findButtons().find((el) => innerRe.test(labelOf(el)));
       if (doneBtn && !isDisabled(doneBtn)) {
         doneBtn.scrollIntoView?.({ block: 'center' });
         doneBtn.click();
-        await sleep(600);
+        await sleep(650);
       } else {
         break;
       }
@@ -2427,7 +2574,7 @@ export async function applyOrgPolicyServiceAppendOnce(
       );
     let saveBtns = findSaveBtns();
     let usableSaves = saveBtns.filter((b) => !isDisabled(b));
-    for (let w = 0; w < 5 && usableSaves.length === 0; w += 1) {
+    for (let w = 0; w < 6 && usableSaves.length === 0; w += 1) {
       await sleep(500);
       saveBtns = findSaveBtns();
       usableSaves = saveBtns.filter((b) => !isDisabled(b));
