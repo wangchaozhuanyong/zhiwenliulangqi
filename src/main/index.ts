@@ -1075,6 +1075,7 @@ app.whenReady().then(async () => {
 
   cloudDockRuntime = await registerCloudDockModules({
     registry: created,
+    proxyEngine: engine,
     getMainWindow: () => mainWindow,
     getResolvedTheme: () => appearanceController.getSnapshot().resolvedTheme
   })

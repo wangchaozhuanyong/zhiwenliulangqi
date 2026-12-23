@@ -1005,7 +1005,7 @@ export async function translatePageToChinese(
                 if (frame === wc.mainFrame || frame.isDestroyed()) continue
                 const subDirty = (await frame
                   .executeJavaScript(
-                    'window.__cdTr ? Boolean(window.__cdTr.state.dirty) : Boolean(document.body && (document.body.innerText || "").trim().length > 1)'
+                    'window.__cdTr ? Boolean(window.__cdTr.state.dirty) : (window.innerWidth >= 20 && window.innerHeight >= 20 && Boolean(document.body && (document.body.textContent || "").trim().length > 1))'
                   )
                   .catch(() => false)) as boolean
                 if (subDirty) {

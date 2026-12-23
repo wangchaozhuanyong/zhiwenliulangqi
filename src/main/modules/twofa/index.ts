@@ -2,7 +2,7 @@
 // 基于 MIT 开源库 otpauth 实现：所有密钥均在主进程使用 safeStorage 加密落盘，
 // 渲染层仅拿到脱敏元数据 + 动态验证码 + 翻页周期时间戳，杜绝明文密钥暴露。
 
-import { BrowserWindow, clipboard, dialog, ipcMain, type WebContents } from 'electron'
+import { clipboard, dialog, ipcMain, type BrowserWindow, type WebContents } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import * as OTPAuth from 'otpauth'
@@ -20,6 +20,7 @@ import {
   type TwoFaLiveItem,
   type UpdateTwoFaPayload
 } from '../../../shared/modules'
+import { fillIntoWebContents } from '../fill-helper'
 import { assertMainWindowSender } from '../ipc-guard'
 import {
   decryptSecret,
@@ -610,24 +611,23 @@ export function createTwoFaModule(deps: {
     if (!wc || wc.isDestroyed()) {
       return { ok: true, code: live.code, inserted: false }
     }
-    try {
-      const targetWin = BrowserWindow.fromWebContents(wc)
-      const mainWin = deps.getMainWindow()
-      const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
-      if (isPopupWin && targetWin) {
-        if (targetWin.isMinimized()) targetWin.restore()
-        targetWin.focus()
-      }
-      wc.focus()
-      if (isPopupWin) {
-        await new Promise((resolve) => setTimeout(resolve, 40))
-        if (wc.isDestroyed()) return { ok: true, code: live.code, inserted: false }
-      }
-      await wc.insertText(live.code)
-      return { ok: true, code: live.code, inserted: true }
-    } catch {
-      return { ok: true, code: live.code, inserted: false }
+    const res = await fillIntoWebContents(wc, deps.getMainWindow(), live.code, 'otp')
+    return { ok: true, code: live.code, inserted: res.inserted }
+  }
+
+  async function fillCode(rawCode: string): Promise<FillTwoFaResult> {
+    const clean = typeof rawCode === 'string' ? rawCode.replace(/\s+/g, '').trim() : ''
+    if (!clean || clean.length > 32) {
+      return { ok: false, error: '验证码为空或格式无效' }
     }
+    clipboard.writeText(clean)
+
+    const wc = deps.getActiveWebContents()
+    if (!wc || wc.isDestroyed()) {
+      return { ok: true, code: clean, inserted: false }
+    }
+    const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'otp')
+    return { ok: true, code: clean, inserted: res.inserted }
   }
 
   async function onSessionsDeleted(ids: string[]): Promise<void> {
@@ -683,6 +683,10 @@ export function createTwoFaModule(deps: {
     ipcMain.handle(TWO_FA_CHANNELS.fillActive, (e, id: string) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return fillActive(id)
+    })
+    ipcMain.handle(TWO_FA_CHANNELS.fillCode, (e, code: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return fillCode(code)
     })
   }
 

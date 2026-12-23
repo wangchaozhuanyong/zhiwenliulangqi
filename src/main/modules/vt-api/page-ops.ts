@@ -393,7 +393,7 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       }
     }
 
-    // 2. 扫页面所有带 ?project= 参数的控制台链接（作为补充）
+    // 2. 扫页面所有带 ?project= 参数的控制台链接及 data-project-id 属性（含项目选择器弹窗）
     for (const a of document.querySelectorAll('a[href*="project="]')) {
       try {
         const u = new URL(a.getAttribute('href') || '', location.origin);
@@ -403,6 +403,13 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
           pushProj(p, lbl && lbl.length < 60 && !lbl.includes('http') ? lbl : p, '');
         }
       } catch {}
+    }
+    for (const el of document.querySelectorAll('[data-project-id], [data-projectid]')) {
+      const p = (el.getAttribute('data-project-id') || el.getAttribute('data-projectid') || '').trim();
+      if (p) {
+        const lbl = (el.getAttribute('aria-label') || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        pushProj(p, lbl && lbl.length < 60 ? lbl : p, '');
+      }
     }
 
     // 3. 从当前 URL 抽取 project 参数
@@ -554,19 +561,34 @@ export async function inspectProjectBillingLink(
   }
 }
 
-/** 尝试点击控制台顶部项目选择器以展开当前账号全部可访问项目（只读打开弹窗） */
+/** 尝试点击控制台顶部项目选择器并切到「全部 / All」标签以展开当前账号全部可访问项目（只读打开弹窗） */
 export async function openProjectSwitcherReadOnly(wc: WebContents): Promise<boolean> {
   if (wc.isDestroyed()) return false
   return (await wc
-    .executeJavaScript(`(() => {
+    .executeJavaScript(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const isVis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
       const candidates = [
         ...document.querySelectorAll('cfc-switcher-button button, cfc-switcher-button, button[aria-label*="选择项目"], button[aria-label*="選擇專案"], button[aria-label*="Select a project" i], button[data-test-id*="project-switcher" i]')
-      ].filter((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      });
+      ].filter(isVis);
       if (candidates.length === 0) return false;
       candidates[0].click();
+      await sleep(950);
+      // 弹窗默认可能停在「最近 / Recent」，切到「全部 / All」展示完整项目清单
+      const dialogEl = [...document.querySelectorAll('mat-dialog-container, cfc-project-selector-dialog, [role="dialog"]')].find(isVis);
+      if (dialogEl) {
+        const tabs = [...dialogEl.querySelectorAll('[role="tab"], button.mat-mdc-tab, .mdc-tab')].filter(isVis);
+        const allTab = tabs.find((tab) => /^(?:全部|所有|all)$/i.test((tab.innerText || tab.textContent || '').replace(/\\s+/g, ' ').trim()));
+        if (allTab && allTab.getAttribute('aria-selected') !== 'true') {
+          allTab.click();
+          await sleep(800);
+        }
+      }
       return true;
     })()`)
     .catch(() => false)) as boolean
@@ -616,10 +638,11 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
         .replace(/\\s+/g, ' ')
         .trim();
 
-    const enableBtns = buttons.filter((el) => {
+    const rawEnableBtns = buttons.filter((el) => {
       const txt = labelOf(el);
       return /^(?:启用|啟用|enable)$/i.test(txt);
     });
+    const enableBtns = rawEnableBtns.filter((b) => !rawEnableBtns.some((o) => o !== b && o.contains(b)));
     const manageBtns = buttons.filter((el) => {
       const txt = labelOf(el);
       return /^(?:管理|manage|停用 api|disable api|试用此 api|try this api)$/i.test(txt);
@@ -692,7 +715,7 @@ export async function clickEnableVertexApiOnce(wc: WebContents): Promise<ClickAc
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
-    const btns = [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
+    const rawBtns = [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
       .filter(isVisible)
       .filter((el) => {
         const txt = ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
@@ -700,6 +723,7 @@ export async function clickEnableVertexApiOnce(wc: WebContents): Promise<ClickAc
           .trim();
         return /^(?:启用|啟用|enable)$/i.test(txt);
       });
+    const btns = rawBtns.filter((b) => !rawBtns.some((o) => o !== b && o.contains(b)));
     if (btns.length === 0) return { ok: false, reason: 'not_found', detail: '未找到「启用」按钮' };
     if (btns.length > 1) return { ok: false, reason: 'ambiguous', detail: '匹配到多个「启用」按钮' };
     const target = btns[0];

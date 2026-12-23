@@ -270,6 +270,7 @@ export function createCollectorModule(deps: {
   billing: BillingLedgerModule
   telegram?: TelegramNotifyModule
   getMainWindow: () => BrowserWindow | null
+  onBandwidthHookReleased?: (targetSession: Electron.Session) => void
 }): CollectorModule {
   let state: CollectorRunState = {
     running: false,
@@ -318,25 +319,61 @@ export function createCollectorModule(deps: {
       if (next) next()
     }
   }
-  // 记录每个分区当前正在采集的隐藏 webContentsId，按 ID 精准拦截省流量（绝不影响前台浏览）
-  const bandwidthSaverWebContentsIds = new Set<number>()
-  const hookedSessions = new WeakSet<Electron.Session>()
+  // 按分区动态挂载省流量拦截：仅在隐藏采集窗存活期间拦截，采集完即摘除，避免常规浏览承担多余 IPC 往返
+  const sessionBandwidthIds = new Map<Electron.Session, Set<number>>()
 
-  function ensureBandwidthHook(targetSession: Electron.Session): void {
-    if (hookedSessions.has(targetSession)) return
-    hookedSessions.add(targetSession)
-    targetSession.webRequest.onBeforeRequest((details, callback) => {
-      if (
-        details.webContentsId !== undefined &&
-        bandwidthSaverWebContentsIds.has(details.webContentsId)
-      ) {
-        if (shouldBlockBandwidthRequest(details.url, details.resourceType)) {
+  function clearAllBandwidthHooks(): void {
+    for (const targetSession of [...sessionBandwidthIds.keys()]) {
+      try {
+        targetSession.webRequest.onBeforeRequest(null)
+        deps.onBandwidthHookReleased?.(targetSession)
+      } catch {
+        // ignore if session already destroyed
+      }
+    }
+    sessionBandwidthIds.clear()
+  }
+
+  function attachBandwidthHook(targetSession: Electron.Session, wcId: number): void {
+    let ids = sessionBandwidthIds.get(targetSession)
+    if (!ids) {
+      ids = new Set<number>()
+      sessionBandwidthIds.set(targetSession, ids)
+    }
+    const wasEmpty = ids.size === 0
+    ids.add(wcId)
+    if (!wasEmpty) return
+    targetSession.webRequest.onBeforeRequest(
+      { urls: ['http://*/*', 'https://*/*'] },
+      (details, callback) => {
+        const activeIds = sessionBandwidthIds.get(targetSession)
+        if (
+          activeIds &&
+          details.webContentsId !== undefined &&
+          activeIds.has(details.webContentsId) &&
+          shouldBlockBandwidthRequest(details.url, details.resourceType)
+        ) {
           callback({ cancel: true })
           return
         }
+        callback({})
       }
-      callback({})
-    })
+    )
+  }
+
+  function detachBandwidthHook(targetSession: Electron.Session, wcId: number): void {
+    const ids = sessionBandwidthIds.get(targetSession)
+    if (!ids) return
+    ids.delete(wcId)
+    if (ids.size === 0) {
+      sessionBandwidthIds.delete(targetSession)
+      try {
+        targetSession.webRequest.onBeforeRequest(null)
+        deps.onBandwidthHookReleased?.(targetSession)
+      } catch {
+        // ignore if session already destroyed
+      }
+    }
   }
 
   function broadcastState(): void {
@@ -640,9 +677,6 @@ export function createCollectorModule(deps: {
 
     const partition = partitionFor(sessionId)
     const targetSession = session.fromPartition(partition)
-    if (cfg.saveBandwidth) {
-      ensureBandwidthHook(targetSession)
-    }
 
     const hiddenWin = new BrowserWindow({
       show: false,
@@ -658,7 +692,7 @@ export function createCollectorModule(deps: {
     activeHiddenWindows.add(hiddenWin)
     const wcId = hiddenWin.webContents.id
     if (cfg.saveBandwidth) {
-      bandwidthSaverWebContentsIds.add(wcId)
+      attachBandwidthHook(targetSession, wcId)
     }
 
     // 单号硬超时（55s）并与本轮中止信号联动：超时立即销毁隐藏窗，彻底杜绝单号卡死拖垮整批队列
@@ -895,7 +929,7 @@ export function createCollectorModule(deps: {
       clearTimeout(accountTimeout)
       signal.removeEventListener('abort', onParentAbort)
       detachTimezone()
-      bandwidthSaverWebContentsIds.delete(wcId)
+      if (cfg.saveBandwidth) detachBandwidthHook(targetSession, wcId)
       activeHiddenWindows.delete(hiddenWin)
       if (!hiddenWin.isDestroyed()) {
         hiddenWin.destroy()
@@ -1127,7 +1161,7 @@ export function createCollectorModule(deps: {
       if (!win.isDestroyed()) win.destroy()
     }
     activeHiddenWindows.clear()
-    bandwidthSaverWebContentsIds.clear()
+    clearAllBandwidthHooks()
     state.activeAccountNames = []
     state.activeSessionIds = []
     broadcastState()
@@ -1274,9 +1308,6 @@ export function createCollectorModule(deps: {
 
       const partition = partitionFor(sessionId)
       const targetSession = session.fromPartition(partition)
-      if (cfg.saveBandwidth) {
-        ensureBandwidthHook(targetSession)
-      }
 
       const releaseSlot = await acquireManualReadSlot()
       const controller = new AbortController()
@@ -1296,7 +1327,7 @@ export function createCollectorModule(deps: {
       activeHiddenWindows.add(hiddenWin)
       const wcId = hiddenWin.webContents.id
       if (cfg.saveBandwidth) {
-        bandwidthSaverWebContentsIds.add(wcId)
+        attachBandwidthHook(targetSession, wcId)
       }
       // 45s 硬超时直接销毁隐藏窗，彻底打破任何挂起的 executeJavaScript 或慢 iframe
       const overallTimeout = setTimeout(() => {
@@ -1484,7 +1515,7 @@ export function createCollectorModule(deps: {
       } finally {
         clearTimeout(overallTimeout)
         detachTimezone()
-        bandwidthSaverWebContentsIds.delete(wcId)
+        if (cfg.saveBandwidth) detachBandwidthHook(targetSession, wcId)
         activeHiddenWindows.delete(hiddenWin)
         if (!hiddenWin.isDestroyed()) {
           hiddenWin.destroy()

@@ -129,5 +129,6 @@ export const TWO_FA_CHANNELS = {
   batchImport: 'clouddock:twofa:batch-import',
   exportUris: 'clouddock:twofa:export-uris',
   fillActive: 'clouddock:twofa:fill-active',
+  fillCode: 'clouddock:twofa:fill-code',
   changed: 'clouddock:twofa:changed'
 } as const

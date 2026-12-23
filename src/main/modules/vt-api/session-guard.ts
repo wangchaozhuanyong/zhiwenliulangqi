@@ -203,6 +203,16 @@ export class VtApiSessionGuard {
       return { ok: false, error: switched.error || '切回目标账号会话失败' }
     }
 
+    // 恢复前先读取该会话当前激活标签 URL：若用户按提示在右侧手动打开了目标项目页再点「继续」，吸收其最新项目线索
+    const currentActiveBeforeSwitch = this.deps.registry.getActiveWebContents(WINDOW_ID_MAIN)
+    const freshActiveUrl =
+      currentActiveBeforeSwitch && !currentActiveBeforeSwitch.isDestroyed()
+        ? currentActiveBeforeSwitch.getURL()
+        : ''
+    const resolvedOriginUrl = extractProjectIdFromUrl(freshActiveUrl)
+      ? freshActiveUrl
+      : prev?.originTabUrl || freshActiveUrl
+
     let tabId = prev && prev.sessionId === sessionId ? prev.tabId : null
     let wc = tabId
       ? this.deps.registry.getSessionTabWebContents(sessionId, tabId, WINDOW_ID_MAIN)
@@ -233,7 +243,7 @@ export class VtApiSessionGuard {
       windowId: WINDOW_ID_MAIN,
       tabId,
       webContentsId: wc.id,
-      originTabUrl: prev?.originTabUrl || ''
+      originTabUrl: resolvedOriginUrl
     }
     this.binding = nextBinding
     this.onDriftCallback = onDrift

@@ -63,10 +63,10 @@ export const vtApi = {
       'Key 已创建，但使用原 Key 在 global 单测 gemini-4-carbon 尚未返回 HTTP 200 与文本，暂未标记「已测通」。沿用原 Key，可稍候点「继续」或「重新核验」复测。'
   },
   dialogs: {
-    enableApiTitle: '启用 Vertex AI API 确认',
-    enableApiMessage: '项目「{projectId}」尚未启用 Vertex AI API（aiplatform.googleapis.com）。',
+    enableApiTitle: '启用 Agent Platform API 确认',
+    enableApiMessage: '项目「{projectId}」尚未启用 Agent Platform API（aiplatform.googleapis.com）。',
     enableApiDetail:
-      '是否允许脚本在当前锁定项目的 Google 控制台页点击一次「启用」按钮，并在启用完成后继续创建 Vertex API Key？',
+      '脚本将仅单独启用必需的 Agent Platform API（aiplatform.googleapis.com）这 1 个服务，不会像 Gemini 平台弹窗那样批量启用 Compute Engine 等 22 个无关 API。确认启用并继续创建 Vertex API Key？',
     enableApiConfirm: '确认启用并继续',
     cancel: '取消',
     projectPickerTitle: '选择要创建 Vertex API Key 的 Google Cloud 项目',

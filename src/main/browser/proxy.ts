@@ -104,6 +104,8 @@ export interface SessionProxyEngine {
   dropSession(id: string): Promise<void>
   /** 已知会话 id 全集登记（反查兜底，覆盖「会话存在但从未 apply」）：装配层与读盘点并入 */
   noteKnownIds(ids: readonly string[]): void
+  /** 外部临时使用完 session.webRequest.onBeforeRequest 后，按需恢复本引擎的 PAC/扩展代理守卫 */
+  reconcileRequestGuard(target: Session): void
 }
 
 export interface SessionProxyEngineDeps {
@@ -277,50 +279,77 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       marker
     }
   }
+  const requestGuardInstalled = new WeakSet<Session>()
+  function needsRequestGuard(id: string, target: Session): boolean {
+    if (
+      dead.has(id) ||
+      failedClosed.has(id) ||
+      applying.has(id) ||
+      Boolean(effective.get(id)?.marker)
+    ) {
+      return true
+    }
+    const extRec = records[id]
+    if (extRec && Object.keys(extRec).length > 0) return true
+    if ((suspended.get(id)?.size ?? 0) > 0) return true
+    return !applied.get(id) && missingOwner(id, target)
+  }
+
+  function syncRequestGuard(id: string, target: Session): void {
+    const need = needsRequestGuard(id, target)
+    if (need) {
+      if (requestGuardInstalled.has(target)) return
+      requestGuardInstalled.add(target)
+      target.webRequest?.onBeforeRequest({ urls: ['<all_urls>'] }, (request, callback) => {
+        // chrome-extension 资源不经过代理；阻断它们会在切换配置时破坏后台初始化。
+        if (!/^(https?|wss?):/.test(request.url)) {
+          callback({})
+          return
+        }
+        if (
+          dead.has(id) ||
+          failedClosed.has(id) ||
+          (!applied.get(id) && missingOwner(id, target)) ||
+          applying.has(id) ||
+          (!applied.get(id) &&
+            [...(suspended.get(id) ?? [])].some(
+              (extension) => records[id]?.[extension] && !target.extensions.getExtension(extension)
+            ))
+        ) {
+          callback({ cancel: true })
+          return
+        }
+        const current = effective.get(id)
+        if (!current?.marker || !/^https?:|^wss?:/.test(request.url)) {
+          callback({})
+          return
+        }
+        void bounded(target.resolveProxy(request.url), 5000).then(
+          (result) => {
+            const cancel =
+              dead.has(id) ||
+              effective.get(id) !== current ||
+              !result.includes(current.marker!) ||
+              result.trim() === current.marker
+            if (cancel && !dead.has(id) && effective.get(id) === current)
+              emitProxyError(target, 'ERR_PAC_SCRIPT_FAILED')
+            callback({ cancel })
+          },
+          () => {
+            emitProxyError(target, 'ERR_PAC_TIMEOUT')
+            callback({ cancel: true })
+          }
+        )
+      })
+    } else if (requestGuardInstalled.has(target)) {
+      requestGuardInstalled.delete(target)
+      target.webRequest?.onBeforeRequest(null)
+    }
+  }
+
   function wire(id: string, target: Session): void {
     if (wiring.has(id)) return
-    // 本项目没有其他 onBeforeRequest 所有者；所有代理策略仍由本引擎统一应用。
-    target.webRequest?.onBeforeRequest({ urls: ['<all_urls>'] }, (request, callback) => {
-      // chrome-extension 资源不经过代理；阻断它们会在切换配置时破坏后台初始化。
-      if (!/^(https?|wss?):/.test(request.url)) {
-        callback({})
-        return
-      }
-      if (
-        dead.has(id) ||
-        failedClosed.has(id) ||
-        (!applied.get(id) && missingOwner(id, target)) ||
-        applying.has(id) ||
-        (!applied.get(id) &&
-          [...(suspended.get(id) ?? [])].some(
-            (extension) => records[id]?.[extension] && !target.extensions.getExtension(extension)
-          ))
-      ) {
-        callback({ cancel: true })
-        return
-      }
-      const current = effective.get(id)
-      if (!current?.marker || !/^https?:|^wss?:/.test(request.url)) {
-        callback({})
-        return
-      }
-      void bounded(target.resolveProxy(request.url), 5000).then(
-        (result) => {
-          const cancel =
-            dead.has(id) ||
-            effective.get(id) !== current ||
-            !result.includes(current.marker!) ||
-            result.trim() === current.marker
-          if (cancel && !dead.has(id) && effective.get(id) === current)
-            emitProxyError(target, 'ERR_PAC_SCRIPT_FAILED')
-          callback({ cancel })
-        },
-        () => {
-          emitProxyError(target, 'ERR_PAC_TIMEOUT')
-          callback({ cancel: true })
-        }
-      )
-    })
+    syncRequestGuard(id, target)
     const changed = (): void => {
       if (dead.has(id)) return
       void locked(async () => {
@@ -351,7 +380,10 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
     wiring.set(id, () => {
       target.extensions?.off('extension-loaded', loaded)
       target.extensions?.off('extension-unloaded', unloaded)
-      target.webRequest?.onBeforeRequest(null)
+      if (requestGuardInstalled.has(target)) {
+        requestGuardInstalled.delete(target)
+        target.webRequest?.onBeforeRequest(null)
+      }
       target.webRequest?.onErrorOccurred(null)
     })
   }
@@ -372,6 +404,7 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
     }
     const next = await materialize(config)
     applying.add(id)
+    syncRequestGuard(id, target)
     try {
       await target.setProxy(next.native)
       await target.closeAllConnections()
@@ -403,6 +436,7 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       throw error
     } finally {
       applying.delete(id)
+      syncRequestGuard(id, target)
     }
   }
   async function applySessionProxy(id: string, config: SessionProxyConfig | null): Promise<void> {
@@ -701,6 +735,12 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
     getCredentials,
     probeExitIpForId,
     dropSession,
-    noteKnownIds
+    noteKnownIds,
+    reconcileRequestGuard: (target) => {
+      const id = findSessionIdBySession(target)
+      if (!id) return
+      requestGuardInstalled.delete(target)
+      syncRequestGuard(id, target)
+    }
   }
 }

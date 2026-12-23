@@ -784,6 +784,7 @@ export function createAntiLeakModule(deps: {
 }): AntiLeakModule {
   const baseUserAgent = app.userAgentFallback || ''
   const sessionIdByElectronSession = new WeakMap<Electron.Session, string>()
+  let acceptLangBySession = new WeakMap<Electron.Session, string>()
   const headerHookedSessions = new WeakSet<Electron.Session>()
   const activeExternalInstances = new Map<string, ActiveExternalInstance[]>()
   const lastExternalCookieCache = new Map<
@@ -861,22 +862,6 @@ export function createAntiLeakModule(deps: {
       .join(',')
   }
 
-  function applyAcceptLanguageHeader(
-    headers: Record<string, string>,
-    acceptLang: string
-  ): void {
-    let hadAcceptLang = false
-    for (const k of Object.keys(headers)) {
-      if (k.toLowerCase() === 'accept-language') {
-        headers[k] = acceptLang
-        hadAcceptLang = true
-      }
-    }
-    if (!hadAcceptLang) {
-      headers['Accept-Language'] = acceptLang
-    }
-  }
-
   function applySpellCheckerLocale(targetSession: Electron.Session, locale: string): void {
     try {
       targetSession.setSpellCheckerLanguages([locale])
@@ -895,6 +880,20 @@ export function createAntiLeakModule(deps: {
     return match ? match[1] : null
   }
 
+  function isGoogleAuthRequestUrl(url: string): boolean {
+    if (!url.startsWith('https://')) return false
+    const rest = url.slice(8)
+    const slashIdx = rest.indexOf('/')
+    const hostPort = (slashIdx === -1 ? rest : rest.slice(0, slashIdx)).toLowerCase()
+    const colonIdx = hostPort.indexOf(':')
+    const host = colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx)
+    return (
+      host === 'accounts.google.com' ||
+      host === 'accounts.youtube.com' ||
+      host.endsWith('.accounts.google.com')
+    )
+  }
+
   function ensureChromeHeaderHook(targetSession: Electron.Session): void {
     if (headerHookedSessions.has(targetSession)) return
     headerHookedSessions.add(targetSession)
@@ -902,91 +901,93 @@ export function createAntiLeakModule(deps: {
     const chromeBrandHeader = `"Google Chrome";v="${CHROME_MAJOR}", "Chromium";v="${CHROME_MAJOR}", "Not_A Brand";v="24"`
     const chromeFullListHeader = `"Google Chrome";v="${CHROME_VERSION}", "Chromium";v="${CHROME_VERSION}", "Not_A Brand";v="24.0.0.0"`
 
-    targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
-      const headers = { ...details.requestHeaders }
-      const methodUpper = (details.method || '').toUpperCase()
-      const isPreflight =
-        methodUpper === 'OPTIONS' || (details.resourceType as string) === 'preflight'
+    // 仅拦截 HTTP/HTTPS 请求，跳过 data:/blob:/chrome-extension:/file: 避免多余主进程 IPC 往返
+    targetSession.webRequest.onBeforeSendHeaders(
+      { urls: ['http://*/*', 'https://*/*'] },
+      (details, callback) => {
+        const headers = details.requestHeaders
+        const method = details.method
+        const isPreflight =
+          method === 'OPTIONS' ||
+          method === 'options' ||
+          (details.resourceType as string) === 'preflight'
 
-      // CORS 预检（OPTIONS）严禁注入 Accept-Language 或 Sec-CH-UA 头，仅清除 Electron UA 字样后原样放行
-      if (isPreflight) {
-        for (const k of Object.keys(headers)) {
-          if (k.toLowerCase() === 'user-agent' && typeof headers[k] === 'string') {
+        // CORS 预检（OPTIONS）严禁注入 Accept-Language 或 Sec-CH-UA 头，仅清除 Electron UA 字样后原样放行
+        if (isPreflight) {
+          for (const k in headers) {
+            if (k.toLowerCase() === 'user-agent' && typeof headers[k] === 'string' && headers[k].includes('Electron/')) {
+              headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
+            }
+          }
+          callback({ requestHeaders: headers })
+          return
+        }
+
+        const cachedLang = acceptLangBySession.get(targetSession)
+        const acceptLang =
+          cachedLang ??
+          (deps.storage.getCached().settings.browserLanguage === 'zh-CN'
+            ? 'zh-CN,zh;q=0.9,en;q=0.8'
+            : 'en-US,en;q=0.9')
+
+        const url = details.url
+        if (isGoogleAuthRequestUrl(url)) {
+          let hadUaKey = false
+          let hadAcceptLang = false
+          for (const k in headers) {
+            const lower = k.toLowerCase()
+            if (lower.startsWith('sec-ch-ua')) {
+              delete headers[k]
+            } else if (lower === 'user-agent') {
+              headers[k] = 'Chrome'
+              hadUaKey = true
+            } else if (lower === 'accept-language') {
+              headers[k] = acceptLang
+              hadAcceptLang = true
+            }
+          }
+          if (!hadUaKey) headers['User-Agent'] = 'Chrome'
+          if (!hadAcceptLang) headers['Accept-Language'] = acceptLang
+          callback({ requestHeaders: headers })
+          return
+        }
+
+        let hadAcceptLang = false
+        let hasSecChUa = false
+        let hasSecChUaMobile = false
+        let hasSecChUaPlatform = false
+        for (const k in headers) {
+          const lower = k.toLowerCase()
+          if (lower === 'accept-language') {
+            headers[k] = acceptLang
+            hadAcceptLang = true
+          } else if (lower === 'sec-ch-ua') {
+            headers[k] = chromeBrandHeader
+            hasSecChUa = true
+          } else if (lower === 'sec-ch-ua-full-version-list') {
+            headers[k] = chromeFullListHeader
+          } else if (lower === 'sec-ch-ua-platform') {
+            headers[k] = CHROME_PLATFORM_HINT
+            hasSecChUaPlatform = true
+          } else if (lower === 'sec-ch-ua-mobile') {
+            headers[k] = '?0'
+            hasSecChUaMobile = true
+          } else if (lower === 'user-agent' && typeof headers[k] === 'string' && headers[k].includes('Electron/')) {
             headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
           }
         }
-        callback({ requestHeaders: headers })
-        return
-      }
+        if (!hadAcceptLang) headers['Accept-Language'] = acceptLang
 
-      const sid = sessionIdByElectronSession.get(targetSession)
-      const acceptLang = sid
-        ? getSessionEnv(sid).acceptLanguage
-        : deps.storage.getCached().settings.browserLanguage === 'zh-CN'
-          ? 'zh-CN,zh;q=0.9,en;q=0.8'
-          : 'en-US,en;q=0.9'
-      applyAcceptLanguageHeader(headers, acceptLang)
-
-      let isGoogleAuth = false
-      let isHttpsRequest = false
-      try {
-        const parsed = new URL(details.url)
-        const host = parsed.hostname.toLowerCase()
-        isHttpsRequest = parsed.protocol === 'https:'
-        isGoogleAuth =
-          host === 'accounts.google.com' ||
-          host === 'accounts.youtube.com' ||
-          host.endsWith('.accounts.google.com')
-      } catch {
-        // ignore invalid url
-      }
-
-      if (isGoogleAuth) {
-        let hadUaKey = false
-        for (const k of Object.keys(headers)) {
-          const lower = k.toLowerCase()
-          if (lower.startsWith('sec-ch-ua')) {
-            delete headers[k]
-          } else if (lower === 'user-agent') {
-            headers[k] = 'Chrome'
-            hadUaKey = true
-          }
+        // Electron 调用 session.setUserAgent 后默认省略低熵 Client Hints 头；
+        // 按标准 Chrome 规范对所有非预检 HTTPS 请求主动补齐 3 个低熵头，避免 Cloudflare/风控站误判为残缺客户端
+        if (url.startsWith('https://')) {
+          if (!hasSecChUa) headers['Sec-CH-UA'] = chromeBrandHeader
+          if (!hasSecChUaMobile) headers['Sec-CH-UA-Mobile'] = '?0'
+          if (!hasSecChUaPlatform) headers['Sec-CH-UA-Platform'] = CHROME_PLATFORM_HINT
         }
-        if (!hadUaKey) headers['User-Agent'] = 'Chrome'
         callback({ requestHeaders: headers })
-        return
       }
-
-      let secChUaKey: string | null = null
-      let secChUaMobileKey: string | null = null
-      let secChUaPlatformKey: string | null = null
-      for (const k of Object.keys(headers)) {
-        const lower = k.toLowerCase()
-        if (lower === 'sec-ch-ua') {
-          headers[k] = chromeBrandHeader
-          secChUaKey = k
-        } else if (lower === 'sec-ch-ua-full-version-list') {
-          headers[k] = chromeFullListHeader
-        } else if (lower === 'sec-ch-ua-platform') {
-          headers[k] = CHROME_PLATFORM_HINT
-          secChUaPlatformKey = k
-        } else if (lower === 'sec-ch-ua-mobile') {
-          headers[k] = '?0'
-          secChUaMobileKey = k
-        } else if (lower === 'user-agent' && typeof headers[k] === 'string') {
-          headers[k] = headers[k].replace(/\s*Electron\/[^\s]+/gi, '')
-        }
-      }
-
-      // Electron 调用 session.setUserAgent 后默认省略低熵 Client Hints 头；
-      // 按标准 Chrome 规范对所有非预检 HTTPS 请求主动补齐 3 个低熵头，避免 Cloudflare/风控站误判为残缺客户端
-      if (isHttpsRequest && details.method?.toUpperCase() !== 'OPTIONS') {
-        if (!secChUaKey) headers['Sec-CH-UA'] = chromeBrandHeader
-        if (!secChUaMobileKey) headers['Sec-CH-UA-Mobile'] = '?0'
-        if (!secChUaPlatformKey) headers['Sec-CH-UA-Platform'] = CHROME_PLATFORM_HINT
-      }
-      callback({ requestHeaders: headers })
-    })
+    )
   }
 
   function getSessionEnv(sessionId: string): SessionEnvProfile {
@@ -1041,6 +1042,7 @@ export function createAntiLeakModule(deps: {
       const env = getSessionEnv(sessionId)
 
       // 1. 原生 HTTP Accept-Language、User-Agent 与拼写检查语言对齐（默认纯英文 en-US，可选跟随代理国家或简体中文）
+      acceptLangBySession.set(targetSession, env.acceptLanguage)
       targetSession.setUserAgent(baseUserAgent, toSessionAcceptLanguages(env.acceptLanguage))
       applySpellCheckerLocale(targetSession, env.locale)
       ensureChromeHeaderHook(targetSession)
@@ -1057,6 +1059,8 @@ export function createAntiLeakModule(deps: {
   }
 
   function applyAllLiveSessions(sessionIds: string[]): void {
+    // 切换全局语言或防泄漏策略时先清空缓存，确保已休眠会话后续唤醒时不会命中旧语言头
+    acceptLangBySession = new WeakMap<Electron.Session, string>()
     for (const id of sessionIds) {
       applyForSession(id)
     }
@@ -1075,6 +1079,7 @@ export function createAntiLeakModule(deps: {
             const langMode = deps.storage.getCached().settings.browserLanguage ?? 'en-US'
             const defaultAccept =
               langMode === 'zh-CN' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9'
+            acceptLangBySession.set(wc.session, defaultAccept)
             wc.session.setUserAgent(baseUserAgent, toSessionAcceptLanguages(defaultAccept))
             applySpellCheckerLocale(wc.session, langMode === 'zh-CN' ? 'zh-CN' : 'en-US')
           }
@@ -1757,7 +1762,28 @@ export function createAntiLeakModule(deps: {
             'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fbilling'
           ]
         : [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
-    const urls = Array.isArray(payload.urls) && payload.urls.length > 0 ? payload.urls : defaultUrls
+    const sanitizedInputUrls = Array.isArray(payload.urls)
+      ? payload.urls
+          .map((raw) => {
+            if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return null
+            try {
+              const parsed = new URL(raw)
+              const isRejected =
+                (parsed.hostname.toLowerCase() === 'accounts.google.com' &&
+                  parsed.pathname.toLowerCase().includes('/signin/rejected')) ||
+                raw.toLowerCase().includes('disallowed_useragent')
+              if (isRejected) {
+                const cont = parsed.searchParams.get('continue')
+                return cont && /^https?:\/\//i.test(cont) ? cont : null
+              }
+              return raw
+            } catch {
+              return null
+            }
+          })
+          .filter((u): u is string => Boolean(u))
+      : []
+    const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : defaultUrls
 
     // 若同一账号同一内核的外置窗口当前仍在运行，直接复用其 CDP 端口同步右侧最新 Cookie 并打开目标页，
     // 避免重复拉起同目录进程导致新 --remote-debugging-port 失效

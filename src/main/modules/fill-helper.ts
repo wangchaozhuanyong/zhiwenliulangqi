@@ -1,0 +1,986 @@
+// 通用网页一键填入引擎（供 2FA 验证码抽屉与地址生成器抽屉共用）
+// 设计原则：
+// 1. 零常驻脚本注入：仅在用户显式点击「填入」时按需在目标 frame 执行一次性探测/校验，不留全局副作用。
+// 2. 跨 WebContentsView / 独立弹窗 / 跨源 iframe（如 payments.google.com）/ 开放 Shadow DOM 全面支持。
+// 3. 优先使用 Chromium 原生可信输入 wc.insertText()；每次填入均回读真实值校验，未落字时自动降级到
+//    execCommand('insertText') 与原生原型 value setter + InputEvent，绝不「静默吞字却假报已填入」。
+// 4. OTP 模式在页面未手动点中输入框时（如 Google 2-Step Verification），自动定位并聚焦唯一/最佳验证码框
+//    （支持单框 totpPin/one-time-code 与 4–8 格分格 OTP 输入框），重填时自动覆盖过期旧码。
+import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
+
+export type FillMode = 'otp' | 'text'
+
+export interface FillWebContentsResult {
+  inserted: boolean
+  method?: 'insertText' | 'execCommand' | 'nativeSetter' | 'splitOtp' | 'alreadyFilled'
+  reason?: string
+}
+
+interface FrameProbeResult {
+  hasFocus: boolean
+  activeEditable: boolean
+  activeIsSearch: boolean
+  activeIsOtpLike: boolean
+  activeIsSplitOtpMember: boolean
+  activeSplitIndices: number[]
+  bestScore: number
+  bestKind: 'single' | 'otp-split' | null
+  bestIndex: number
+  splitIndices: number[]
+  visibleNonSearchCount: number
+  firstNonSearchIndex: number
+  visibleNonSearchNonEmailCount: number
+  firstNonSearchNonEmailIndex: number
+}
+
+interface FocusTargetResult {
+  ok: boolean
+  beforeValue: string
+  alreadyMatched?: boolean
+  kind?: 'input' | 'textarea' | 'contenteditable'
+}
+
+interface ReadValueResult {
+  ok: boolean
+  value: string
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function normalizeOtp(val: string): string {
+  return val.replace(/[\s\-_·]+/g, '').trim()
+}
+
+function normalizeAlnum(val: string): string {
+  return val.replace(/[\s\-()+_.]+/g, '').toLowerCase()
+}
+
+function didSingleInsertSucceed(
+  mode: FillMode,
+  beforeValue: string,
+  afterValue: string,
+  expected: string
+): boolean {
+  if (mode === 'otp') {
+    const normExp = normalizeOtp(expected)
+    const normAfter = normalizeOtp(afterValue)
+    if (!normExp) return false
+    return normAfter === normExp || normAfter.includes(normExp)
+  }
+  if (afterValue === beforeValue) return false
+  if (afterValue.includes(expected)) return true
+  const normExp = normalizeAlnum(expected)
+  if (normExp.length >= 3 && normalizeAlnum(afterValue).includes(normExp)) {
+    return true
+  }
+  return afterValue.length > beforeValue.length
+}
+
+/**
+ * 共享 DOM 工具片断（注入到一次性 IIFE 内部，不污染 window / DOM）
+ * - deepActiveElement: 穿透开放 Shadow DOM 获取真正焦点元素
+ * - isTextEditable: 判断元素是否为可见、可用、非只读的文本可编辑控件
+ * - collectVisibleEditables: 按文档序收集页面与开放 Shadow DOM 中所有可见可编辑元素
+ */
+const DOM_HELPERS_SNIPPET = `
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'file', 'image', 'range', 'color'
+  ]);
+
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    let style;
+    try {
+      style = window.getComputedStyle(el);
+    } catch {
+      return false;
+    }
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 4 && rect.height > 4;
+  };
+
+  const isTextEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.disabled || el.readOnly) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute && el.getAttribute('aria-readonly') === 'true') return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return isVisible(el);
+    if (tag === 'INPUT') {
+      const t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+      if (NON_TEXT_INPUT_TYPES.has(t)) return false;
+      return isVisible(el);
+    }
+    if (el.isContentEditable) return isVisible(el);
+    return false;
+  };
+
+  const deepActiveElement = (root) => {
+    let cur = root && root.activeElement ? root.activeElement : null;
+    let depth = 0;
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement && depth < 12) {
+      cur = cur.shadowRoot.activeElement;
+      depth += 1;
+    }
+    return cur;
+  };
+
+  const collectVisibleEditables = (root) => {
+    const out = [];
+    const seen = new Set();
+    const walk = (node) => {
+      if (!node) return;
+      let children;
+      try {
+        children = node.querySelectorAll('input, textarea, [contenteditable]');
+      } catch {
+        children = [];
+      }
+      for (const el of children) {
+        if (!seen.has(el) && isTextEditable(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      let all;
+      try {
+        all = node.querySelectorAll('*');
+      } catch {
+        all = [];
+      }
+      for (const el of all) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(root);
+    return out;
+  };
+
+  const getLabelText = (el) => {
+    const parts = [];
+    const pushAttr = (name) => {
+      const v = el.getAttribute && el.getAttribute(name);
+      if (v) parts.push(v);
+    };
+    pushAttr('aria-label');
+    pushAttr('placeholder');
+    pushAttr('title');
+    pushAttr('name');
+    pushAttr('id');
+    pushAttr('autocomplete');
+    pushAttr('data-testid');
+    const labelledBy = el.getAttribute && el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      for (const id of labelledBy.split(/\\s+/)) {
+        const ref = id ? document.getElementById(id) : null;
+        if (ref && ref.textContent) parts.push(ref.textContent);
+      }
+    }
+    if (el.id) {
+      try {
+        const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(el.id) : el.id.replace(/["\\\\]/g, '');
+        const lbl = document.querySelector('label[for="' + esc + '"]');
+        if (lbl && lbl.textContent) parts.push(lbl.textContent);
+      } catch {}
+    }
+    const parentLabel = el.closest ? el.closest('label') : null;
+    if (parentLabel && parentLabel.textContent) parts.push(parentLabel.textContent);
+    return parts.join(' ').replace(/\\s+/g, ' ').trim();
+  };
+
+  const isSearchInput = (el, metaText) => {
+    const t = String(el.getAttribute && el.getAttribute('type') || el.type || '').toLowerCase();
+    const role = String(el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    if (t === 'search' || role === 'searchbox') return true;
+    return /\\b(search|query|filter|keyword)\\b|搜索|查找|筛选/i.test(metaText);
+  };
+
+  const isEmailOrAccountInput = (el, metaText) => {
+    const t = String(el.getAttribute && el.getAttribute('type') || el.type || '').toLowerCase();
+    const ac = String(el.getAttribute && el.getAttribute('autocomplete') || '').toLowerCase();
+    if (t === 'email') return true;
+    if (ac === 'email' || ac === 'username' || ac === 'current-password' || ac === 'new-password') return true;
+    if (/^(identifier|email|username|login|passwd|password)$/i.test(String(el.name || el.id || ''))) return true;
+    if (/\\b(email|username)\\b|邮箱|用户名/i.test(metaText) && !/(otp|totp|2fa|mfa|code|pin|验证|动态码)/i.test(metaText)) {
+      return true;
+    }
+    return false;
+  };
+
+  const scoreOtpCandidate = (el) => {
+    if (el.tagName !== 'INPUT') return -100;
+    const t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+    const id = String(el.id || '').trim();
+    const name = String(el.name || '').trim();
+    const ac = String(el.getAttribute('autocomplete') || '').trim().toLowerCase();
+    const inputMode = String(el.getAttribute('inputmode') || '').trim().toLowerCase();
+    const metaText = getLabelText(el);
+
+    if (isSearchInput(el, metaText)) return -120;
+
+    let score = 0;
+    if (/^(totpPin|totp|otp|otpCode|mfaCode|verificationCode|authCode|passcode|twoFactorCode|pin)$/i.test(id) ||
+        /^(totpPin|totp|otp|otpCode|mfaCode|verificationCode|authCode|passcode|twoFactorCode|pin)$/i.test(name)) {
+      score += 130;
+    }
+    if (ac === 'one-time-code') {
+      score += 120;
+    }
+    if (/(totp|otp|2fa|mfa|pin|verify|verification|auth.?code|passcode|security.?code|one.?time|two.?factor)/i.test(id + ' ' + name + ' ' + String(el.getAttribute('data-testid') || ''))) {
+      score += 90;
+    }
+    if (/(enter\\s*(?:the\\s*)?code|verification\\s*code|authenticator|one[\\s-]*time|2[\\s-]*step|security\\s*code|6[\\s-]*digit|8[\\s-]*digit|passcode|totp|otp|mfa|2fa|验证码|动态码|安全码|口令|输入代码|输入验证码|两步验证|双重验证|身份验证)/i.test(metaText)) {
+      score += 85;
+    }
+    if (inputMode === 'numeric' || t === 'tel' || t === 'number') {
+      score += 25;
+    }
+    if (el.maxLength >= 4 && el.maxLength <= 10) {
+      score += 20;
+    }
+    if (isEmailOrAccountInput(el, metaText)) {
+      score -= 100;
+    }
+    if (t === 'password' && score < 80) {
+      score -= 70;
+    }
+    return score;
+  };
+
+  const findSplitOtpIndices = (editables, targetLen) => {
+    if (targetLen < 4 || targetLen > 8) return [];
+    const singleCharIndices = [];
+    for (let i = 0; i < editables.length; i += 1) {
+      const el = editables[i];
+      if (el.tagName !== 'INPUT') continue;
+      const t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+      if (!['', 'text', 'tel', 'number', 'password'].includes(t)) continue;
+      const ml = Number(el.getAttribute('maxlength') || el.maxLength || -1);
+      const rect = el.getBoundingClientRect();
+      const meta = getLabelText(el);
+      const looksSingleBox =
+        ml === 1 ||
+        el.size === 1 ||
+        /(digit\\s*\\d|char\\s*\\d|第\\s*\\d\\s*位)/i.test(meta) ||
+        (rect.width >= 20 && rect.width <= 76 && (String(el.getAttribute('inputmode') || '').toLowerCase() === 'numeric' || t === 'tel' || /(otp|code|pin|验证)/i.test(meta)));
+      if (looksSingleBox) {
+        singleCharIndices.push(i);
+      }
+    }
+    // 找连续长度为 targetLen 且大致在同一水平行上的分格组
+    for (let start = 0; start + targetLen <= singleCharIndices.length; start += 1) {
+      const slice = singleCharIndices.slice(start, start + targetLen);
+      const firstRect = editables[slice[0]].getBoundingClientRect();
+      let aligned = true;
+      for (let k = 1; k < slice.length; k += 1) {
+        const r = editables[slice[k]].getBoundingClientRect();
+        if (Math.abs(r.top - firstRect.top) > 28) {
+          aligned = false;
+          break;
+        }
+      }
+      if (aligned) return slice;
+    }
+    return [];
+  };
+
+  const readEditableValue = (el) => {
+    if (!el) return '';
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      return typeof el.value === 'string' ? el.value : '';
+    }
+    return typeof el.textContent === 'string' ? el.textContent : '';
+  };
+
+  const scrollAndFocus = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth) {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    } catch {}
+    try { window.focus(); } catch {}
+    try { el.focus({ preventScroll: true }); } catch {
+      try { el.focus(); } catch {}
+    }
+  };
+`
+
+async function probeFrame(
+  frame: WebFrameMain,
+  mode: FillMode,
+  cleanText: string
+): Promise<FrameProbeResult | null> {
+  if (frame.isDestroyed()) return null
+  const script = `(() => {
+    try {
+      ${DOM_HELPERS_SNIPPET}
+      const mode = ${JSON.stringify(mode)};
+      const targetLen = ${JSON.stringify(normalizeOtp(cleanText).length)};
+      const hasFocus = Boolean(document.hasFocus && document.hasFocus());
+      const activeEl = deepActiveElement(document);
+      const activeEditable = isTextEditable(activeEl);
+      const activeMeta = activeEditable ? getLabelText(activeEl) : '';
+      const activeIsSearch = activeEditable ? isSearchInput(activeEl, activeMeta) : false;
+      const activeScore = activeEditable && activeEl.tagName === 'INPUT' ? scoreOtpCandidate(activeEl) : -1;
+      const activeIsOtpLike = activeScore >= 40;
+
+      const editables = collectVisibleEditables(document);
+      let visibleNonSearchCount = 0;
+      let firstNonSearchIndex = -1;
+      let visibleNonSearchNonEmailCount = 0;
+      let firstNonSearchNonEmailIndex = -1;
+
+      for (let i = 0; i < editables.length; i += 1) {
+        const el = editables[i];
+        const meta = getLabelText(el);
+        if (isSearchInput(el, meta)) continue;
+        visibleNonSearchCount += 1;
+        if (firstNonSearchIndex === -1) firstNonSearchIndex = i;
+        if (el.tagName === 'INPUT' && !isEmailOrAccountInput(el, meta)) {
+          visibleNonSearchNonEmailCount += 1;
+          if (firstNonSearchNonEmailIndex === -1) firstNonSearchNonEmailIndex = i;
+        }
+      }
+
+      let bestScore = -999;
+      let bestKind = null;
+      let bestIndex = -1;
+      let splitIndices = [];
+      let activeIsSplitOtpMember = false;
+      let activeSplitIndices = [];
+
+      if (mode === 'otp') {
+        splitIndices = findSplitOtpIndices(editables, targetLen);
+        if (splitIndices.length === targetLen) {
+          bestScore = 220;
+          bestKind = 'otp-split';
+          bestIndex = splitIndices[0];
+          if (activeEditable) {
+            const actIdx = editables.indexOf(activeEl);
+            if (actIdx !== -1 && splitIndices.includes(actIdx)) {
+              activeIsSplitOtpMember = true;
+              activeSplitIndices = splitIndices;
+            }
+          }
+        }
+        for (let i = 0; i < editables.length; i += 1) {
+          const s = scoreOtpCandidate(editables[i]);
+          if (s > bestScore) {
+            bestScore = s;
+            bestKind = 'single';
+            bestIndex = i;
+          }
+        }
+      }
+
+      return {
+        hasFocus,
+        activeEditable,
+        activeIsSearch,
+        activeIsOtpLike,
+        activeIsSplitOtpMember,
+        activeSplitIndices,
+        bestScore,
+        bestKind,
+        bestIndex,
+        splitIndices,
+        visibleNonSearchCount,
+        firstNonSearchIndex,
+        visibleNonSearchNonEmailCount,
+        firstNonSearchNonEmailIndex
+      };
+    } catch {
+      return null;
+    }
+  })()`
+
+  try {
+    const res = await frame.executeJavaScript(script, true)
+    return res && typeof res === 'object' ? (res as FrameProbeResult) : null
+  } catch {
+    return null
+  }
+}
+
+async function focusSingleTarget(
+  frame: WebFrameMain,
+  useActive: boolean,
+  candidateIndex: number,
+  mode: FillMode,
+  cleanText: string
+): Promise<FocusTargetResult> {
+  if (frame.isDestroyed()) return { ok: false, beforeValue: '' }
+  const script = `(() => {
+    try {
+      ${DOM_HELPERS_SNIPPET}
+      const useActive = ${JSON.stringify(useActive)};
+      const candidateIndex = ${JSON.stringify(candidateIndex)};
+      const mode = ${JSON.stringify(mode)};
+      const expected = ${JSON.stringify(cleanText)};
+
+      let el = null;
+      if (useActive) {
+        const active = deepActiveElement(document);
+        if (isTextEditable(active)) el = active;
+      }
+      if (!el && candidateIndex >= 0) {
+        const editables = collectVisibleEditables(document);
+        if (candidateIndex < editables.length) el = editables[candidateIndex];
+      }
+      if (!el) return { ok: false, beforeValue: '' };
+
+      scrollAndFocus(el);
+      const beforeValue = readEditableValue(el);
+      const norm = (s) => String(s || '').replace(/[\\s\\-_·]+/g, '').trim();
+      if (mode === 'otp' && norm(beforeValue) === norm(expected) && norm(expected).length > 0) {
+        return {
+          ok: true,
+          beforeValue,
+          alreadyMatched: true,
+          kind: el.tagName === 'INPUT' ? 'input' : el.tagName === 'TEXTAREA' ? 'textarea' : 'contenteditable'
+        };
+      }
+      // OTP 重填时若框内已有旧的过期短码，先全选避免拼成 12 位
+      if (mode === 'otp' && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && beforeValue.length > 0 && beforeValue.length <= 16) {
+        try { el.select(); } catch {}
+        try {
+          if (typeof el.setSelectionRange === 'function') {
+            el.setSelectionRange(0, beforeValue.length);
+          }
+        } catch {}
+      }
+      return {
+        ok: true,
+        beforeValue,
+        alreadyMatched: false,
+        kind: el.tagName === 'INPUT' ? 'input' : el.tagName === 'TEXTAREA' ? 'textarea' : 'contenteditable'
+      };
+    } catch {
+      return { ok: false, beforeValue: '' };
+    }
+  })()`
+
+  try {
+    const res = await frame.executeJavaScript(script, true)
+    return res && typeof res === 'object' ? (res as FocusTargetResult) : { ok: false, beforeValue: '' }
+  } catch {
+    return { ok: false, beforeValue: '' }
+  }
+}
+
+async function readSingleTargetValue(
+  frame: WebFrameMain,
+  useActive: boolean,
+  candidateIndex: number
+): Promise<ReadValueResult> {
+  if (frame.isDestroyed()) return { ok: false, value: '' }
+  const script = `(() => {
+    try {
+      ${DOM_HELPERS_SNIPPET}
+      const useActive = ${JSON.stringify(useActive)};
+      const candidateIndex = ${JSON.stringify(candidateIndex)};
+      let el = null;
+      if (useActive) {
+        const active = deepActiveElement(document);
+        if (isTextEditable(active)) el = active;
+      }
+      if (!el && candidateIndex >= 0) {
+        const editables = collectVisibleEditables(document);
+        if (candidateIndex < editables.length) el = editables[candidateIndex];
+      }
+      if (!el) return { ok: false, value: '' };
+      return { ok: true, value: readEditableValue(el) };
+    } catch {
+      return { ok: false, value: '' };
+    }
+  })()`
+
+  try {
+    const res = await frame.executeJavaScript(script, true)
+    return res && typeof res === 'object' ? (res as ReadValueResult) : { ok: false, value: '' }
+  } catch {
+    return { ok: false, value: '' }
+  }
+}
+
+async function fallbackInsertSingleInFrame(
+  frame: WebFrameMain,
+  useActive: boolean,
+  candidateIndex: number,
+  mode: FillMode,
+  cleanText: string,
+  strategy: 'execCommand' | 'nativeSetter'
+): Promise<ReadValueResult> {
+  if (frame.isDestroyed()) return { ok: false, value: '' }
+  const script = `(() => {
+    try {
+      ${DOM_HELPERS_SNIPPET}
+      const useActive = ${JSON.stringify(useActive)};
+      const candidateIndex = ${JSON.stringify(candidateIndex)};
+      const mode = ${JSON.stringify(mode)};
+      const text = ${JSON.stringify(cleanText)};
+      const strategy = ${JSON.stringify(strategy)};
+
+      let el = null;
+      if (useActive) {
+        const active = deepActiveElement(document);
+        if (isTextEditable(active)) el = active;
+      }
+      if (!el && candidateIndex >= 0) {
+        const editables = collectVisibleEditables(document);
+        if (candidateIndex < editables.length) el = editables[candidateIndex];
+      }
+      if (!el) return { ok: false, value: '' };
+
+      scrollAndFocus(el);
+
+      if (strategy === 'execCommand') {
+        if (mode === 'otp' && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.value.length > 0 && el.value.length <= 16) {
+          try { el.select(); } catch {}
+          try { document.execCommand('selectAll', false); } catch {}
+        }
+        try {
+          document.execCommand('insertText', false, text);
+        } catch {}
+        return { ok: true, value: readEditableValue(el) };
+      }
+
+      // nativeSetter 兜底：兼容 React / Angular / Google Wiz 受控组件
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const cur = typeof el.value === 'string' ? el.value : '';
+        let nextVal = text;
+        let caretEnd = text.length;
+        if (mode !== 'otp' || cur.length > 16) {
+          const sStart = typeof el.selectionStart === 'number' ? el.selectionStart : cur.length;
+          const sEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : cur.length;
+          nextVal = cur.slice(0, sStart) + text + cur.slice(sEnd);
+          caretEnd = sStart + text.length;
+        }
+        try {
+          el.dispatchEvent(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            data: text,
+            inputType: 'insertText'
+          }));
+        } catch {}
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && typeof desc.set === 'function') {
+          desc.set.call(el, nextVal);
+        } else {
+          el.value = nextVal;
+        }
+        try {
+          if (typeof el.setSelectionRange === 'function') {
+            el.setSelectionRange(caretEnd, caretEnd);
+          }
+        } catch {}
+        try {
+          el.dispatchEvent(new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            data: text,
+            inputType: 'insertText'
+          }));
+        } catch {
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: readEditableValue(el) };
+      }
+
+      if (el.isContentEditable) {
+        try {
+          document.execCommand('insertText', false, text);
+        } catch {
+          el.textContent = (el.textContent || '') + text;
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
+        return { ok: true, value: readEditableValue(el) };
+      }
+
+      return { ok: false, value: '' };
+    } catch {
+      return { ok: false, value: '' };
+    }
+  })()`
+
+  try {
+    const res = await frame.executeJavaScript(script, true)
+    return res && typeof res === 'object' ? (res as ReadValueResult) : { ok: false, value: '' }
+  } catch {
+    return { ok: false, value: '' }
+  }
+}
+
+async function fillSplitOtpBoxes(
+  wc: WebContents,
+  frame: WebFrameMain,
+  splitIndices: number[],
+  code: string
+): Promise<boolean> {
+  const digits = normalizeOtp(code)
+  if (!digits || splitIndices.length !== digits.length || frame.isDestroyed()) return false
+
+  const readCombined = async (): Promise<string> => {
+    if (frame.isDestroyed()) return ''
+    try {
+      const val = await frame.executeJavaScript(
+        `(() => {
+          try {
+            ${DOM_HELPERS_SNIPPET}
+            const indices = ${JSON.stringify(splitIndices)};
+            const editables = collectVisibleEditables(document);
+            return indices.map((i) => (editables[i] ? readEditableValue(editables[i]) : '')).join('');
+          } catch { return ''; }
+        })()`,
+        true
+      )
+      return normalizeOtp(typeof val === 'string' ? val : '')
+    } catch {
+      return ''
+    }
+  }
+
+  const focusBox = async (idx: number): Promise<boolean> => {
+    if (frame.isDestroyed()) return false
+    try {
+      const ok = await frame.executeJavaScript(
+        `(() => {
+          try {
+            ${DOM_HELPERS_SNIPPET}
+            const editables = collectVisibleEditables(document);
+            const el = editables[${JSON.stringify(idx)}];
+            if (!el) return false;
+            scrollAndFocus(el);
+            try { el.select(); } catch {}
+            return true;
+          } catch { return false; }
+        })()`,
+        true
+      )
+      return Boolean(ok)
+    } catch {
+      return false
+    }
+  }
+
+  // 策略 1：聚焦第 1 格并整体 wc.insertText（多数现代 React/Vue OTP 组件会自动分发到全部 6 格）
+  if (await focusBox(splitIndices[0])) {
+    wc.focus()
+    await delay(30)
+    if (!wc.isDestroyed()) {
+      try {
+        await wc.insertText(digits)
+      } catch {
+        // 继续尝试逐格写入
+      }
+      await delay(35)
+      if ((await readCombined()) === digits) return true
+    }
+  }
+
+  // 策略 2：逐格聚焦 + 单字符 wc.insertText
+  for (let i = 0; i < digits.length; i += 1) {
+    if (wc.isDestroyed() || frame.isDestroyed()) return false
+    await focusBox(splitIndices[i])
+    wc.focus()
+    await delay(15)
+    try {
+      await wc.insertText(digits[i])
+    } catch {
+      // 忽略单格失败，随后统一校验并兜底
+    }
+    await delay(15)
+  }
+  if ((await readCombined()) === digits) return true
+
+  // 策略 3：同帧原生原型 value setter 逐格填充 + 派发 input/change
+  if (frame.isDestroyed()) return false
+  try {
+    await frame.executeJavaScript(
+      `(() => {
+        try {
+          ${DOM_HELPERS_SNIPPET}
+          const indices = ${JSON.stringify(splitIndices)};
+          const chars = ${JSON.stringify(digits.split(''))};
+          const editables = collectVisibleEditables(document);
+          const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          for (let i = 0; i < indices.length; i += 1) {
+            const el = editables[indices[i]];
+            if (!el) continue;
+            scrollAndFocus(el);
+            if (desc && typeof desc.set === 'function') desc.set.call(el, chars[i]);
+            else el.value = chars[i];
+            try {
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: chars[i], inputType: 'insertText' }));
+            } catch {
+              el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return true;
+        } catch { return false; }
+      })()`,
+      true
+    )
+  } catch {
+    return false
+  }
+  if (!wc.isDestroyed()) wc.focus()
+  return (await readCombined()) === digits
+}
+
+export async function fillIntoWebContents(
+  wc: WebContents | null,
+  mainWin: BrowserWindow | null,
+  text: string,
+  mode: FillMode
+): Promise<FillWebContentsResult> {
+  const cleanText = typeof text === 'string' ? text : ''
+  if (!cleanText || !wc || wc.isDestroyed()) {
+    return { inserted: false, reason: 'invalid-target' }
+  }
+
+  // Step 1: 激活目标窗口并把系统焦点从右侧 React 抽屉交还给目标 WebContentsView / 弹窗
+  try {
+    const targetWin = BrowserWindow.fromWebContents(wc)
+    const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
+    if (isPopupWin && targetWin) {
+      if (targetWin.isMinimized()) targetWin.restore()
+      targetWin.focus()
+    } else if (mainWin && !mainWin.isDestroyed()) {
+      if (mainWin.isMinimized()) mainWin.restore()
+      if (!mainWin.isFocused()) mainWin.focus()
+    }
+    wc.focus()
+    await delay(50)
+    if (wc.isDestroyed()) return { inserted: false, reason: 'destroyed' }
+  } catch {
+    return { inserted: false, reason: 'focus-failed' }
+  }
+
+  // Step 2: 遍历主帧及全部子 iframe（含跨源 payments.google.com 等）探测最佳填入目标
+  const frames: WebFrameMain[] = []
+  try {
+    const mainFrame = wc.mainFrame
+    if (mainFrame && !mainFrame.isDestroyed()) {
+      for (const f of mainFrame.framesInSubtree) {
+        if (f && !f.isDestroyed()) frames.push(f)
+      }
+    }
+  } catch {
+    // 忽略异常
+  }
+
+  const probes: Array<{ frame: WebFrameMain; probe: FrameProbeResult }> = []
+  for (const frame of frames) {
+    const p = await probeFrame(frame, mode, cleanText)
+    if (p) probes.push({ frame, probe: p })
+  }
+
+  if (probes.length === 0) {
+    return { inserted: false, reason: 'no-frames' }
+  }
+
+  // 统计全页非搜索可见输入总数，供极简单框页兜底使用
+  let totalNonSearch = 0
+  let soleNonSearch: { frame: WebFrameMain; index: number } | null = null
+  let totalNonSearchNonEmail = 0
+  let soleNonSearchNonEmail: { frame: WebFrameMain; index: number } | null = null
+  for (const item of probes) {
+    totalNonSearch += item.probe.visibleNonSearchCount
+    if (item.probe.visibleNonSearchCount === 1 && item.probe.firstNonSearchIndex >= 0) {
+      soleNonSearch = { frame: item.frame, index: item.probe.firstNonSearchIndex }
+    }
+    totalNonSearchNonEmail += item.probe.visibleNonSearchNonEmailCount
+    if (
+      item.probe.visibleNonSearchNonEmailCount === 1 &&
+      item.probe.firstNonSearchNonEmailIndex >= 0
+    ) {
+      soleNonSearchNonEmail = { frame: item.frame, index: item.probe.firstNonSearchNonEmailIndex }
+    }
+  }
+
+  // 选出唯一目标（frame + 填入策略）
+  type ChosenTarget =
+    | { kind: 'otp-split'; frame: WebFrameMain; splitIndices: number[] }
+    | { kind: 'single'; frame: WebFrameMain; useActive: boolean; candidateIndex: number }
+
+  let chosen: ChosenTarget | null = null
+
+  if (mode === 'otp') {
+    const focusedActive = probes.find((x) => x.probe.hasFocus && x.probe.activeEditable && !x.probe.activeIsSearch)
+    if (focusedActive) {
+      if (focusedActive.probe.activeIsSplitOtpMember && focusedActive.probe.activeSplitIndices.length >= 4) {
+        chosen = {
+          kind: 'otp-split',
+          frame: focusedActive.frame,
+          splitIndices: focusedActive.probe.activeSplitIndices
+        }
+      } else {
+        chosen = { kind: 'single', frame: focusedActive.frame, useActive: true, candidateIndex: -1 }
+      }
+    }
+
+    // 未聚焦（最常见：用户直接在右侧抽屉点「填入」，未点网页验证码框）→ 选全页得分最高的 OTP 输入框
+    if (!chosen) {
+      let bestItem: { frame: WebFrameMain; probe: FrameProbeResult } | null = null
+      for (const item of probes) {
+        if (item.probe.bestKind && item.probe.bestScore >= 40) {
+          if (!bestItem || item.probe.bestScore > bestItem.probe.bestScore) {
+            bestItem = item
+          }
+        }
+      }
+      if (bestItem) {
+        if (bestItem.probe.bestKind === 'otp-split' && bestItem.probe.splitIndices.length >= 4) {
+          chosen = {
+            kind: 'otp-split',
+            frame: bestItem.frame,
+            splitIndices: bestItem.probe.splitIndices
+          }
+        } else if (bestItem.probe.bestIndex >= 0) {
+          chosen = {
+            kind: 'single',
+            frame: bestItem.frame,
+            useActive: false,
+            candidateIndex: bestItem.probe.bestIndex
+          }
+        }
+      }
+    }
+
+    // 次选：某个 frame 内保留着上次焦点（如 OOPIF 内）
+    if (!chosen) {
+      const anyActive = probes.find((x) => x.probe.activeEditable && !x.probe.activeIsSearch)
+      if (anyActive) {
+        if (anyActive.probe.activeIsSplitOtpMember && anyActive.probe.activeSplitIndices.length >= 4) {
+          chosen = {
+            kind: 'otp-split',
+            frame: anyActive.frame,
+            splitIndices: anyActive.probe.activeSplitIndices
+          }
+        } else {
+          chosen = { kind: 'single', frame: anyActive.frame, useActive: true, candidateIndex: -1 }
+        }
+      }
+    }
+
+    // 兜底：全页仅有唯一一个可见非搜索、非邮箱输入框（如无标准语义属性的极简验证页）
+    if (!chosen && totalNonSearchNonEmail === 1 && soleNonSearchNonEmail) {
+      chosen = {
+        kind: 'single',
+        frame: soleNonSearchNonEmail.frame,
+        useActive: false,
+        candidateIndex: soleNonSearchNonEmail.index
+      }
+    }
+  } else {
+    // mode === 'text'（地址生成器等常规文本）：严格优先用户当前点中的输入框
+    const focusedActive = probes.find((x) => x.probe.hasFocus && x.probe.activeEditable)
+    if (focusedActive) {
+      chosen = { kind: 'single', frame: focusedActive.frame, useActive: true, candidateIndex: -1 }
+    } else {
+      const anyActive = probes.find((x) => x.probe.activeEditable)
+      if (anyActive) {
+        chosen = { kind: 'single', frame: anyActive.frame, useActive: true, candidateIndex: -1 }
+      } else if (totalNonSearch === 1 && soleNonSearch) {
+        chosen = {
+          kind: 'single',
+          frame: soleNonSearch.frame,
+          useActive: false,
+          candidateIndex: soleNonSearch.index
+        }
+      }
+    }
+  }
+
+  if (!chosen) {
+    return { inserted: false, reason: 'no-target' }
+  }
+
+  // Step 3A: 分格 OTP 专用填充
+  if (chosen.kind === 'otp-split') {
+    const ok = await fillSplitOtpBoxes(wc, chosen.frame, chosen.splitIndices, cleanText)
+    return ok ? { inserted: true, method: 'splitOtp' } : { inserted: false, reason: 'split-failed' }
+  }
+
+  // Step 3B: 单框聚焦 + 原生 wc.insertText + 回读验证 + 自动兜底
+  const focused = await focusSingleTarget(
+    chosen.frame,
+    chosen.useActive,
+    chosen.candidateIndex,
+    mode,
+    cleanText
+  )
+  if (!focused.ok) {
+    return { inserted: false, reason: 'target-lost' }
+  }
+  if (focused.alreadyMatched) {
+    if (!wc.isDestroyed()) wc.focus()
+    return { inserted: true, method: 'alreadyFilled' }
+  }
+
+  if (wc.isDestroyed() || chosen.frame.isDestroyed()) {
+    return { inserted: false, reason: 'destroyed' }
+  }
+
+  // 尝试 1：Chromium 原生可信输入 wc.insertText（完全等价于用户键盘/输入法键入）
+  wc.focus()
+  await delay(35)
+  if (!wc.isDestroyed()) {
+    try {
+      await wc.insertText(cleanText)
+    } catch {
+      // 交由下方校验与兜底接管
+    }
+    await delay(30)
+    const after1 = await readSingleTargetValue(chosen.frame, true, chosen.candidateIndex)
+    if (after1.ok && didSingleInsertSucceed(mode, focused.beforeValue, after1.value, cleanText)) {
+      return { inserted: true, method: 'insertText' }
+    }
+  }
+
+  // 尝试 2：同帧 document.execCommand('insertText')（兼容跨源 OOPIF 焦点未完全切换）
+  if (!chosen.frame.isDestroyed()) {
+    const after2 = await fallbackInsertSingleInFrame(
+      chosen.frame,
+      chosen.useActive,
+      chosen.candidateIndex,
+      mode,
+      cleanText,
+      'execCommand'
+    )
+    if (after2.ok && didSingleInsertSucceed(mode, focused.beforeValue, after2.value, cleanText)) {
+      if (!wc.isDestroyed()) wc.focus()
+      return { inserted: true, method: 'execCommand' }
+    }
+  }
+
+  // 尝试 3：原生原型 value setter + beforeinput/input/change（兜底受控表单）
+  if (!chosen.frame.isDestroyed()) {
+    const after3 = await fallbackInsertSingleInFrame(
+      chosen.frame,
+      chosen.useActive,
+      chosen.candidateIndex,
+      mode,
+      cleanText,
+      'nativeSetter'
+    )
+    if (after3.ok && didSingleInsertSucceed(mode, focused.beforeValue, after3.value, cleanText)) {
+      if (!wc.isDestroyed()) wc.focus()
+      return { inserted: true, method: 'nativeSetter' }
+    }
+  }
+
+  return { inserted: false, reason: 'verify-failed' }
+}

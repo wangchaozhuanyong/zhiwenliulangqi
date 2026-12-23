@@ -203,10 +203,16 @@ export function createIndependentWindows(deps: {
       deps.onWindowReady(sessionId, windowId)
     })
 
-    // shell 层 window.open 一律转系统浏览器（与主窗口同规；页面侧弹窗由 manager
-    // setWindowOpenHandler 拦截转新 Tab，不经此处）
+    // shell 层 window.open 一律转系统浏览器（与主窗口同规，仅放行 http/https 防止协议注入）
     win.webContents.setWindowOpenHandler((details) => {
-      shell.openExternal(details.url)
+      try {
+        const parsed = new URL(details.url)
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          void shell.openExternal(parsed.toString())
+        }
+      } catch {
+        // 忽略非法 URL
+      }
       return { action: 'deny' }
     })
 

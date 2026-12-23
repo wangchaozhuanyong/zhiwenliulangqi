@@ -29,6 +29,7 @@ import {
   type VtApiTaskState,
   type VtApiTaskStatus
 } from '../../../shared/modules'
+import { WINDOW_ID_MAIN } from '../../../shared/browser'
 import { SESSION_ID_RE } from '../../../shared/sessions'
 import type { ResolvedTheme } from '../../../shared/appearance'
 import type { SessionBrowserRegistry } from '../../browser/registry'
@@ -42,10 +43,12 @@ import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
 import {
   applyOrgPolicyServiceAppendOnce,
+  clickCreateApiKeyOnce,
   clickEnableVertexApiOnce,
   createVertexApiKeyViaCredentialsOnce,
   inspectApiKeyDetailPage,
   inspectApisCredentialsPage,
+  inspectGeminiApiKeysPage,
   inspectOrgPolicyPage,
   inspectProjectBillingLink,
   inspectProjectsOnConsole,
@@ -332,6 +335,24 @@ export function createVtApiModule(deps: {
     const isOriginBillingOverview =
       /\/billing(?:\/|$|\?)/i.test(binding.originTabUrl) || !originPid
 
+    // 同步汇总本账号会话已打开的所有 Google Cloud 控制台标签中的 ?project= 线索（解决个人 Gmail 号无组织时 /cloud-resource-manager 表格为空导致找不到当前已开项目的痛点）
+    const openTabProjects = new Map<string, { projectId: string; name: string }>()
+    const sessionSnap = deps.registry.getSessionSnapshot(currentTask.sessionId, WINDOW_ID_MAIN)
+    if (sessionSnap) {
+      for (const tabItem of sessionSnap.tabs) {
+        const pid = extractProjectIdFromUrl(tabItem.url)
+        if (!pid || openTabProjects.has(pid)) continue
+        const cleanTitle = (tabItem.title || '')
+          .replace(/\s*[–—-]\s*Google Cloud.*$/i, '')
+          .replace(/^(?:API\s*密钥|Gemini\s*平台|信息中心|结算|IAM\s*和管理|Dashboard|Billing)\s*[–—-]\s*/i, '')
+          .trim()
+        openTabProjects.set(pid, {
+          projectId: pid,
+          name: cleanTitle && cleanTitle.length <= 60 ? cleanTitle : pid
+        })
+      }
+    }
+
     let discovery = null as Awaited<ReturnType<typeof inspectProjectsOnConsole>> | null
     for (let attempt = 0; attempt <= READ_RETRY_LIMIT; attempt += 1) {
       if (signal.aborted) return false
@@ -384,9 +405,9 @@ export function createVtApiModule(deps: {
       }
       if (discovery.projects.length > 0) break
 
-      // 表格为空时尝试只读展开顶部项目选择器（常见于仅授权单个项目的企业子邮箱）
+      // 表格为空时尝试只读展开顶部项目选择器并切到「全部」标签（常见于无组织个人号与仅授权单项目的企业子邮箱）
       await openProjectSwitcherReadOnly(ready.wc)
-      await abortableSleep(1500, signal)
+      await abortableSleep(1800, signal)
       if (signal.aborted) return false
       discovery = await inspectProjectsOnConsole(ready.wc)
       recordObservedEmail(discovery.loggedInEmail)
@@ -394,11 +415,11 @@ export function createVtApiModule(deps: {
         pauseTask('tos_acceptance_required')
         return false
       }
-      if (discovery.projects.length > 0) break
+      if (discovery.projects.length > 0 || openTabProjects.size > 0 || originPid) break
     }
 
     if (!discovery || signal.aborted) return false
-    if (discovery.accessDenied && discovery.projects.length === 0 && !originPid) {
+    if (discovery.accessDenied && discovery.projects.length === 0 && !originPid && openTabProjects.size === 0) {
       pauseTask('project_access_denied')
       return false
     }
@@ -408,14 +429,28 @@ export function createVtApiModule(deps: {
       pushTimeline('select_project', 'ok', `已核对右上角 Google 登录邮箱：${emailLabel}`)
     }
 
-    // 严格按完整 projectId 合并候选项目（保留所有同名 My First Project）
+    // 严格按完整 projectId 合并候选项目（保留所有同名 My First Project，并兜底合并本会话已打开控制台标签中的项目）
     const projectMap = new Map(discovery.projects.map((p) => [p.projectId, { ...p }]))
+    for (const tabProj of openTabProjects.values()) {
+      if (!projectMap.has(tabProj.projectId)) {
+        projectMap.set(tabProj.projectId, {
+          projectId: tabProj.projectId,
+          name: tabProj.name,
+          isCurrent: tabProj.projectId === originPid
+        })
+      }
+    }
     if (originPid && isValidProjectId(originPid)) {
       const existing = projectMap.get(originPid)
       if (existing) {
         existing.isCurrent = true
       } else {
-        projectMap.set(originPid, { projectId: originPid, name: originPid, isCurrent: true })
+        const fromTab = openTabProjects.get(originPid)
+        projectMap.set(originPid, {
+          projectId: originPid,
+          name: fromTab?.name || originPid,
+          isCurrent: true
+        })
       }
     }
     const projects = [...projectMap.values()].sort(
@@ -739,178 +774,190 @@ export function createVtApiModule(deps: {
       statusMessage: t('vtApi.status.handling_policy')
     })
 
-    // 4A. 先检查目标项目组织策略 iam.managed.disableServiceAccountApiKeyCreation
-    const policyUrl = VT_OFFICIAL_URLS.orgPolicyDisableSaApiKey(projectId)
-    const navPolicy = await guard.navigateLockedTab(policyUrl, signal)
-    if (!navPolicy.ok) {
-      pauseTask(navPolicy.reason, navPolicy.detail)
-      return false
-    }
-
-    let policySnap = null as Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null
-    const pWait = Date.now()
-    while (!signal.aborted && Date.now() - pWait < 11_000) {
-      await abortableSleep(850, signal)
-      const ready = guard.assertReadyForAction({
-        requireOfficialConsole: true,
-        expectedProjectId: projectId
-      })
-      if (!ready.ok) {
-        pauseTask(ready.reason, ready.detail)
-        return false
-      }
-      policySnap = await inspectOrgPolicyPage(ready.wc)
-      recordObservedEmail(policySnap.loggedInEmail)
-      if (
-        policySnap.needMfa ||
-        policySnap.needLogin ||
-        policySnap.needTos ||
-        policySnap.accessDenied ||
-        !policySnap.loading
-      ) {
-        break
-      }
-    }
-
-    if (!policySnap || signal.aborted) return false
-    if (policySnap.needMfa) {
-      pauseTask('mfa_required')
-      return false
-    }
-    if (policySnap.needLogin) {
-      pauseTask('login_required')
-      return false
-    }
-    if (policySnap.needTos) {
-      pauseTask('tos_acceptance_required')
-      return false
-    }
-
-    if (!policySnap.accessDenied && policySnap.enforcementState !== 'unknown') {
-      if (policySnap.alreadyAllowsTarget) {
-        pushTimeline(
-          'handle_policy',
-          'ok',
-          `组织策略 ${VT_API_CONSTRAINT_NAME} 已允许 ${VT_API_TARGET_SERVICE}（当前 allowedServices：${
-            policySnap.existingAllowedServices.join(', ') || '未强制限制'
-          }）`
-        )
-      } else {
-        const blockInfo = buildPolicyBlockInfo(
-          projectId,
-          `项目 ${projectId} 强制执行 ${VT_API_CONSTRAINT_NAME}，当前 allowedServices（${
-            policySnap.existingAllowedServices.join(', ') || '默认'
-          }）未包含 ${VT_API_TARGET_SERVICE}`,
-          policySnap.existingAllowedServices
-        )
-
-        if (policySnap.isComplex) {
-          pauseTask('policy_complex', policySnap.complexReason || blockInfo.diagnostic, {
-            policyBlockInfo: blockInfo
-          })
-          return false
-        }
-
-        // 无组织策略管理员权限（如企业主账号仅组织管理员或子账号）→ 报告具体策略和项目交授权管理员处理
-        if (!policySnap.canEdit) {
-          pauseTask(
-            'policy_admin_required',
-            `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} · 需保留强制执行并在 allowedServices 保留现有项后加入 ${VT_API_TARGET_SERVICE}`,
-            { policyBlockInfo: blockInfo }
-          )
-          return false
-        }
-
-        // 当前账号具备组织策略管理员编辑权 → 弹原生变更摘要 Sheet 经用户确认后仅对当前项目追加 aiplatform.googleapis.com
-        const existing = policySnap.existingAllowedServices
-        const resulting = [...new Set([...existing, VT_API_TARGET_SERVICE])]
-        const summary: VtApiPolicyChangeSummary = {
-          projectId,
-          constraintName: VT_API_CONSTRAINT_NAME,
-          enforcement: 'ENFORCED',
-          existingAllowedServices: existing,
-          serviceToAppend: VT_API_TARGET_SERVICE,
-          resultingAllowedServices: resulting,
-          pageUrl: policyUrl
-        }
-        const mainWin = deps.getMainWindow()
-        if (!mainWin || mainWin.isDestroyed()) {
-          pauseTask('session_switched', '主窗口不可用')
-          return false
-        }
-        const confirmRes = await showVtPolicyConfirmSheet(mainWin, summary, {
-          getResolvedTheme: deps.getResolvedTheme
-        })
-        if (confirmRes.status !== 'vt-policy-confirmed') {
-          pauseTask('policy_admin_required', '用户取消自动提交策略变更，可由授权管理员修改后点「继续」', {
-            policyBlockInfo: blockInfo
-          })
-          return false
-        }
-
-        const preWrite = guard.assertReadyForAction({
-          requireOfficialConsole: true,
-          expectedProjectId: projectId
-        })
-        if (!preWrite.ok) {
-          pauseTask(preWrite.reason, preWrite.detail)
-          return false
-        }
-        const applied = await applyOrgPolicyServiceAppendOnce(preWrite.wc, VT_API_TARGET_SERVICE)
-        if (!applied.ok) {
-          if (applied.reason === 'complex') {
-            pauseTask('policy_complex', applied.detail, { policyBlockInfo: blockInfo })
-          } else if (applied.reason === 'ambiguous') {
-            pauseTask('ambiguous_control', applied.detail)
-          } else if (applied.reason === 'disabled') {
-            pauseTask('policy_admin_required', applied.detail, { policyBlockInfo: blockInfo })
-          } else {
-            pauseTask('dom_changed', applied.detail)
-          }
-          return false
-        }
-
-        pushTimeline('handle_policy', 'info', `已提交项目 ${projectId} 组织策略变更，等待生效…`)
-        const settleStart = Date.now()
-        let settledOk = false
-        while (!signal.aborted && Date.now() - settleStart < 30_000) {
-          await abortableSleep(2500, signal)
-          const navRecheck = await guard.navigateLockedTab(policyUrl, signal)
-          if (!navRecheck.ok) {
-            pauseTask(navRecheck.reason, navRecheck.detail)
-            return false
-          }
-          await abortableSleep(1600, signal)
-          const chk = guard.assertReadyForAction({
-            requireOfficialConsole: true,
-            expectedProjectId: projectId
-          })
-          if (!chk.ok) {
-            pauseTask(chk.reason, chk.detail)
-            return false
-          }
-          const postPol = await inspectOrgPolicyPage(chk.wc)
-          if (postPol.alreadyAllowsTarget) {
-            settledOk = true
-            break
-          }
-        }
-        if (!settledOk) {
-          pauseTask(
-            'policy_admin_required',
-            '策略已提交但控制台尚未同步完成，请稍候点「继续」复检',
-            { policyBlockInfo: blockInfo }
-          )
-          return false
-        }
-        pushTimeline('handle_policy', 'ok', `项目 ${projectId} 组织策略变更已生效`)
-      }
-    } else {
+    // 4A. 检查目标项目组织策略 iam.managed.disableServiceAccountApiKeyCreation（个人 @gmail.com 账号无组织，跳过此页省去 11 秒等待）
+    const isPersonalGmail = Boolean(
+      currentTask.loggedInEmail &&
+        /@(?:gmail|googlemail)\.com$/i.test(currentTask.loggedInEmail)
+    )
+    if (isPersonalGmail) {
       pushTimeline(
         'handle_policy',
         'info',
-        `当前登录账号（${currentTask.loggedInEmail || '子账号'}）无组织策略页查看权限，转往「API 和服务 → 凭证」实测建 Key 权限与策略状态`
+        `个人账号（${currentTask.loggedInEmail}）无企业组织策略限制，跳过组织策略页直接检查凭证入口`
       )
+    } else {
+      const policyUrl = VT_OFFICIAL_URLS.orgPolicyDisableSaApiKey(projectId)
+      const navPolicy = await guard.navigateLockedTab(policyUrl, signal)
+      if (!navPolicy.ok) {
+        pauseTask(navPolicy.reason, navPolicy.detail)
+        return false
+      }
+
+      let policySnap = null as Awaited<ReturnType<typeof inspectOrgPolicyPage>> | null
+      const pWait = Date.now()
+      while (!signal.aborted && Date.now() - pWait < 11_000) {
+        await abortableSleep(850, signal)
+        const ready = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!ready.ok) {
+          pauseTask(ready.reason, ready.detail)
+          return false
+        }
+        policySnap = await inspectOrgPolicyPage(ready.wc)
+        recordObservedEmail(policySnap.loggedInEmail)
+        if (
+          policySnap.needMfa ||
+          policySnap.needLogin ||
+          policySnap.needTos ||
+          policySnap.accessDenied ||
+          !policySnap.loading
+        ) {
+          break
+        }
+      }
+
+      if (!policySnap || signal.aborted) return false
+      if (policySnap.needMfa) {
+        pauseTask('mfa_required')
+        return false
+      }
+      if (policySnap.needLogin) {
+        pauseTask('login_required')
+        return false
+      }
+      if (policySnap.needTos) {
+        pauseTask('tos_acceptance_required')
+        return false
+      }
+
+      if (!policySnap.accessDenied && policySnap.enforcementState !== 'unknown') {
+        if (policySnap.alreadyAllowsTarget) {
+          pushTimeline(
+            'handle_policy',
+            'ok',
+            `组织策略 ${VT_API_CONSTRAINT_NAME} 已允许 ${VT_API_TARGET_SERVICE}（当前 allowedServices：${
+              policySnap.existingAllowedServices.join(', ') || '未强制限制'
+            }）`
+          )
+        } else {
+          const blockInfo = buildPolicyBlockInfo(
+            projectId,
+            `项目 ${projectId} 强制执行 ${VT_API_CONSTRAINT_NAME}，当前 allowedServices（${
+              policySnap.existingAllowedServices.join(', ') || '默认'
+            }）未包含 ${VT_API_TARGET_SERVICE}`,
+            policySnap.existingAllowedServices
+          )
+
+          if (policySnap.isComplex) {
+            pauseTask('policy_complex', policySnap.complexReason || blockInfo.diagnostic, {
+              policyBlockInfo: blockInfo
+            })
+            return false
+          }
+
+          // 无组织策略管理员权限（如企业主账号仅组织管理员或子账号）→ 报告具体策略和项目交授权管理员处理
+          if (!policySnap.canEdit) {
+            pauseTask(
+              'policy_admin_required',
+              `项目 ${projectId} · 策略 ${VT_API_CONSTRAINT_NAME} · 需保留强制执行并在 allowedServices 保留现有项后加入 ${VT_API_TARGET_SERVICE}`,
+              { policyBlockInfo: blockInfo }
+            )
+            return false
+          }
+
+          // 当前账号具备组织策略管理员编辑权 → 弹原生变更摘要 Sheet 经用户确认后仅对当前项目追加 aiplatform.googleapis.com
+          const existing = policySnap.existingAllowedServices
+          const resulting = [...new Set([...existing, VT_API_TARGET_SERVICE])]
+          const summary: VtApiPolicyChangeSummary = {
+            projectId,
+            constraintName: VT_API_CONSTRAINT_NAME,
+            enforcement: 'ENFORCED',
+            existingAllowedServices: existing,
+            serviceToAppend: VT_API_TARGET_SERVICE,
+            resultingAllowedServices: resulting,
+            pageUrl: policyUrl
+          }
+          const mainWin = deps.getMainWindow()
+          if (!mainWin || mainWin.isDestroyed()) {
+            pauseTask('session_switched', '主窗口不可用')
+            return false
+          }
+          const confirmRes = await showVtPolicyConfirmSheet(mainWin, summary, {
+            getResolvedTheme: deps.getResolvedTheme
+          })
+          if (confirmRes.status !== 'vt-policy-confirmed') {
+            pauseTask('policy_admin_required', '用户取消自动提交策略变更，可由授权管理员修改后点「继续」', {
+              policyBlockInfo: blockInfo
+            })
+            return false
+          }
+
+          const preWrite = guard.assertReadyForAction({
+            requireOfficialConsole: true,
+            expectedProjectId: projectId
+          })
+          if (!preWrite.ok) {
+            pauseTask(preWrite.reason, preWrite.detail)
+            return false
+          }
+          const applied = await applyOrgPolicyServiceAppendOnce(preWrite.wc, VT_API_TARGET_SERVICE)
+          if (!applied.ok) {
+            if (applied.reason === 'complex') {
+              pauseTask('policy_complex', applied.detail, { policyBlockInfo: blockInfo })
+            } else if (applied.reason === 'ambiguous') {
+              pauseTask('ambiguous_control', applied.detail)
+            } else if (applied.reason === 'disabled') {
+              pauseTask('policy_admin_required', applied.detail, { policyBlockInfo: blockInfo })
+            } else {
+              pauseTask('dom_changed', applied.detail)
+            }
+            return false
+          }
+
+          pushTimeline('handle_policy', 'info', `已提交项目 ${projectId} 组织策略变更，等待生效…`)
+          const settleStart = Date.now()
+          let settledOk = false
+          while (!signal.aborted && Date.now() - settleStart < 30_000) {
+            await abortableSleep(2500, signal)
+            const navRecheck = await guard.navigateLockedTab(policyUrl, signal)
+            if (!navRecheck.ok) {
+              pauseTask(navRecheck.reason, navRecheck.detail)
+              return false
+            }
+            await abortableSleep(1600, signal)
+            const chk = guard.assertReadyForAction({
+              requireOfficialConsole: true,
+              expectedProjectId: projectId
+            })
+            if (!chk.ok) {
+              pauseTask(chk.reason, chk.detail)
+              return false
+            }
+            const postPol = await inspectOrgPolicyPage(chk.wc)
+            if (postPol.alreadyAllowsTarget) {
+              settledOk = true
+              break
+            }
+          }
+          if (!settledOk) {
+            pauseTask(
+              'policy_admin_required',
+              '策略已提交但控制台尚未同步完成，请稍候点「继续」复检',
+              { policyBlockInfo: blockInfo }
+            )
+            return false
+          }
+          pushTimeline('handle_policy', 'ok', `项目 ${projectId} 组织策略变更已生效`)
+        }
+      } else {
+        pushTimeline(
+          'handle_policy',
+          'info',
+          `当前登录账号（${currentTask.loggedInEmail || '子账号'}）无组织策略页查看权限，转往「API 和服务 → 凭证」实测建 Key 权限与策略状态`
+        )
+      }
     }
 
     // 4B. 导航到实测跑通的入口「API 和服务 → 凭证」（/apis/credentials?project=<pid>）核对建 Key 权限并采集基线
@@ -1377,6 +1424,69 @@ export function createVtApiModule(deps: {
         return false
       }
       if (created.outcome === 'vertex_express_sa_missing') {
+        // 新建/个人项目尚未自动初始化 vertex-express 服务账号时，自动切往「Gemini 平台 → API 密钥」
+        // 点击一次原生「创建 API 密钥」（由 Google 自动初始化 vertex-express 并签发受限 Vertex API Key）
+        pushTimeline(
+          'create_key',
+          'info',
+          `项目尚未初始化 ${expectedSa}，尝试通过「Gemini 平台 → API 密钥」一键自动初始化并创建…`
+        )
+        const navGem = await guard.navigateLockedTab(VT_OFFICIAL_URLS.geminiApiKeys(projectId), signal)
+        if (navGem.ok) {
+          let gemSnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
+          const gStart = Date.now()
+          while (!signal.aborted && Date.now() - gStart < 12_000) {
+            await abortableSleep(850, signal)
+            const gReady = guard.assertReadyForAction({
+              requireOfficialConsole: true,
+              expectedProjectId: projectId
+            })
+            if (!gReady.ok) {
+              pauseTask(gReady.reason, gReady.detail)
+              return false
+            }
+            gemSnap = await inspectGeminiApiKeysPage(gReady.wc)
+            if (
+              gemSnap.needMfa ||
+              gemSnap.needLogin ||
+              gemSnap.accessDenied ||
+              gemSnap.billingRestricted ||
+              gemSnap.createButtonState !== 'not_found'
+            ) {
+              break
+            }
+          }
+          if (gemSnap && gemSnap.createButtonState === 'enabled') {
+            const clickReady = guard.assertReadyForAction({
+              requireOfficialConsole: true,
+              expectedProjectId: projectId
+            })
+            if (!clickReady.ok) {
+              pauseTask(clickReady.reason, clickReady.detail)
+              return false
+            }
+            submittedKeyDisplayName = null
+            updateTask({ writeCommitted: true })
+            const gemClick = await clickCreateApiKeyOnce(clickReady.wc)
+            if (gemClick.ok) {
+              pushTimeline(
+                'create_key',
+                'info',
+                '已在 Gemini 平台提交创建 API 密钥（自动初始化 vertex-express），正在回到凭证列表核对…'
+              )
+              await abortableSleep(2200, signal)
+              return runReadbackVerification(signal, true)
+            }
+            updateTask({ writeCommitted: false })
+          } else if (gemSnap?.policyBlocked) {
+            const blockInfo = buildPolicyBlockInfo(
+              projectId,
+              `Gemini 平台页面提示组织策略 ${VT_API_CONSTRAINT_NAME} 拦截 API 密钥创建`
+            )
+            pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
+            return false
+          }
+        }
         pauseTask('vertex_express_sa_missing', created.detail)
         return false
       }

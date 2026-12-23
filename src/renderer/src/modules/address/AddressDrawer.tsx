@@ -96,6 +96,7 @@ function FieldRow({
               type="button"
               className="cd-addr-mini-btn primary"
               title="直接填入当前网页焦点输入框并复制"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onFill(fieldKey, value)}
             >
               填入

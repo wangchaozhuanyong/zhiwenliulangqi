@@ -193,6 +193,7 @@ interface CloudDockState {
   batchImportTwoFa: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
   exportTwoFaUris: () => Promise<ExportTwoFaResult>
   fillActiveTwoFa: (id: string) => Promise<FillTwoFaResult>
+  fillTwoFaCode: (code: string) => Promise<FillTwoFaResult>
   // Phase 8 Multi-Country Address Generator & Favorite Addresses Actions
   listAddressCountries: () => Promise<AddressCountryOption[]>
   generateAddress: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
@@ -730,6 +731,10 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   fillActiveTwoFa: async (id) => {
     return window.api.cloudDock.twoFa.fillActive(id)
+  },
+
+  fillTwoFaCode: async (code) => {
+    return window.api.cloudDock.twoFa.fillCode(code)
   },
 
   listAddressCountries: async () => {

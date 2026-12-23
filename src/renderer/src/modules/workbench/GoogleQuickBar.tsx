@@ -292,13 +292,26 @@ export default function GoogleQuickBar(): React.JSX.Element {
     }
   }
 
-  /** 若右侧当前标签页是真实网页（如 Azure / GCP / AI Studio），打开外置浏览器时直接带过去继续操作 */
+  /** 若右侧当前标签页是真实网页（如 Azure / GCP / AI Studio），打开外置浏览器时直接带过去继续操作；
+   * 若当前落在 Google v3/signin/rejected 死页，则自动解包 continue= 目标页，避免外置 Chrome 打开后仍停在拦截页 */
   const resolveActiveHttpUrl = (): string[] | undefined => {
     const cur = tabs.find((tab) => tab.id === activeTabId)?.url ?? ''
-    if (/^https?:\/\//i.test(cur)) {
+    if (!/^https?:\/\//i.test(cur)) return undefined
+    try {
+      const parsed = new URL(cur)
+      const isRejected =
+        (parsed.hostname.toLowerCase() === 'accounts.google.com' &&
+          parsed.pathname.toLowerCase().includes('/signin/rejected')) ||
+        cur.toLowerCase().includes('disallowed_useragent')
+      if (isRejected) {
+        const cont = parsed.searchParams.get('continue')
+        if (cont && /^https?:\/\//i.test(cont)) return [cont]
+        return undefined
+      }
+      return [cur]
+    } catch {
       return [cur]
     }
-    return undefined
   }
 
   const handleLaunchFingerprintKernel = async (): Promise<void> => {

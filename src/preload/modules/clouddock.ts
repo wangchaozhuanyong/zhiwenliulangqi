@@ -204,6 +204,7 @@ export interface CloudDockPreloadApi {
     batchImport: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
     exportUris: () => Promise<ExportTwoFaResult>
     fillActive: (id: string) => Promise<FillTwoFaResult>
+    fillCode: (code: string) => Promise<FillTwoFaResult>
     onChanged: (callback: (items: TwoFaLiveItem[]) => void) => () => void
   }
   address: {
@@ -437,6 +438,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       batchImport: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.batchImport, payload),
       exportUris: () => ipcRenderer.invoke(TWO_FA_CHANNELS.exportUris),
       fillActive: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillActive, id),
+      fillCode: (code) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillCode, code),
       onChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, items: TwoFaLiveItem[]): void => {
           callback(items)

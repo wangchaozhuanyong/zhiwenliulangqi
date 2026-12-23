@@ -1369,10 +1369,12 @@
   overflow: hidden;
 }
 .cd-twofa-instant-progress-bar {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--cd-brand);
-  transition: width 0.25s linear, background-color 0.2s ease;
+  transform-origin: left center;
+  transition: transform 0.12s ease-out, background-color 0.2s ease;
 }
 .cd-twofa-instant-progress-bar.urgent {
   background: var(--cd-red);
@@ -1863,7 +1865,7 @@
   stroke: var(--cd-brand);
   stroke-width: 2.4;
   stroke-linecap: round;
-  transition: stroke-dashoffset 0.22s linear, stroke 0.2s ease;
+  transition: stroke 0.2s ease;
 }
 .cd-twofa-ring.warn .cd-twofa-ring-fg { stroke: var(--cd-amber); }
 .cd-twofa-ring.urgent .cd-twofa-ring-fg { stroke: var(--cd-red); }

@@ -1,7 +1,7 @@
 // 右侧停靠式 2FA（RFC 6238 TOTP）验证器抽屉（极简高效版）
 // - 顶部支持直接粘贴密钥即时查码；添加/编辑仅需「2FA 密钥 + 备注」两项
 // - 每条卡片紧凑 2 行展示完整信息，单屏高密度展示；超过每页上限自动分页避免海量条目卡顿
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Input, Select } from 'antd'
 import type { TwoFaAlgorithm, TwoFaLiveItem } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
@@ -45,24 +45,23 @@ function getCardDisplayTitle(item: TwoFaLiveItem): string {
   return parts.length > 0 ? parts.join(' · ') : '未命名 2FA'
 }
 
-function CountdownRing({
-  remainingMs,
-  periodMs
+const CountdownRing = memo(function CountdownRing({
+  sec,
+  periodSec
 }: {
-  remainingMs: number
-  periodMs: number
+  sec: number
+  periodSec: number
 }): React.JSX.Element {
-  const safePeriod = Math.max(1000, periodMs)
-  const clamped = Math.max(0, Math.min(safePeriod, remainingMs))
-  const sec = Math.max(1, Math.ceil(clamped / 1000))
-  const ratio = clamped / safePeriod
+  const safePeriodSec = Math.max(1, periodSec)
+  const clampedSec = Math.max(1, Math.min(safePeriodSec, sec))
+  const ratio = clampedSec / safePeriodSec
   const radius = 9.5
   const circumference = 2 * Math.PI * radius
   const dashOffset = circumference * (1 - ratio)
-  const toneClass = sec <= 4 ? 'urgent' : sec <= 7 ? 'warn' : 'normal'
+  const toneClass = clampedSec <= 4 ? 'urgent' : clampedSec <= 7 ? 'warn' : 'normal'
 
   return (
-    <div className={`cd-twofa-ring compact ${toneClass}`} title={`距离下次刷新剩余 ${sec} 秒`}>
+    <div className={`cd-twofa-ring compact ${toneClass}`} title={`距离下次刷新剩余 ${clampedSec} 秒`}>
       <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
         <circle className="cd-twofa-ring-bg" cx="12" cy="12" r={radius} />
         <circle
@@ -75,10 +74,10 @@ function CountdownRing({
           transform="rotate(-90 12 12)"
         />
       </svg>
-      <span className="cd-twofa-ring-num cd-num">{sec}</span>
+      <span className="cd-twofa-ring-num cd-num">{clampedSec}</span>
     </div>
   )
-}
+})
 
 export default function TwoFaDrawer(): React.JSX.Element {
   const { message } = AntdApp.useApp()
@@ -93,7 +92,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const batchImportTwoFa = useCloudDockStore((s) => s.batchImportTwoFa)
   const exportTwoFaUris = useCloudDockStore((s) => s.exportTwoFaUris)
   const fillActiveTwoFa = useCloudDockStore((s) => s.fillActiveTwoFa)
-  const fillAddressText = useCloudDockStore((s) => s.fillAddressText)
+  const fillTwoFaCode = useCloudDockStore((s) => s.fillTwoFaCode)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
 
   const sessions = useSessionsStore((s) => s.sessions)
@@ -173,11 +172,21 @@ export default function TwoFaDrawer(): React.JSX.Element {
     void refreshTwoFa()
   }, [refreshTwoFa])
 
+  // 按整秒边界对齐刷新（每秒仅 1 次，避免 250ms 高频重渲染与 60fps 持续 GPU 合成争抢右侧浏览视图）
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowMs(Date.now())
-    }, 250)
-    return () => clearInterval(timer)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const scheduleNext = (): void => {
+      const now = Date.now()
+      const delayMs = Math.max(50, 1000 - (now % 1000) + 20)
+      timer = setTimeout(() => {
+        setNowMs(Date.now())
+        scheduleNext()
+      }, delayMs)
+    }
+    scheduleNext()
+    return () => {
+      if (timer) clearTimeout(timer)
+    }
   }, [])
 
   useEffect(() => {
@@ -359,7 +368,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const handleFillInstantCode = async (): Promise<void> => {
     const otp = getInstantDisplayOtp()
     if (!otp) return
-    const res = await fillAddressText(otp.code)
+    const res = await fillTwoFaCode(otp.code)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
@@ -368,7 +377,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
     if (res.inserted) {
       message.success(`已填入并复制验证码 ${formatOtpCode(otp.code)}`)
     } else {
-      message.info(`已复制验证码 ${formatOtpCode(otp.code)}（请先点中网页输入框即可自动填入）`)
+      message.info(`已复制验证码 ${formatOtpCode(otp.code)}（未检测到验证码框，请先点中网页输入框再填入）`)
     }
   }
 
@@ -698,9 +707,10 @@ export default function TwoFaDrawer(): React.JSX.Element {
               const otp = getInstantDisplayOtp()
               if (!otp) return null
               const isInstantCopied = copiedId === '__instant__'
-              const periodMs = activeInstant.period * 1000
-              const pct = Math.max(0, Math.min(100, (otp.remainingMs / periodMs) * 100))
-              const isUrgent = Math.ceil(otp.remainingMs / 1000) <= 5
+              const periodSec = Math.max(1, activeInstant.period)
+              const sec = Math.max(1, Math.min(periodSec, Math.ceil(otp.remainingMs / 1000)))
+              const ratio = sec / periodSec
+              const isUrgent = sec <= 5
               return (
                 <div className="cd-twofa-instant-result">
                   <div className="cd-twofa-instant-code-row">
@@ -713,7 +723,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       {formatOtpCode(otp.code)}
                     </button>
                     <div className="cd-twofa-instant-code-actions">
-                      <CountdownRing remainingMs={otp.remainingMs} periodMs={periodMs} />
+                      <CountdownRing sec={sec} periodSec={periodSec} />
                       <button
                         type="button"
                         className={`cd-twofa-act-btn ${isInstantCopied ? 'copied' : ''}`}
@@ -727,7 +737,8 @@ export default function TwoFaDrawer(): React.JSX.Element {
                           type="button"
                           className="cd-twofa-act-btn primary"
                           style={{ height: 28, padding: '0 10px', whiteSpace: 'nowrap' }}
-                          title="直接填入当前网页焦点输入框并复制"
+                          title="智能识别并填入当前网页验证码框（同时复制）"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => void handleFillInstantCode()}
                         >
                           填入
@@ -739,7 +750,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                   <div className="cd-twofa-instant-progress" aria-hidden="true">
                     <div
                       className={`cd-twofa-instant-progress-bar ${isUrgent ? 'urgent' : ''}`}
-                      style={{ width: `${pct.toFixed(1)}%` }}
+                      style={{ transform: `scaleX(${ratio.toFixed(4)})` }}
                     />
                   </div>
 
@@ -1134,7 +1145,10 @@ export default function TwoFaDrawer(): React.JSX.Element {
                     </button>
 
                     <div className="cd-twofa-code-right">
-                      <CountdownRing remainingMs={remainingMs} periodMs={item.period * 1000} />
+                      <CountdownRing
+                        sec={Math.max(1, Math.ceil(remainingMs / 1000))}
+                        periodSec={Math.max(1, item.period)}
+                      />
                       <button
                         type="button"
                         className={`cd-twofa-act-btn compact ${isCopied ? 'copied' : ''}`}
@@ -1146,7 +1160,8 @@ export default function TwoFaDrawer(): React.JSX.Element {
                         <button
                           type="button"
                           className="cd-twofa-act-btn compact primary"
-                          title="直接填入当前网页焦点输入框并复制"
+                          title="智能识别并填入当前网页验证码框（同时复制）"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => void handleFillActive(item)}
                         >
                           填入

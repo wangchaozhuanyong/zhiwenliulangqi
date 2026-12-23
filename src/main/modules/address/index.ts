@@ -2,7 +2,7 @@
 // 基于 MIT 开源 @faker-js/faker + 13 国真实城市/州省/邮编/区号映射；
 // 测试卡区块仅提供公开文档标准的沙盒测试卡号（仅用于前端/沙盒表单校验，非真实银行卡）。
 
-import { BrowserWindow, clipboard, ipcMain, type WebContents } from 'electron'
+import { clipboard, ipcMain, type BrowserWindow, type WebContents } from 'electron'
 import { randomBytes, randomInt } from 'node:crypto'
 import {
   fakerDE,
@@ -31,6 +31,7 @@ import {
   type SavedAddressRecord,
   type UpdateSavedAddressPayload
 } from '../../../shared/modules'
+import { fillIntoWebContents } from '../fill-helper'
 import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 
@@ -1006,24 +1007,8 @@ export function createAddressModule(deps: {
     if (!wc || wc.isDestroyed()) {
       return { ok: true, inserted: false }
     }
-    try {
-      const targetWin = BrowserWindow.fromWebContents(wc)
-      const mainWin = deps.getMainWindow()
-      const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
-      if (isPopupWin && targetWin) {
-        if (targetWin.isMinimized()) targetWin.restore()
-        targetWin.focus()
-      }
-      wc.focus()
-      if (isPopupWin) {
-        await new Promise((resolve) => setTimeout(resolve, 40))
-        if (wc.isDestroyed()) return { ok: true, inserted: false }
-      }
-      await wc.insertText(clean)
-      return { ok: true, inserted: true }
-    } catch {
-      return { ok: true, inserted: false }
-    }
+    const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'text')
+    return { ok: true, inserted: res.inserted }
   }
 
   async function onSessionsDeleted(ids: string[]): Promise<void> {

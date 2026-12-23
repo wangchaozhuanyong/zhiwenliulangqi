@@ -42,7 +42,7 @@ const TUNNEL_TIMEOUT_MS = 10_000
 /** 浏览流量 CONNECT 隧道握手超时：住宅代理在 SPA 并发 30+ 资源加载时适当放宽，避免部分子资源 502 */
 const CONNECT_TUNNEL_TIMEOUT_MS = 20_000
 const PROBE_READ_TIMEOUT_MS = 8_000
-const DNS_CACHE_TTL_MS = 60_000
+const DNS_CACHE_TTL_MS = 5 * 60_000
 
 const dnsCache = new Map<string, { ips: string[]; expiresAt: number }>()
 const fastIpMemory = new Map<string, { ip: string; expiresAt: number }>()
@@ -145,6 +145,7 @@ async function connectTcpFast(
     const tryIp = (ip: string): void => {
       if (settled) return
       const s = net.connect({ host: ip, port })
+      s.setNoDelay(true)
       sockets.add(s)
 
       s.once('connect', () => {
@@ -157,7 +158,7 @@ async function connectTcpFast(
         sockets.delete(s)
         for (const other of sockets) other.destroy()
         sockets.clear()
-        fastIpMemory.set(memKey, { ip, expiresAt: Date.now() + 5 * 60_000 })
+        fastIpMemory.set(memKey, { ip, expiresAt: Date.now() + 15 * 60_000 })
         resolve(s)
       })
 
@@ -179,7 +180,7 @@ async function connectTcpFast(
       if (idx === 0) {
         tryIp(ip)
       } else {
-        staggerTimers.push(setTimeout(() => tryIp(ip), idx * 180))
+        staggerTimers.push(setTimeout(() => tryIp(ip), idx * 450))
       }
     })
   })
@@ -786,6 +787,20 @@ export function createProxyBridgeService(deps: {
   onSessionReadyToConnect?: (sessionId: string) => void
 }): ProxyBridgeService {
   const servers = new Map<string, { server: http.Server; port: number }>()
+  /** 记录每个会话当前已落地的代理路由签名，避免未变更时重复 closeAllConnections 击穿 HTTP/2 长连接池 */
+  const appliedRouteKeyBySession = new Map<string, string>()
+
+  function buildRouteKey(
+    localPort: number | null,
+    proxy: UpstreamProxyCredentials | null,
+    killSwitchEnabled: boolean
+  ): string {
+    if (localPort === null) return 'system'
+    const up = proxy
+      ? `${proxy.id}|${proxy.protocol}|${proxy.host}:${proxy.port}|${proxy.enabled ? 1 : 0}|${proxy.status}|${proxy.username}`
+      : 'none'
+    return `bridge:${localPort}|ks:${killSwitchEnabled ? 1 : 0}|${up}`
+  }
 
   function createSessionServer(sessionId: string): Promise<{ server: http.Server; port: number }> {
     const server = http.createServer((req, res) => {
@@ -878,6 +893,9 @@ export function createProxyBridgeService(deps: {
     })
 
     server.on('connect', (req, clientSocket, head) => {
+      if ('setNoDelay' in clientSocket && typeof clientSocket.setNoDelay === 'function') {
+        clientSocket.setNoDelay(true)
+      }
       const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
       if (!proxy || !proxy.enabled || proxy.status === 'offline') {
         clientSocket.write(
@@ -905,11 +923,21 @@ export function createProxyBridgeService(deps: {
           }
           upstreamSocket.setNoDelay(true)
           upstreamSocket.setKeepAlive(true, 30_000)
+          upstreamSocket.setTimeout(180_000, () => {
+            if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          })
           if ('setNoDelay' in clientSocket && typeof clientSocket.setNoDelay === 'function') {
             clientSocket.setNoDelay(true)
           }
           if ('setKeepAlive' in clientSocket && typeof clientSocket.setKeepAlive === 'function') {
             clientSocket.setKeepAlive(true, 30_000)
+          }
+          if ('setTimeout' in clientSocket && typeof clientSocket.setTimeout === 'function') {
+            clientSocket.setTimeout(180_000, () => {
+              if (!clientSocket.destroyed) clientSocket.destroy()
+              if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+            })
           }
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
           if (trailing.length > 0) clientSocket.write(trailing)
@@ -969,6 +997,10 @@ export function createProxyBridgeService(deps: {
       return false
     }
     const localPort = await ensureLocalPort(sessionId)
+    const nextKey = buildRouteKey(localPort, proxy, killSwitchEnabled)
+    if (appliedRouteKeyBySession.get(sessionId) === nextKey) {
+      return true
+    }
     const targetSession = session.fromPartition(partitionFor(sessionId))
     // 使用单代理全协议通配规则（不限 http/https，兜住 ws/wss/ftp 等全部协议），同时禁用 loopback 绕过
     await targetSession.setProxy({
@@ -976,6 +1008,7 @@ export function createProxyBridgeService(deps: {
       proxyBypassRules: '<-loopback>'
     })
     await targetSession.closeAllConnections()
+    appliedRouteKeyBySession.set(sessionId, nextKey)
     return true
   }
 
@@ -984,9 +1017,13 @@ export function createProxyBridgeService(deps: {
       try {
         const handled = await applyForSession(id)
         if (!handled) {
-          const targetSession = session.fromPartition(partitionFor(id))
-          await targetSession.setProxy({ mode: 'system' })
-          await targetSession.closeAllConnections()
+          const prevKey = appliedRouteKeyBySession.get(id)
+          if (prevKey !== 'system') {
+            const targetSession = session.fromPartition(partitionFor(id))
+            await targetSession.setProxy({ mode: 'system' })
+            await targetSession.closeAllConnections()
+            appliedRouteKeyBySession.set(id, 'system')
+          }
         }
         const { proxy, killSwitchEnabled } = deps.resolveUpstream(id)
         const canConnect = Boolean(
@@ -1002,6 +1039,7 @@ export function createProxyBridgeService(deps: {
   }
 
   function disposeSession(sessionId: string): void {
+    appliedRouteKeyBySession.delete(sessionId)
     const entry = servers.get(sessionId)
     if (!entry) return
     servers.delete(sessionId)

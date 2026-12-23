@@ -3,6 +3,7 @@ import { BrowserWindow, ipcMain } from 'electron'
 import { CLOUDDOCK_CHANNELS, type CloudDockBootstrapSnapshot } from '../../shared/modules'
 import type { ResolvedTheme } from '../../shared/appearance'
 import type { SessionBrowserRegistry } from '../browser/registry'
+import type { SessionProxyEngine } from '../browser/proxy'
 import { createCloudDockStorage } from './storage'
 import { createCloudDockSettingsModule } from './settings'
 import { createCloudDockAccountsModule } from './accounts'
@@ -29,6 +30,7 @@ export interface CloudDockMainRuntime {
 
 export async function registerCloudDockModules(deps: {
   registry: SessionBrowserRegistry
+  proxyEngine?: SessionProxyEngine
   getMainWindow: () => BrowserWindow | null
   getResolvedTheme: () => ResolvedTheme
 }): Promise<CloudDockMainRuntime> {
@@ -126,7 +128,10 @@ export async function registerCloudDockModules(deps: {
     antiLeak,
     billing,
     telegram,
-    getMainWindow: deps.getMainWindow
+    getMainWindow: deps.getMainWindow,
+    onBandwidthHookReleased: (targetSession) => {
+      deps.proxyEngine?.reconcileRequestGuard(targetSession)
+    }
   })
   billing.setAutoCollector((sessionId) => collector.collectOneAccountNow(sessionId))
 
