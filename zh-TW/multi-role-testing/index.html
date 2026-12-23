@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>多角色併發測試實戰 — 同時驗證管理員、審核員與一般使用者權限</title>
+  <meta name="description" content="詳細示範如何在同一台電腦上同時操作 Admin、Reviewer 與一般使用者三個帳號，利用獨立視窗與 1–4 窗格分欄完成 RBAC 權限與審批流串接。" />
+  <meta name="robots" content="index,follow,max-image-preview:large" />
+  <link rel="canonical" href="https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/" />
+  <link rel="alternate" hreflang="en" href="https://pzrvm.github.io/multi-session-browser/multi-role-testing/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://pzrvm.github.io/multi-session-browser/zh-CN/multi-role-testing/" />
+  <link rel="alternate" hreflang="zh-TW" href="https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/" />
+  <link rel="alternate" hreflang="x-default" href="https://pzrvm.github.io/multi-session-browser/multi-role-testing/" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Multi Session Browser" />
+  <meta property="og:title" content="多角色併發測試實戰 — 同時驗證管理員、審核員與一般使用者權限" />
+  <meta property="og:description" content="詳細示範如何在同一台電腦上同時操作 Admin、Reviewer 與一般使用者三個帳號，利用獨立視窗與 1–4 窗格分欄完成 RBAC 權限與審批流串接。" />
+  <meta property="og:url" content="https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/" />
+  <meta property="og:locale" content="zh_TW" />
+  <meta property="og:image" content="https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="多角色併發測試實戰 — 同時驗證管理員、審核員與一般使用者權限" />
+  <meta name="twitter:description" content="詳細示範如何在同一台電腦上同時操作 Admin、Reviewer 與一般使用者三個帳號，利用獨立視窗與 1–4 窗格分欄完成 RBAC 權限與審批流串接。" />
+  <meta name="twitter:image" content="https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/multi-session-browser/assets/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/multi-session-browser/assets/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/multi-session-browser/styles.css" />
+  <script>
+    (function () {
+      try {
+        document.documentElement.classList.add('js');
+      } catch (e) {}
+    })();
+  </script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"TechArticle","headline":"如何同時測試管理員、審核員與一般使用者等多角色權限？","description":"詳細示範如何在同一台電腦上同時操作 Admin、Reviewer 與一般使用者三個帳號，利用獨立視窗與 1–4 窗格分欄完成 RBAC 權限與審批流串接。","datePublished":"2026-12-15","dateModified":"2026-12-19","inLanguage":"zh-TW","mainEntityOfPage":"https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/","image":"https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png","author":{"@type":"Person","name":"PZRvm","url":"https://github.com/PZRvm"},"publisher":{"@type":"Organization","name":"Multi Session Browser","url":"https://pzrvm.github.io/multi-session-browser"},"about":{"@type":"SoftwareApplication","name":"Multi Session Browser","alternateName":["multi-session-browser","多会话浏览器"],"url":"https://pzrvm.github.io/multi-session-browser"}}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首頁","item":"https://pzrvm.github.io/multi-session-browser/zh-TW/"},{"@type":"ListItem","position":2,"name":"技術專題","item":"https://pzrvm.github.io/multi-session-browser/zh-TW/guides/"},{"@type":"ListItem","position":3,"name":"如何同時測試管理員、審核員與一般使用者等多角色權限？","item":"https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/"}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"拖出去的獨立視窗還能按 F12 除錯嗎？","acceptedAnswer":{"@type":"Answer","text":"可以。獨立視窗同樣支援 F12 開啟該會話專屬 DevTools，甚至也支援在獨立視窗內繼續使用分欄佈局。"}},{"@type":"Question","name":"退出軟體後分欄比例還會保存嗎？","acceptedAnswer":{"@type":"Answer","text":"會。分欄佈局樹與分界線比例（鉗制在 25%–75%）會隨會話資料一併落盤，下次啟動自動還原。"}}]}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <mask id="i-logo-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+      <rect x="6.6" y="2.4" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="7.7" y="4.7" width="13.8" height="8" rx="1.2" fill="#000"/>
+      <rect x="4" y="6.6" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="5.1" y="8.9" width="13.8" height="8" rx="1.2" fill="#000"/>
+      <rect x="1.4" y="10.8" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="2.5" y="13.1" width="13.8" height="8" rx="1.2" fill="#000"/>
+    </mask>
+    <symbol id="i-logo" viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor" mask="url(#i-logo-cut)"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24"><path d="M7 17L17 7M9.5 7H17v7.5"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2.5 19h19"/></symbol>
+    <symbol id="i-win" viewBox="0 0 24 24"><path d="M4 6.6l7-1v6.2H4zM13 5.4l7-1V12h-7zM4 13.6h7v6.2l-7-1zM13 13.6h7v6.2l-7 1z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/></symbol>
+  </defs>
+</svg>
+  <a class="sr" href="#main">跳至正文</a>
+
+  <header class="sitebar">
+    <div class="wrap sitebar-inner">
+      <a class="brand" href="/multi-session-browser/zh-TW/">
+        <img src="/multi-session-browser/assets/logo-transparent.png" alt="多會話測試瀏覽器 logo" width="28" height="28" />
+        <span>Multi Session Browser</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a class="site-nav-link" href="/multi-session-browser/zh-TW/">概覽</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/guides/" aria-current="page">技術專題</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/download/">下載安裝</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/changelog/">更新日誌</a>
+      </nav>
+      <div class="lang">
+        <select class="lang-select" aria-label="Language">
+        <option value="https://pzrvm.github.io/multi-session-browser/multi-role-testing/" lang="en">English</option>
+        <option value="https://pzrvm.github.io/multi-session-browser/zh-CN/multi-role-testing/" lang="zh-CN">简体中文</option>
+        <option value="https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/" lang="zh-TW" selected>繁體中文</option>
+        </select>
+        <noscript><div class="lang-links"><a href="https://pzrvm.github.io/multi-session-browser/multi-role-testing/" hreflang="en">EN</a> · <a href="https://pzrvm.github.io/multi-session-browser/zh-CN/multi-role-testing/" hreflang="zh-CN">简中</a> · <a href="https://pzrvm.github.io/multi-session-browser/zh-TW/multi-role-testing/" hreflang="zh-TW">繁中</a></div></noscript>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    
+  <article class="sec sec-page">
+    <div class="wrap">
+      <nav class="crumbs mono" aria-label="Breadcrumb">
+        <a href="/multi-session-browser/zh-TW/">首頁</a>
+        <span aria-hidden="true">/</span>
+        <a href="/multi-session-browser/zh-TW/guides/">技術專題</a>
+        <span aria-hidden="true">/</span>
+        <span>如何同時測試管理員、審核員與一般使用者等多角色權限？</span>
+      </nav>
+
+      <div class="page-head">
+        <p class="eyebrow">技術專題 · 06</p>
+        <h1 class="h2">如何同時測試管理員、審核員與一般使用者等多角色權限？</h1>
+        <p class="article-meta-line mono">更新於: 2026-12-19 · <a href="/multi-session-browser/zh-TW/multi-role-testing/index.md">閱讀 Markdown 原文</a> · <a href="https://github.com/PZRvm/multi-session-browser" target="_blank" rel="noopener noreferrer">GitHub 開源倉庫 <svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-ext"/></svg></a></p>
+        <p class="lead lead-left">要同時測試管理員、審核員與一般使用者角色，只需在多會話測試瀏覽器中為每個角色建立獨立會話並維持登入態；如需同屏對照兩個不同帳號的介面變化，可把其中一個會話分頁拖出為獨立視窗並排檢視。</p>
+      </div>
+
+      <div class="article-body">
+        <p>權限越權與狀態同步缺陷往往只發生在跨角色互動的幾秒鐘內。同時盯住兩端畫面，再也不用靠反覆登入猜測狀態。</p>
+
+        <figure class="article-figure">
+          <div class="shot"><img src="/multi-session-browser/assets/demo/session-switching.zh-TW.webp" alt="Admin 與 Reviewer 在同一測試工作台各自保持登入並即時切換" width="1120" height="680" loading="lazy" /></div>
+          <figcaption class="shot-cap">在左側欄一秒切換角色，或拖出獨立視窗達成同屏並排除錯。</figcaption>
+        </figure>
+
+        <h2>跨角色審批流與越權撤銷測試</h2>
+        <p>會話 1 登入一般使用者送出工單，會話 2 登入審核員立即看到待辦並核准，會話 3 登入超級管理員收回權限——隨後直接切回會話 1 驗證介面是否正確攔截越權操作。</p>
+        <h2>會話內 1–4 窗格分欄與跨視窗合併</h2>
+        <p>v1.2.0 起支援於單一會話內按左右、上下或四宮格分欄，最多同時檢視 4 個頁面（例如於管理員會話裡左欄看使用者清單、右欄看稽核日誌）。而當你需要兩個不同帳號並排顯示時，直接將另一個會話的分頁拖出成獨立視窗即可。</p>
+
+        <h2>實際操作步驟</h2>
+        <ol class="steps">
+          <li>新建「Admin」「Reviewer」「User」三個會話並分別完成登入。</li>
+          <li>將「Reviewer」的分頁拖出到螢幕右側形成獨立視窗（保留自身獨立 Cookie 分區）。</li>
+          <li>在主視窗點擊「Admin」的分頁欄分欄按鈕，拆分出控制台與操作日誌雙窗格。</li>
+          <li>一側送出變更，另一側即時觀察狀態更新與 F12 Network 介面回傳值。</li>
+        </ol>
+
+        <h2>涉及的真實產品能力</h2>
+        <ul class="notes">
+          <li>多角色會話秒級切換與狀態持久保留</li>
+          <li>分頁拖出形成獨立視窗、支援一鍵「合併回主窗」</li>
+          <li>會話內 1–4 窗格分欄與拖放四向落區拆分</li>
+          <li>每個窗格支援獨立的 Chrome 式浮動頁內尋找列</li>
+        </ul>
+
+        <h2>適用條件與客觀限制</h2>
+        <ul class="notes">
+          <li>同一視窗內的分欄窗格屬於同一個目前選取會話（共用該帳號登入態）；若要同屏展示兩個不同帳號，請使用「拖出獨立視窗」功能。</li>
+        </ul>
+
+        <h2>相關常見問題</h2>
+        <div class="faq-list">
+          <details class="faq-item" open>
+          <summary>拖出去的獨立視窗還能按 F12 除錯嗎？</summary>
+          <div class="faq-answer">可以。獨立視窗同樣支援 F12 開啟該會話專屬 DevTools，甚至也支援在獨立視窗內繼續使用分欄佈局。</div>
+        </details>
+        <details class="faq-item">
+          <summary>退出軟體後分欄比例還會保存嗎？</summary>
+          <div class="faq-answer">會。分欄佈局樹與分界線比例（鉗制在 25%–75%）會隨會話資料一併落盤，下次啟動自動還原。</div>
+        </details>
+        </div>
+
+        <h2>原始碼與工程文件引用</h2>
+        <ul class="refs">
+          <li><a href="https://github.com/PZRvm/multi-session-browser/blob/main/src/main/browser/splitPicker.ts" target="_blank" rel="noopener noreferrer"><code>src/main/browser/splitPicker.ts</code></a> — src/main/browser/splitPicker.ts</li>
+          <li><a href="https://github.com/PZRvm/multi-session-browser/blob/main/src/main/browser/windows.ts" target="_blank" rel="noopener noreferrer"><code>src/main/browser/windows.ts</code></a> — src/main/browser/windows.ts</li>
+          <li><a href="https://github.com/PZRvm/multi-session-browser/blob/main/book/changelogs/2026-12/zh-TW/release-notes-v1.3.1.md" target="_blank" rel="noopener noreferrer"><code>book/changelogs/2026-12/zh-TW/release-notes-v1.3.1.md</code></a> — book/changelogs/2026-12/zh-TW/release-notes-v1.3.1.md</li>
+        </ul>
+        
+        <h2>延伸閱讀推薦</h2>
+        <ul>
+          <li><a href="/multi-session-browser/zh-TW/qa-testing-browser/">軟體測試人員（QA）如何高效進行多帳號併發測試？</a> — 軟體測試工程師如何利用多會話測試瀏覽器組織測試矩陣、設定單會話獨立代理並藉助內建截圖編輯器與錄屏高效提單。</li>
+          <li><a href="/multi-session-browser/zh-TW/multi-account-browser/">如何在一個瀏覽器中同時登入同一網站的多個帳號？</a> — 手把手教你如何在同一網站同時登入多個帳號而不互踢、不串號。對比無痕視窗、多 Profile 與多會話測試瀏覽器的隔離效果與 Chrome 登入態匯入方法。</li>
+          <li><a href="/multi-session-browser/zh-TW/developer-testing/">前端開發與多使用者除錯實踐：F12 專屬 DevTools 與分欄串接</a> — 前端與全端工程師如何在 localhost 與預發環境高效除錯 OAuth、多租戶、WebSocket 協同與角色驗證？詳解 F12 會話綁定 DevTools 與 1–4 窗格分欄。</li>
+        </ul>
+
+        <div class="guide-cta">
+          <strong>在本機立即體驗此工作流</strong>
+          <p>下載 Multi Session Browser v1.3.7（MIT 免費開源），支援 macOS 與 Windows。</p>
+          <div class="hero-cta">
+            <a class="btn btn-sm" href="/multi-session-browser/zh-TW/download/">取得最新版本</a>
+            <a class="btn btn-sm btn-ghosty" href="https://github.com/PZRvm/multi-session-browser/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases <svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-ext"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </article>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <div class="footer-inner">
+        <span class="footer-brand"><svg class="brand-mark" aria-hidden="true"><use href="#i-logo"/></svg>Multi Session Browser</span>
+        <nav aria-label="Footer">
+        <a href="/multi-session-browser/zh-TW/">概覽</a>
+        <a href="/multi-session-browser/zh-TW/guides/">技術專題</a>
+        <a href="/multi-session-browser/zh-TW/download/">下載安裝 (v1.3.7)</a>
+        <a href="/multi-session-browser/zh-TW/changelog/">更新日誌</a>
+        <a href="https://github.com/PZRvm/multi-session-browser" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a href="https://github.com/PZRvm/multi-session-browser/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>
+        </nav>
+      </div>
+      <p class="footer-note">基於 MIT 許可開源。這不是指紋瀏覽器：帳號隔離是為了測試和除錯。</p>
+      <p class="footer-note footer-note-2">多會話測試瀏覽器 · multi-session-browser · Multi Session Browser</p>
+    </div>
+  </footer>
+    <script src="/multi-session-browser/vendor/gsap.min.js" defer></script>
+  <script src="/multi-session-browser/vendor/ScrollTrigger.min.js" defer></script>
+  <script src="/multi-session-browser/app.js" defer></script>
+</body>
+</html>

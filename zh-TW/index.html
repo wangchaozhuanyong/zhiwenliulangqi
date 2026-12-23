@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>多會話瀏覽器 (Multi Session Browser) — 開源免費多帳號隔離測試瀏覽器</title>
+  <meta name="description" content="開源免費的桌面多會話測試瀏覽器（multi-session-browser），專為軟體測試與前端除錯打造。每會話實體隔離 Cookie、localStorage 與代理，F12 直達會話專屬 DevTools。" />
+  <meta name="robots" content="index,follow,max-image-preview:large" />
+  <link rel="canonical" href="https://pzrvm.github.io/multi-session-browser/zh-TW/" />
+  <link rel="alternate" hreflang="en" href="https://pzrvm.github.io/multi-session-browser/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://pzrvm.github.io/multi-session-browser/zh-CN/" />
+  <link rel="alternate" hreflang="zh-TW" href="https://pzrvm.github.io/multi-session-browser/zh-TW/" />
+  <link rel="alternate" hreflang="x-default" href="https://pzrvm.github.io/multi-session-browser/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Multi Session Browser" />
+  <meta property="og:title" content="多會話瀏覽器 (Multi Session Browser) — 開源免費多帳號隔離測試瀏覽器" />
+  <meta property="og:description" content="開源免費的桌面多會話測試瀏覽器（multi-session-browser），專為軟體測試與前端除錯打造。每會話實體隔離 Cookie、localStorage 與代理，F12 直達會話專屬 DevTools。" />
+  <meta property="og:url" content="https://pzrvm.github.io/multi-session-browser/zh-TW/" />
+  <meta property="og:locale" content="zh_TW" />
+  <meta property="og:image" content="https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="多會話瀏覽器 (Multi Session Browser) — 開源免費多帳號隔離測試瀏覽器" />
+  <meta name="twitter:description" content="開源免費的桌面多會話測試瀏覽器（multi-session-browser），專為軟體測試與前端除錯打造。每會話實體隔離 Cookie、localStorage 與代理，F12 直達會話專屬 DevTools。" />
+  <meta name="twitter:image" content="https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/multi-session-browser/assets/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/multi-session-browser/assets/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/multi-session-browser/styles.css" />
+  <link rel="stylesheet" href="/multi-session-browser/vendor/wren.css" />
+  <link rel="stylesheet" href="/multi-session-browser/vendor/msbwin.css" />
+  <script>
+    (function () {
+      try {
+        document.documentElement.classList.add('js');
+      } catch (e) {}
+    })();
+  </script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Multi Session Browser","alternateName":["multi-session-browser","Multi Session Browser","多会话浏览器","多会话测试浏览器","多會話瀏覽器"],"applicationCategory":"DeveloperApplication","applicationSubCategory":"QA Testing Browser","operatingSystem":"macOS, Windows","softwareVersion":"1.3.7","datePublished":"2026-12-18","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"url":"https://pzrvm.github.io/multi-session-browser/zh-TW/","downloadUrl":"https://github.com/PZRvm/multi-session-browser/releases/latest","image":"https://pzrvm.github.io/multi-session-browser/og/social-preview-zh-TW.png","description":"開源免費的桌面多會話測試瀏覽器（multi-session-browser），專為軟體測試與前端除錯打造。每會話實體隔離 Cookie、localStorage 與代理，F12 直達會話專屬 DevTools。","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","name":"PZRvm","url":"https://github.com/PZRvm"}}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"multi-session-browser","codeRepository":"https://github.com/PZRvm/multi-session-browser","programmingLanguage":["TypeScript","JavaScript"],"runtimePlatform":"Electron 45 / Chromium","license":"https://opensource.org/licenses/MIT","version":"1.3.7"}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"多會話測試瀏覽器是反偵測或指紋瀏覽器嗎？","acceptedAnswer":{"@type":"Answer","text":"不是。本專案專注於軟體測試與多帳號平行除錯，提供 Cookie、localStorage、IndexedDB、快取與單會話代理隔離，不修改 Canvas、WebGL 或硬體指紋參數。"}},{"@type":"Question","name":"它和無痕模式、Chrome 多 Profile 有什麼區別？","acceptedAnswer":{"@type":"Answer","text":"無痕視窗之間仍可能共用同一份無痕儲存且關閉即清除；Chrome 多 Profile 需要反覆切換多個獨立視窗。本專案在一個安靜側欄內集中管理所有持久化會話，支援瞬間切換、1–4 窗格分欄與 F12 會話綁定 DevTools。"}},{"@type":"Question","name":"重新啟動軟體後登入態與開啟的頁面還在嗎？","acceptedAnswer":{"@type":"Answer","text":"在的。每個會話綁定持久化分區 persist:sess-\u003cid>，會話、工作區、分頁與分欄佈局會在重啟後完整恢復。"}},{"@type":"Question","name":"能給不同會話設定不同的代理 IP 嗎？","acceptedAnswer":{"@type":"Answer","text":"可以。每個會話可單獨設定 HTTP 或 SOCKS5 代理（支援帳號密碼驗證），並內建一鍵出口 IP 探測驗證。"}},{"@type":"Question","name":"軟體免費嗎？有沒有帳號數量限制？","acceptedAnswer":{"@type":"Answer","text":"完全免費開源（MIT 授權條款），原始碼託管於 GitHub（PZRvm/multi-session-browser），無會話數量限制，無訂閱付費牆。"}},{"@type":"Question","name":"能不能用來管理電商或賣家多帳號？","acceptedAnswer":{"@type":"Answer","text":"可以——每個帳號獲得完全隔離的 Cookie 與可選的獨立代理，同一視窗並排常駐。邊界：它是會話隔離，不是反偵測；不偽裝指紋，市場是否允許多帳號由平台政策決定。"}}]}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <mask id="i-logo-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+      <rect x="6.6" y="2.4" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="7.7" y="4.7" width="13.8" height="8" rx="1.2" fill="#000"/>
+      <rect x="4" y="6.6" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="5.1" y="8.9" width="13.8" height="8" rx="1.2" fill="#000"/>
+      <rect x="1.4" y="10.8" width="16" height="11.5" rx="2.4" fill="#fff"/>
+      <rect x="2.5" y="13.1" width="13.8" height="8" rx="1.2" fill="#000"/>
+    </mask>
+    <symbol id="i-logo" viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor" mask="url(#i-logo-cut)"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24"><path d="M7 17L17 7M9.5 7H17v7.5"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2.5 19h19"/></symbol>
+    <symbol id="i-win" viewBox="0 0 24 24"><path d="M4 6.6l7-1v6.2H4zM13 5.4l7-1V12h-7zM4 13.6h7v6.2l-7-1zM13 13.6h7v6.2l-7 1z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/></symbol>
+  </defs>
+</svg>
+  <a class="sr" href="#main">跳至正文</a>
+
+  <header class="sitebar">
+    <div class="wrap sitebar-inner">
+      <a class="brand" href="/multi-session-browser/zh-TW/">
+        <img src="/multi-session-browser/assets/logo-transparent.png" alt="多會話測試瀏覽器 logo" width="28" height="28" />
+        <span>Multi Session Browser</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a class="site-nav-link" href="/multi-session-browser/zh-TW/" aria-current="page">概覽</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/guides/">技術專題</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/download/">下載安裝</a><a class="site-nav-link" href="/multi-session-browser/zh-TW/changelog/">更新日誌</a>
+      </nav>
+      <div class="lang">
+        <select class="lang-select" aria-label="Language">
+        <option value="https://pzrvm.github.io/multi-session-browser/" lang="en">English</option>
+        <option value="https://pzrvm.github.io/multi-session-browser/zh-CN/" lang="zh-CN">简体中文</option>
+        <option value="https://pzrvm.github.io/multi-session-browser/zh-TW/" lang="zh-TW" selected>繁體中文</option>
+        </select>
+        <noscript><div class="lang-links"><a href="https://pzrvm.github.io/multi-session-browser/" hreflang="en">EN</a> · <a href="https://pzrvm.github.io/multi-session-browser/zh-CN/" hreflang="zh-CN">简中</a> · <a href="https://pzrvm.github.io/multi-session-browser/zh-TW/" hreflang="zh-TW">繁中</a></div></noscript>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    
+  <section class="hero" aria-label="每個帳號，都有獨立的瀏覽器。">
+    <h1 class="sr">每個帳號，都有獨立的瀏覽器。</h1>
+
+    
+    <div class="type-grid">
+      <article class="cell cell-a" aria-hidden="true">
+        <header class="cell-meta"><span class="mono">01 · persist:sess-&lt;id&gt;</span><span class="mono cell-note">每個帳號一個分區</span></header>
+        <p class="cell-word">每個帳號</p>
+      </article>
+      <article class="cell cell-b cell-dark" aria-hidden="true">
+        <header class="cell-meta"><span class="mono">02 · persist:sess-admin</span><span class="mono cell-state"><i class="sdot on"></i>已登入</span></header>
+        <p class="cell-word">都有</p>
+        <div class="cell-win"><div class="msbwin-slot" data-window="main" data-session="admin" data-size="md"></div></div>
+      </article>
+      <article class="cell cell-c" aria-hidden="true">
+        <header class="cell-meta"><span class="mono">03 · persist:sess-reviewer</span><span class="mono cell-state"><i class="sdot on"></i>已登入</span></header>
+        <p class="cell-word">獨立的</p>
+        <div class="cell-win"><div class="msbwin-slot" data-window="main" data-session="reviewer" data-size="md"></div></div>
+      </article>
+      <article class="cell cell-d cell-dark cell-bleed" aria-hidden="true">
+        <header class="cell-meta"><span class="mono">04 · persist:sess-2</span><span class="mono cell-state"><i class="sdot off"></i>未登入</span></header>
+        <p class="cell-word">瀏覽器。</p>
+        <div class="cell-win"><div class="msbwin-slot" data-window="main" data-session="new" data-size="md"></div></div>
+      </article>
+    </div>
+
+    <div class="hero-foot">
+      <div class="hero-copy">
+        <p class="hero-sub">Multi Session Browser（多會話測試瀏覽器）是為軟體測試工程師與前端開發者打造的免費開源桌面瀏覽器。每個會話執行在獨立的 Chromium 持久化分區裡——Cookie、儲存、代理和 DevTools 互不相通，多個帳號可以在同一個網站同時保持登入。macOS（Apple Silicon 與 Intel）與 Windows 免費安裝檔發布於 GitHub Releases。</p>
+        <p class="hero-meta">開源免費 · MIT · 完全本地 · 零遙測</p>
+      </div>
+      <div class="hero-cta">
+        <a class="btn" href="#download">下載 macOS 與 Windows 版</a>
+        <a class="btn-link" href="https://github.com/PZRvm/multi-session-browser" target="_blank" rel="noopener noreferrer">
+          <span>在 GitHub 檢視</span>
+          <svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-ext"/></svg>
+        </a>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="story" aria-labelledby="story-title">
+    <div class="story-stage">
+      <div class="sec-head">
+        <p class="eyebrow">工作原理</p>
+        <h2 class="h2" id="story-title">
+          <span class="ln"><i>同一個網站，三個會話，</i></span>
+          <span class="ln"><i>誰也不會被踢下線。</i></span>
+        </h2>
+      </div>
+
+      <div class="story-board">
+        <div class="stw stw-a" aria-label="Admin 已登入">
+          <div class="msbwin-slot" data-window="main" data-session="admin" data-size="lg"></div>
+        </div>
+        <div class="stw stw-b" aria-label="Reviewer 已登入">
+          <div class="msbwin-slot" data-window="main" data-session="reviewer" data-size="lg"></div>
+        </div>
+        <div class="stw stw-c" aria-label="新增會話 未登入">
+          <div class="msbwin-slot" data-window="main" data-session="new" data-size="lg"></div>
+        </div>
+        <span class="story-tag tag-a" aria-hidden="true">persist:sess-admin</span>
+        <span class="story-tag tag-b" aria-hidden="true">persist:sess-reviewer</span>
+        <span class="story-tag tag-c" aria-hidden="true">persist:sess-2</span>
+      </div>
+
+      <div class="story-caps">
+        <p class="story-cap">Admin 登入。Cookie 和令牌寫進自己的分區。</p>
+        <p class="story-cap">新增會話。Reviewer 在同一個網址登入，Admin 的登入態原樣保留。</p>
+        <p class="story-cap">再建一個。它乾乾淨淨地開啟，不帶走前面任何 Cookie。點一下就能在它們之間切換。</p>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="sec sec-black iso-sec" aria-labelledby="iso-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">隔離</p>
+        <h2 class="h2" id="iso-title">
+          <span class="ln"><i>隔離，做在</i></span>
+          <span class="ln"><i>Chromium 分區這一層。</i></span>
+        </h2>
+        <p class="lead lead-left">不靠注入腳本，也不套脆弱的標籤頁外殼。主程序給每個會話綁定獨立的持久化分區，Cookie、儲存、代理和 DevTools 在儲存層就分開了。標準 Chromium，不做指紋偽裝。</p>
+      </div>
+
+      <div class="iso">
+        <article class="iso-col">
+          <div class="iso-top">
+            <span class="big-av av-a" aria-hidden="true">A</span>
+            <h3 class="iso-name">Admin<small>已登入</small></h3>
+          </div>
+          <span class="iso-part">persist:sess-admin</span>
+          <ul>
+            <li><span>Cookie 與登入態</span><code>獨立的 SQLite 儲存</code></li>
+            <li><span>Web 儲存</span><code>獨立的 localStorage 與 IndexedDB</code></li>
+            <li><span>網路</span><code>直連，或獨立的 HTTP / SOCKS5 代理</code></li>
+            <li><span>DevTools（F12）</span><code>綁定當前會話</code></li>
+          </ul>
+        </article>
+        <article class="iso-col">
+          <div class="iso-top">
+            <span class="big-av av-r" aria-hidden="true">R</span>
+            <h3 class="iso-name">Reviewer<small>已登入</small></h3>
+          </div>
+          <span class="iso-part">persist:sess-reviewer</span>
+          <ul>
+            <li><span>Cookie 與登入態</span><code>與 Admin 零共享</code></li>
+            <li><span>Web 儲存</span><code>獨立的 localStorage 與 IndexedDB</code></li>
+            <li><span>網路</span><code>獨立的出口 IP</code></li>
+            <li><span>DevTools（F12）</span><code>綁定當前會話</code></li>
+          </ul>
+        </article>
+        <article class="iso-col">
+          <div class="iso-top">
+            <span class="big-av av-n" aria-hidden="true">+</span>
+            <h3 class="iso-name">新增會話<small>未登入</small></h3>
+          </div>
+          <span class="iso-part">persist:sess-2</span>
+          <ul>
+            <li><span>Cookie 與登入態</span><code>全新乾淨，或從 Chrome 匯入</code></li>
+            <li><span>Web 儲存</span><code>重啟後恢復</code></li>
+            <li><span>分欄</span><code>最多 4 個窗格</code></li>
+            <li><span>DevTools（F12）</span><code>記住視窗大小和位置</code></li>
+          </ul>
+        </article>
+      </div>
+
+      <p class="code-line"><code>session.fromPartition('persist:sess-&lt;id&gt;')</code></p>
+    </div>
+  </section>
+
+
+  <section class="sec" aria-labelledby="feat-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">為測試而做</p>
+        <h2 class="h2" id="feat-title">
+          <span class="ln"><i>一次多角色測試</i></span>
+          <span class="ln"><i>需要的，都在這裡。</i></span>
+        </h2>
+      </div>
+
+      <ol class="cap-list">
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">01</span>
+          <div class="cap-main">
+            <h3>DevTools，跟著會話走。</h3>
+            <p>按 F12 為當前會話開啟 Elements、Console、Network 和 Application，按 Esc 關閉。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">src/main/browser/devtools.ts</span>
+        </li>
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">02</span>
+          <div class="cap-main">
+            <h3>分欄，1 到 4 個窗格。</h3>
+            <p>左右、上下或四宮格。標籤可以拖成獨立視窗，也可以合併回來。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">src/main/browser/splitPicker.ts</span>
+        </li>
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">03</span>
+          <div class="cap-main">
+            <h3>每個帳號一個代理。</h3>
+            <p>每個會話單獨配置帶認證的 HTTP 或 SOCKS5 代理，內建出口 IP 檢測。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">src/main/browser/proxy.ts</span>
+        </li>
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">04</span>
+          <div class="cap-main">
+            <h3>從 Chrome 匯入。</h3>
+            <p>從本機 Chrome 配置檔案匯入歷史、Cookie、localStorage 和 IndexedDB 快照。先預覽，再匯入。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">src/main/browser/chromeImport/</span>
+        </li>
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">05</span>
+          <div class="cap-main">
+            <h3>擴充功能、截圖、錄屏。</h3>
+            <p>裝一次，按會話隔離執行。用內建的截圖編輯器和錄屏留下證據。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">src/main/browser/extensions/</span>
+        </li>
+        <li class="cap-row">
+          <span class="cap-num" aria-hidden="true">06</span>
+          <div class="cap-main">
+            <h3>重啟不丟。</h3>
+            <p>會話、工作區、標籤頁和分欄佈局原子寫入，重新開啟時原樣恢復。</p>
+          </div>
+          <span class="cap-src" aria-hidden="true">sessions.json · 原子寫入</span>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+
+  <section class="sec sec-soft" aria-labelledby="demo-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">真實應用，真實截圖</p>
+        <h2 class="h2" id="demo-title"><span class="ln"><i>在真實應用裡看一遍。</i></span></h2>
+      </div>
+
+      <div class="demo-grid">
+        <figure class="shot-fig" style="margin:0">
+          <div class="shot"><img src="/multi-session-browser/assets/demo/hero-preview.zh-TW.png" alt="從真實桌面應用擷取：Admin 和 Reviewer 在並行會話裡同時登入同一個網站。" width="1120" height="680" loading="lazy" /></div>
+          <figcaption class="shot-cap">從真實桌面應用擷取：Admin 和 Reviewer 在並行會話裡同時登入同一個網站。</figcaption>
+        </figure>
+        <ol class="steps">
+          <li>
+            <h3>在會話 1 登入 Admin</h3>
+            <p>認證 Cookie 和 localStorage 寫進 persist:sess-1。</p>
+          </li>
+          <li>
+            <h3>新增會話 2，開啟同一個網址</h3>
+            <p>看到的是登入頁，沒有帶上 Admin 的任何資料。</p>
+          </li>
+          <li>
+            <h3>登入 Reviewer，按 F12</h3>
+            <p>隨時切換。F12 開啟綁定當前會話的 DevTools。</p>
+          </li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="band" aria-labelledby="band-title">
+    <div class="band-inner">
+      <h2 class="h2 giant" id="band-title">
+        <span class="ln"><i>完全本地。無需帳號。</i></span>
+        <span class="ln ln-bleed"><i>零遙測。</i></span>
+      </h2>
+      <p>分區資料都在你的使用者資料目錄裡，不會離開你的電腦。應用不要求註冊，也不帶任何統計 SDK。</p>
+    </div>
+  </section>
+
+
+  <section class="sec" id="download" aria-labelledby="dl-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">下載 · v1.3.7</p>
+        <h2 class="h2" id="dl-title">
+          <span class="ln"><i>免費。開源。</i></span>
+          <span class="ln"><i>拿來就能用。</i></span>
+        </h2>
+        <p class="lead lead-left">安裝檔全部來自 GitHub Releases，附 SHA-256 校驗。Linux 使用者可以從原始碼建置。</p>
+      </div>
+
+      <div class="dl-list">
+        <div class="dl-row">
+          <span class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-laptop"/></svg><span>macOS (Apple Silicon)<small>M1 / M2 / M3 / M4 晶片 · ad-hoc 簽章 · 內建 Sparkle EdDSA 更新</small></span></span>
+          <span class="meta">arm64 · DMG · 134 MB</span>
+          <a class="btn btn-sm" href="https://github.com/PZRvm/multi-session-browser/releases/download/v1.3.7/multi-session-browser-1.3.7-mac-arm64.dmg" rel="noopener noreferrer">下載</a>
+        </div>
+        <div class="dl-row">
+          <span class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-laptop"/></svg><span>macOS (Intel)<small>Intel 晶片 Mac · ad-hoc 簽章 · 內建 Sparkle EdDSA 更新</small></span></span>
+          <span class="meta">x64 · DMG · 140 MB</span>
+          <a class="btn btn-sm" href="https://github.com/PZRvm/multi-session-browser/releases/download/v1.3.7/multi-session-browser-1.3.7-mac-x64.dmg" rel="noopener noreferrer">下載</a>
+        </div>
+        <div class="dl-row">
+          <span class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" fill="currentColor" stroke="none"><use href="#i-win"/></svg><span>Windows (64 位元)<small>Windows 10 / 11 x64 · 未簽章 NSIS 安裝檔 · electron-updater 更新</small></span></span>
+          <span class="meta">x64 · NSIS Setup · 120 MB</span>
+          <a class="btn btn-sm" href="https://github.com/PZRvm/multi-session-browser/releases/download/v1.3.7/multi-session-browser-1.3.7-win-x64-setup.exe" rel="noopener noreferrer">下載</a>
+        </div>
+        <div class="dl-row">
+          <span class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-file"/></svg><span>SHA-256 校驗檔案<small>下載後可用於核對安裝檔完整校驗值</small></span></span>
+          <span class="meta">SHA256SUMS.txt · 1.5 KB</span>
+          <a class="btn btn-sm btn-ghosty" href="https://github.com/PZRvm/multi-session-browser/releases/download/v1.3.7/SHA256SUMS.txt" rel="noopener noreferrer">檢視檔案</a>
+        </div>
+      </div>
+
+      <div class="dl-foot">
+        <h3>安裝前值得知道的</h3>
+        <ul class="notes">
+          <li>macOS 安裝檔是 ad-hoc 簽章，未經 Apple 公證。首次開啟時 Gatekeeper 可能要求右鍵選擇「開啟」。應用程式內更新經 Sparkle 以 EdDSA 簽章。</li>
+          <li>Windows 安裝檔目前沒有程式碼簽章，透過 electron-updater 更新。</li>
+          <li>v1.3.7 暫無 Linux 預編譯檔。請使用 22.12 或更高版本的 Node.js 執行 npm run build:linux。</li>
+          <li>每個會話的代理憑證以明文 JSON 儲存在本機的 sessions.json 裡。</li>
+        </ul>
+        <p class="req">
+          <span>macOS 12 及以上（Apple Silicon 與 Intel）</span>
+          <span>Windows 10 / 11，64 位元</span>
+          <span>從原始碼建置：Node.js &gt;= 22.12</span>
+        </p>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="sec" id="faq" aria-labelledby="faq-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">常見問題</p>
+        <h2 class="h2" id="faq-title">FAQ</h2>
+      </div>
+      <div class="faq-list faq-list-home">
+        <details class="faq-item" open>
+          <summary>多會話測試瀏覽器是反偵測或指紋瀏覽器嗎？</summary>
+          <div class="faq-answer">不是。本專案專注於軟體測試與多帳號平行除錯，提供 Cookie、localStorage、IndexedDB、快取與單會話代理隔離，不修改 Canvas、WebGL 或硬體指紋參數。</div>
+        </details>
+        <details class="faq-item">
+          <summary>它和無痕模式、Chrome 多 Profile 有什麼區別？</summary>
+          <div class="faq-answer">無痕視窗之間仍可能共用同一份無痕儲存且關閉即清除；Chrome 多 Profile 需要反覆切換多個獨立視窗。本專案在一個安靜側欄內集中管理所有持久化會話，支援瞬間切換、1–4 窗格分欄與 F12 會話綁定 DevTools。</div>
+        </details>
+        <details class="faq-item">
+          <summary>重新啟動軟體後登入態與開啟的頁面還在嗎？</summary>
+          <div class="faq-answer">在的。每個會話綁定持久化分區 persist:sess-&lt;id&gt;，會話、工作區、分頁與分欄佈局會在重啟後完整恢復。</div>
+        </details>
+        <details class="faq-item">
+          <summary>能給不同會話設定不同的代理 IP 嗎？</summary>
+          <div class="faq-answer">可以。每個會話可單獨設定 HTTP 或 SOCKS5 代理（支援帳號密碼驗證），並內建一鍵出口 IP 探測驗證。</div>
+        </details>
+        <details class="faq-item">
+          <summary>軟體免費嗎？有沒有帳號數量限制？</summary>
+          <div class="faq-answer">完全免費開源（MIT 授權條款），原始碼託管於 GitHub（PZRvm/multi-session-browser），無會話數量限制，無訂閱付費牆。</div>
+        </details>
+        <details class="faq-item">
+          <summary>能不能用來管理電商或賣家多帳號？</summary>
+          <div class="faq-answer">可以——每個帳號獲得完全隔離的 Cookie 與可選的獨立代理，同一視窗並排常駐。邊界：它是會話隔離，不是反偵測；不偽裝指紋，市場是否允許多帳號由平台政策決定。</div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="sec sec-soft" id="comparison" aria-labelledby="comp-title">
+    <div class="wrap">
+      <div class="sec-head sec-head-left">
+        <p class="eyebrow">實證對比</p>
+        <h2 class="h2" id="comp-title">與傳統方案及同類產品的真實對比</h2>
+        <p class="lead lead-left">所有條目均基於真實技術架構與公開文件整理。請留意：本專案不是指紋／防關聯反偵測瀏覽器。</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>方案 / 產品</th><th>多帳號隔離機制</th><th>DevTools 綁定</th><th>指紋偽裝 / 反偵測</th><th>授權與價格</th><th>適用場景</th></tr>
+          </thead>
+          <tbody>
+            <tr class="row-highlight">
+              <td><strong>多會話測試瀏覽器 (PZRvm)</strong></td><td>Chromium persist:sess-&lt;id&gt; 分區 + 1–4 窗格分欄</td><td>F12 與目前會話 1:1 綁定</td><td>無（標準 Chromium 核心）</td><td>完全免費 · MIT 開源</td><td>軟體測試、多角色併發驗證、前端除錯</td>
+            </tr>
+            <tr>
+              <td><strong>普通瀏覽器 / 無痕模式</strong></td><td>分頁間 Cookie 互通；無痕模式關閉即清除</td><td>僅視窗級</td><td>無</td><td>免費（瀏覽器內建）</td><td>單帳號臨時排查</td>
+            </tr>
+            <tr>
+              <td><strong>Chrome 多使用者 Profile</strong></td><td>需開啟多個獨立瀏覽器視窗，切換分散</td><td>需在各視窗分別手動開啟</td><td>無</td><td>免費（瀏覽器內建）</td><td>工作/個人環境長期隔離</td>
+            </tr>
+            <tr>
+              <td><strong>Firefox Multi-Account Containers</strong></td><td>Firefox 分頁級容器隔離 Cookie</td><td>使用 Firefox 標準除錯工具</td><td>無</td><td>免費開源（Mozilla）</td><td>Firefox 日常輕量多帳號切換</td>
+            </tr>
+            <tr>
+              <td><strong>SessionBox (One)</strong></td><td>擴充功能/桌面端容器隔離與代理路由</td><td>依賴宿主瀏覽器除錯工具</td><td>基礎 / 有限</td><td>商業訂閱（免費層受限，付費約 $12–$60+/月）</td><td>偏好擴充形態的輕量商業多開</td>
+            </tr>
+            <tr>
+              <td><strong>GoLogin / Multilogin</strong></td><td>獨立 Profile 配客製核心與雲端同步</td><td>常規除錯 / 自動化 API</td><td>強（Canvas / WebGL / 硬體指紋偽裝）</td><td>商業訂閱（約 $9–$200+/月）</td><td>社群矩陣、爬蟲與防關聯反偵測場景</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="cta" aria-labelledby="cta-title">
+    <div class="cta-inner">
+      <h2 class="h2 giant" id="cta-title">
+        <span class="ln"><i>別再為切換測試帳號</i></span>
+        <span class="ln ln-bleed"><i>反覆清快取了。</i></span>
+      </h2>
+      <p>下載最新版本，或者讀一讀原始碼，在 GitHub 點亮 Star。</p>
+      <div class="hero-cta">
+        <a class="btn btn-white" href="https://github.com/PZRvm/multi-session-browser/releases/latest" target="_blank" rel="noopener noreferrer">取得最新版本</a>
+        <a class="btn-link" href="https://github.com/PZRvm/multi-session-browser" target="_blank" rel="noopener noreferrer">
+          <span>去 GitHub 點亮 Star</span>
+          <svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-ext"/></svg>
+        </a>
+      </div>
+    </div>
+  </section>
+  
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <div class="footer-inner">
+        <span class="footer-brand"><svg class="brand-mark" aria-hidden="true"><use href="#i-logo"/></svg>Multi Session Browser</span>
+        <nav aria-label="Footer">
+        <a href="/multi-session-browser/zh-TW/">概覽</a>
+        <a href="/multi-session-browser/zh-TW/guides/">技術專題</a>
+        <a href="/multi-session-browser/zh-TW/download/">下載安裝 (v1.3.7)</a>
+        <a href="/multi-session-browser/zh-TW/changelog/">更新日誌</a>
+        <a href="https://github.com/PZRvm/multi-session-browser" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a href="https://github.com/PZRvm/multi-session-browser/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>
+        </nav>
+      </div>
+      <p class="footer-note">基於 MIT 許可開源。這不是指紋瀏覽器：帳號隔離是為了測試和除錯。</p>
+      <p class="footer-note footer-note-2">多會話測試瀏覽器 · multi-session-browser · Multi Session Browser</p>
+    </div>
+  </footer>
+    <script src="/multi-session-browser/vendor/gsap.min.js" defer></script>
+  <script src="/multi-session-browser/vendor/ScrollTrigger.min.js" defer></script>
+  <script src="/multi-session-browser/vendor/wren.js" defer></script>
+  <script src="/multi-session-browser/vendor/msbwin.js" defer></script>
+  <script src="/multi-session-browser/app.js" defer></script>
+</body>
+</html>
