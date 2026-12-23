@@ -31,15 +31,21 @@ function parseCsvLines(text: string): BatchImportAccountRow[] {
     const email = parts[1] || ''
     const groupName = parts[2] || ''
     const preferredCountry = parts[3] || 'US'
+    const bankCard = parts[4] || ''
     if (!name && !email) continue
     rows.push({
       name: name || email.split('@')[0],
       email,
       groupName: groupName || undefined,
-      preferredCountry
+      preferredCountry,
+      bankCard: bankCard || undefined
     })
   }
   return rows
+}
+
+function normalizeCardKey(card: string | undefined): string {
+  return (card ?? '').replace(/[\s-]+/g, '').toLowerCase()
 }
 
 export default function WorkbenchSidebar(): React.JSX.Element {
@@ -93,7 +99,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   // 批量导入弹窗状态
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState(
-    'gcp-us-001,account01@gmail.com,主力中转 A 组,US\ngcp-us-002,account02@gmail.com,主力中转 A 组,US\ngcp-jp-003,account03@gmail.com,客户 B 组,JP'
+    'gcp-us-001,account01@gmail.com,主力中转 A 组,US,******6352\ngcp-us-002,account02@gmail.com,主力中转 A 组,US,4532 1234 5678 6352\ngcp-jp-003,account03@gmail.com,客户 B 组,JP,8821'
   )
   const [importDualTabs, setImportDualTabs] = useState(true)
   const [importAutoProxy, setImportAutoProxy] = useState(true)
@@ -103,10 +109,19 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const [groupModalMode, setGroupModalMode] = useState<'create' | 'rename' | null>(null)
   const [groupInput, setGroupInput] = useState('')
 
-  // 备注与关联邮箱编辑弹窗
+  // 备注、关联邮箱与绑定银行卡编辑弹窗
   const [noteTarget, setNoteTarget] = useState<StoredSession | null>(null)
   const [noteInput, setNoteInput] = useState('')
   const [emailInput, setEmailInput] = useState('')
+  const [bankCardInput, setBankCardInput] = useState('')
+
+  const openNoteEditModal = (target: StoredSession): void => {
+    const meta = useCloudDockStore.getState().accountMeta[target.id]
+    setNoteTarget(target)
+    setNoteInput(target.note || '')
+    setEmailInput(meta?.email || '')
+    setBankCardInput(meta?.bankCard || '')
+  }
 
   const anyModalOpen = createOpen || importOpen || groupModalMode !== null || noteTarget !== null
   useEffect(() => {
@@ -123,9 +138,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         setEditingId(target.id)
         setEditingName(target.name)
       } else if (payload.key === 'editNote') {
-        setNoteTarget(target)
-        setNoteInput(target.note || '')
-        setEmailInput(useCloudDockStore.getState().accountMeta[target.id]?.email || '')
+        openNoteEditModal(target)
       } else if (payload.key === 'clone') {
         void cloneSession(target.id, target.workspaceId)
       } else if (payload.key === 'delete') {
@@ -185,6 +198,28 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])
   const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
 
+  const debtCount = useMemo(
+    () =>
+      sessions.reduce((cnt, s) => {
+        const b = billing[s.id]
+        const hasDebt =
+          (b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0) ||
+          (b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0)
+        return cnt + (hasDebt ? 1 : 0)
+      }, 0),
+    [sessions, billing]
+  )
+
+  const cardUsageMap = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const s of sessions) {
+      const key = normalizeCardKey(accountMeta[s.id]?.bankCard)
+      if (!key) continue
+      map.set(key, (map.get(key) ?? 0) + 1)
+    }
+    return map
+  }, [sessions, accountMeta])
+
   const visibleSessions = useMemo(() => {
     const q = search.trim().toLowerCase()
     const base = sessions.filter((s) => {
@@ -208,7 +243,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
       if (statusFilter === 'proxied' && !boundPx && !s.proxy) return false
       if (q) {
         const hay =
-          `${s.name} ${s.note} ${meta?.email ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
+          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -360,7 +395,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           className="cd-input"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="搜索窗口名、邮箱、备注或代理 IP..."
+          placeholder="搜索窗口名、邮箱、备注、银行卡或代理 IP..."
         />
 
         <div className="cd-sb-row">
@@ -406,20 +441,32 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         <div className="cd-chips">
           {(
             [
-              ['all', '全部'],
-              ['debt', '有欠款'],
-              ['live', `运行中 (${lru.liveSessionIds.length})`],
-              ['pinned', '已置顶'],
-              ['proxied', '已配代理']
+              ['all', '全部', '显示当前分组全部账号', false],
+              [
+                'debt',
+                '欠款',
+                debtCount > 0 ? `有欠款账号（当前 ${debtCount} 个）` : '仅看有欠款账号',
+                debtCount > 0
+              ],
+              [
+                'live',
+                `运行${lru.liveSessionIds.length}`,
+                `当前活跃运行中窗口（${lru.liveSessionIds.length} 个）`,
+                false
+              ],
+              ['pinned', '置顶', '仅看已置顶常驻窗口', false],
+              ['proxied', '代理', '仅看已配代理窗口', false]
             ] as const
-          ).map(([key, label]) => (
+          ).map(([key, label, tooltip, showDot]) => (
             <button
               key={key}
               type="button"
               className={`cd-chip ${statusFilter === key ? 'active' : ''}`}
+              title={tooltip}
               onClick={() => setStatusFilter(key)}
             >
-              {label}
+              {showDot && <span className="cd-chip-dot" />}
+              <span>{label}</span>
             </button>
           ))}
         </div>
@@ -796,6 +843,32 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                   <span className={`cd-mini-tag ${isLive ? 'live' : ''}`}>
                     {isLive ? '运行中' : '已休眠'}
                   </span>
+                  {meta?.bankCard && (() => {
+                    const cardKey = normalizeCardKey(meta.bankCard)
+                    const sameCount = cardKey ? (cardUsageMap.get(cardKey) ?? 1) : 1
+                    return (
+                      <>
+                        <span
+                          className="cd-mini-tag card cd-mono"
+                          title={`绑定银行卡：${meta.bankCard}（点击编辑备注与银行卡）`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openNoteEditModal(s)
+                          }}
+                        >
+                          💳 {meta.bankCard}
+                        </span>
+                        {sameCount > 1 && (
+                          <span
+                            className="cd-mini-tag card-shared cd-num"
+                            title={`共有 ${sameCount} 个账号绑定了相同银行卡（注意关联风控）`}
+                          >
+                            同卡×{sameCount}
+                          </span>
+                        )}
+                      </>
+                    )
+                  })()}
                   {wsLabel && <span className="cd-mini-tag">{wsLabel}</span>}
                 </div>
               </div>
@@ -844,7 +917,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ fontSize: 12, color: 'var(--cd-text-muted)' }}>
             每行一个谷歌账号，格式：
-            <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选)</code>
+            <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选),绑定银行卡(可选)</code>
             <br />
             1 个账号 = 1 个独立持久化 Cookie 窗口（内置 GCP Billing 与 AI Studio 双标签）。
           </div>
@@ -888,21 +961,25 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         />
       </Modal>
 
-      {/* 备注与关联邮箱编辑弹窗 */}
+      {/* 备注、关联邮箱与绑定银行卡编辑弹窗 */}
       <Modal
-        title={noteTarget ? `编辑备注与邮箱：${noteTarget.name}` : '编辑备注'}
+        title={noteTarget ? `编辑资料：${noteTarget.name}` : '编辑资料'}
         open={noteTarget !== null}
         onOk={async () => {
           if (!noteTarget) return
           await setSessionNote(noteTarget.id, noteInput.trim())
-          await updateAccountMeta({ sessionId: noteTarget.id, email: emailInput.trim() })
+          await updateAccountMeta({
+            sessionId: noteTarget.id,
+            email: emailInput.trim(),
+            bankCard: bankCardInput.trim()
+          })
           setNoteTarget(null)
-          message.success('备注与关联邮箱已保存并实时同步')
+          message.success('备注、邮箱与绑定银行卡已保存并实时同步')
         }}
         onCancel={() => setNoteTarget(null)}
         okText="保存"
         cancelText="取消"
-        width={440}
+        width={460}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div>
@@ -910,7 +987,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
               窗口备注（优先显示在左侧列表）
             </div>
             <Input.TextArea
-              rows={3}
+              rows={2}
               maxLength={200}
               value={noteInput}
               placeholder="填写客户名、用途说明或自定义备注..."
@@ -926,6 +1003,18 @@ export default function WorkbenchSidebar(): React.JSX.Element {
               value={emailInput}
               placeholder="例如：account@gmail.com（可留空）"
               onChange={(e) => setEmailInput(e.target.value)}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              绑定银行卡（可选 · 界面与 Telegram 通知原样显示不脱敏，本地加密存盘）
+            </div>
+            <Input
+              maxLength={64}
+              value={bankCardInput}
+              className="cd-mono"
+              placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
+              onChange={(e) => setBankCardInput(e.target.value)}
             />
           </div>
         </div>

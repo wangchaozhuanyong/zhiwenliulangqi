@@ -25,7 +25,7 @@ export const sessions: Dictionary['sessions'] = {
     menuAria: '會話操作',
     menu: {
       rename: '重新命名',
-      editNote: '編輯備註',
+      editNote: '編輯備註 / 銀行卡',
       clone: '克隆會話',
       move: '移動到工作區…',
       runVtApi: '執行 VT API',

@@ -1,5 +1,5 @@
 // 右侧停靠式多国地址生成器与常用地址库抽屉
-// - 基于 MIT 开源 @faker-js/faker + 12 国城市/邮编/区号映射
+// - 基于 MIT 开源 @faker-js/faker + 13 国城市/邮编/区号映射
 // - 作为 .cd-body 右侧 flex 面板展开（与 2FA 抽屉互斥）：工作台浏览时自动避让原生 WebContentsView
 // - 支持随机生成（含美国免税州筛选）、常用地址收藏/新增/编辑/置顶/一键复制与填入当前网页
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -15,7 +15,7 @@ import { useCloudDockStore } from '../store'
 
 type DrawerTab = 'generate' | 'saved'
 
-const QUICK_COUNTRY_CODES: AddressCountryCode[] = ['US', 'GB', 'CA', 'JP', 'SG', 'HK']
+const QUICK_COUNTRY_CODES: AddressCountryCode[] = ['US', 'GB', 'CA', 'JP', 'SG', 'HK', 'MY']
 
 function fuzzyMatchText(haystack: string, query: string): boolean {
   const q = query.trim().toLowerCase()
@@ -421,18 +421,22 @@ export default function AddressDrawer(): React.JSX.Element {
     [countries]
   )
 
-  const sessionOptions = useMemo(
-    () =>
-      sessions.map((s) => {
-        const meta = accountMeta[s.id]
-        return {
-          value: s.id,
-          label: s.id === activeSessionId ? `${s.name}（当前窗口）` : s.name,
-          searchText: `${s.name} ${meta?.email ?? ''} ${s.note ?? ''} ${meta?.preferredCountry ?? ''}`
-        }
-      }),
-    [sessions, accountMeta, activeSessionId]
-  )
+  const sessionOptions = useMemo(() => {
+    const ordered = activeSessionId
+      ? [...sessions].sort((a, b) =>
+          a.id === activeSessionId ? -1 : b.id === activeSessionId ? 1 : 0
+        )
+      : sessions
+    return ordered.map((s) => {
+      const meta = accountMeta[s.id]
+      const suffix = s.id === activeSessionId ? '（当前窗口）' : ''
+      return {
+        value: s.id,
+        label: `${s.name}${suffix}`,
+        searchText: `${s.name}${suffix} ${meta?.email ?? ''} ${s.note ?? ''} ${meta?.preferredCountry ?? ''}`
+      }
+    })
+  }, [sessions, accountMeta, activeSessionId])
 
   const filteredSaved = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -1287,7 +1291,9 @@ export default function AddressDrawer(): React.JSX.Element {
 
       {/* 底部栏 */}
       <div className="cd-twofa-foot">
-        <span className="cd-twofa-foot-info">MIT @faker-js/faker · 12 国本地离线生成</span>
+        <span className="cd-twofa-foot-info">
+          MIT @faker-js/faker · {countries.length || 13} 国本地离线生成
+        </span>
         <span className="cd-twofa-foot-info">点击即复制</span>
       </div>
     </aside>

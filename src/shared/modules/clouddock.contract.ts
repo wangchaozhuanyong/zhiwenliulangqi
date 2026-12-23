@@ -5,6 +5,7 @@ import type { VtApiCredentialRecord, VtApiTaskState } from './vt-api.contract'
 import type { VtSaCredentialRecord, VtSaTaskState } from './vt-sa.contract'
 import type { TwoFaLiveItem } from './twofa.contract'
 import type { SavedAddressRecord } from './address.contract'
+import type { TelegramDeliveryLogEntry, TelegramNotifyConfig } from './telegram.contract'
 
 // CloudDock 共享契约层（纯 TypeScript 类型与常量，零运行时依赖，主进程/Preload/渲染层共用）
 
@@ -92,6 +93,8 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
 export interface AccountMeta {
   sessionId: string
   email: string
+  /** 账号绑定的银行卡（支持全卡号、尾号4位或自定义标签，界面与 Telegram 默认原样显示不脱敏；落盘经 safeStorage 加密） */
+  bankCard?: string
   preferredCountry: string
   pinned: boolean
   proxyId: string | null
@@ -173,6 +176,7 @@ export interface BatchImportAccountRow {
   groupName?: string
   preferredCountry?: string
   note?: string
+  bankCard?: string
 }
 
 export interface BatchImportAccountsPayload {
@@ -190,6 +194,7 @@ export interface BatchImportAccountsResult {
 export interface UpdateAccountMetaPayload {
   sessionId: string
   email?: string
+  bankCard?: string
   preferredCountry?: string
   pinned?: boolean
   allowDirectBypass?: boolean
@@ -211,6 +216,8 @@ export interface CloudDockBootstrapSnapshot {
   vtSaRecords?: Record<string, VtSaCredentialRecord[]>
   twoFaItems?: TwoFaLiveItem[]
   savedAddresses?: SavedAddressRecord[]
+  telegramConfig?: TelegramNotifyConfig
+  telegramLogs?: TelegramDeliveryLogEntry[]
 }
 
 export const CLOUDDOCK_CHANNELS = {

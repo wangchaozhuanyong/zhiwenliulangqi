@@ -11,6 +11,7 @@ import {
   DEFAULT_COLLECTOR_CONFIG,
   DEFAULT_EXCHANGE_RATES_SNAPSHOT,
   DEFAULT_QUICK_LINKS,
+  DEFAULT_TELEGRAM_NOTIFY_CONFIG,
   DEFAULT_USD_EXCHANGE_RATES,
   type AccountMeta,
   type BillingHistoryEntry,
@@ -21,6 +22,9 @@ import {
   type ProxyRecord,
   type QuickLinkItem,
   type SavedAddressRecord,
+  type TelegramChatTarget,
+  type TelegramDeliveryLogEntry,
+  type TelegramNotifyConfig,
   type TwoFaRecord,
   type VtApiCredentialRecord,
   type VtSaCredentialRecord
@@ -34,6 +38,18 @@ export interface StoredProxyRecord extends ProxyRecord {
 
 export interface StoredTwoFaRecord extends TwoFaRecord {
   secretEnc: string
+}
+
+export interface TelegramAlertCooldownEntry {
+  lastAlertAt: number
+  lastDebtUsd: number
+}
+
+export interface StoredTelegramConfig
+  extends Omit<TelegramNotifyConfig, 'hasBotToken' | 'botTokenPreview'> {
+  botTokenEnc: string
+  customProxyUrlEnc?: string
+  cooldownState: Record<string, TelegramAlertCooldownEntry>
 }
 
 export interface CloudDockDbSchema {
@@ -53,6 +69,10 @@ export interface CloudDockDbSchema {
   twoFaEntries: StoredTwoFaRecord[]
   /** 常用地址收藏库 */
   savedAddresses: SavedAddressRecord[]
+  /** Telegram 自动通知与群告警配置（Bot Token 经 safeStorage 加密存盘） */
+  telegramConfig: StoredTelegramConfig
+  /** Telegram 最近推送记录（仅留脱敏摘要，最多 50 条） */
+  telegramLogs: TelegramDeliveryLogEntry[]
 }
 
 function normalizeExchangeRates(raw: Partial<ExchangeRatesSnapshot> | undefined): ExchangeRatesSnapshot {
@@ -76,6 +96,202 @@ function normalizeExchangeRates(raw: Partial<ExchangeRatesSnapshot> | undefined)
   }
 }
 
+function createDefaultStoredTelegramConfig(): StoredTelegramConfig {
+  return {
+    enabled: DEFAULT_TELEGRAM_NOTIFY_CONFIG.enabled,
+    botTokenEnc: '',
+    proxyMode: DEFAULT_TELEGRAM_NOTIFY_CONFIG.proxyMode,
+    customProxyUrl: DEFAULT_TELEGRAM_NOTIFY_CONFIG.customProxyUrl,
+    customProxyUrlEnc: '',
+    poolProxyId: DEFAULT_TELEGRAM_NOTIFY_CONFIG.poolProxyId,
+    apiRoot: DEFAULT_TELEGRAM_NOTIFY_CONFIG.apiRoot,
+    targets: [],
+    notifyOnScheduledRun: DEFAULT_TELEGRAM_NOTIFY_CONFIG.notifyOnScheduledRun,
+    notifyOnManualBatchRun: DEFAULT_TELEGRAM_NOTIFY_CONFIG.notifyOnManualBatchRun,
+    notifyDebtOnSingleRead: DEFAULT_TELEGRAM_NOTIFY_CONFIG.notifyDebtOnSingleRead,
+    includeTrialCredits: DEFAULT_TELEGRAM_NOTIFY_CONFIG.includeTrialCredits,
+    gcpDebtAlertEnabled: DEFAULT_TELEGRAM_NOTIFY_CONFIG.gcpDebtAlertEnabled,
+    gcpDebtThresholdUsd: DEFAULT_TELEGRAM_NOTIFY_CONFIG.gcpDebtThresholdUsd,
+    aisDebtAlertEnabled: DEFAULT_TELEGRAM_NOTIFY_CONFIG.aisDebtAlertEnabled,
+    aisDebtThresholdUsd: DEFAULT_TELEGRAM_NOTIFY_CONFIG.aisDebtThresholdUsd,
+    anomalyAlertEnabled: DEFAULT_TELEGRAM_NOTIFY_CONFIG.anomalyAlertEnabled,
+    trialAlertEnabled: DEFAULT_TELEGRAM_NOTIFY_CONFIG.trialAlertEnabled,
+    trialAlertMinUsd: DEFAULT_TELEGRAM_NOTIFY_CONFIG.trialAlertMinUsd,
+    trialAlertMaxDays: DEFAULT_TELEGRAM_NOTIFY_CONFIG.trialAlertMaxDays,
+    alertCooldownMinutes: DEFAULT_TELEGRAM_NOTIFY_CONFIG.alertCooldownMinutes,
+    cooldownState: {}
+  }
+}
+
+function normalizeTelegramTargets(raw: unknown): TelegramChatTarget[] {
+  if (!Array.isArray(raw)) return []
+  const out: TelegramChatTarget[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const t = item as Partial<TelegramChatTarget>
+    const chatId = typeof t.chatId === 'string' ? t.chatId.trim().slice(0, 64) : ''
+    if (!chatId) continue
+    const id =
+      typeof t.id === 'string' && t.id.trim()
+        ? t.id.trim().slice(0, 48)
+        : `tg-${out.length + 1}-${Date.now().toString(36)}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const threadId =
+      typeof t.threadId === 'number' && Number.isInteger(t.threadId) && t.threadId > 0
+        ? t.threadId
+        : null
+    out.push({
+      id,
+      name: typeof t.name === 'string' && t.name.trim() ? t.name.trim().slice(0, 40) : chatId,
+      chatId,
+      threadId,
+      enabled: typeof t.enabled === 'boolean' ? t.enabled : true,
+      receiveSummary: typeof t.receiveSummary === 'boolean' ? t.receiveSummary : true,
+      receiveDebtAlert: typeof t.receiveDebtAlert === 'boolean' ? t.receiveDebtAlert : true,
+      receiveAnomalyAlert:
+        typeof t.receiveAnomalyAlert === 'boolean' ? t.receiveAnomalyAlert : true,
+      cardDisplayMode: t.cardDisplayMode === 'last4' ? 'last4' : 'raw'
+    })
+    if (out.length >= 30) break
+  }
+  return out
+}
+
+export function normalizeStoredTelegramConfig(
+  raw: Partial<StoredTelegramConfig> | undefined
+): StoredTelegramConfig {
+  const base = createDefaultStoredTelegramConfig()
+  if (!raw || typeof raw !== 'object') return base
+  if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled
+  if (typeof raw.botTokenEnc === 'string') base.botTokenEnc = raw.botTokenEnc
+  if (
+    raw.proxyMode === 'system' ||
+    raw.proxyMode === 'custom_proxy' ||
+    raw.proxyMode === 'pool_proxy' ||
+    raw.proxyMode === 'custom_api_root'
+  ) {
+    base.proxyMode = raw.proxyMode
+  }
+  if (typeof raw.customProxyUrlEnc === 'string' && raw.customProxyUrlEnc) {
+    base.customProxyUrl = decryptSecret(raw.customProxyUrlEnc).trim().slice(0, 300)
+    base.customProxyUrlEnc = raw.customProxyUrlEnc
+  } else if (typeof raw.customProxyUrl === 'string') {
+    base.customProxyUrl = raw.customProxyUrl.trim().slice(0, 300)
+  }
+  base.poolProxyId =
+    typeof raw.poolProxyId === 'string' && raw.poolProxyId.trim()
+      ? raw.poolProxyId.trim().slice(0, 64)
+      : 'auto'
+  if (typeof raw.apiRoot === 'string') {
+    base.apiRoot = raw.apiRoot.trim().replace(/\/+$/, '').slice(0, 300)
+  }
+  base.targets = normalizeTelegramTargets(raw.targets)
+  if (typeof raw.notifyOnScheduledRun === 'boolean') {
+    base.notifyOnScheduledRun = raw.notifyOnScheduledRun
+  }
+  if (typeof raw.notifyOnManualBatchRun === 'boolean') {
+    base.notifyOnManualBatchRun = raw.notifyOnManualBatchRun
+  }
+  if (typeof raw.notifyDebtOnSingleRead === 'boolean') {
+    base.notifyDebtOnSingleRead = raw.notifyDebtOnSingleRead
+  }
+  if (typeof raw.includeTrialCredits === 'boolean') {
+    base.includeTrialCredits = raw.includeTrialCredits
+  }
+  if (typeof raw.gcpDebtAlertEnabled === 'boolean') {
+    base.gcpDebtAlertEnabled = raw.gcpDebtAlertEnabled
+  }
+  if (typeof raw.gcpDebtThresholdUsd === 'number' && Number.isFinite(raw.gcpDebtThresholdUsd)) {
+    base.gcpDebtThresholdUsd = Math.max(0, Math.min(1_000_000, Math.round(raw.gcpDebtThresholdUsd * 100) / 100))
+  }
+  if (typeof raw.aisDebtAlertEnabled === 'boolean') {
+    base.aisDebtAlertEnabled = raw.aisDebtAlertEnabled
+  }
+  if (typeof raw.aisDebtThresholdUsd === 'number' && Number.isFinite(raw.aisDebtThresholdUsd)) {
+    base.aisDebtThresholdUsd = Math.max(0, Math.min(1_000_000, Math.round(raw.aisDebtThresholdUsd * 100) / 100))
+  }
+  if (typeof raw.anomalyAlertEnabled === 'boolean') {
+    base.anomalyAlertEnabled = raw.anomalyAlertEnabled
+  }
+  if (typeof raw.trialAlertEnabled === 'boolean') {
+    base.trialAlertEnabled = raw.trialAlertEnabled
+  }
+  if (typeof raw.trialAlertMinUsd === 'number' && Number.isFinite(raw.trialAlertMinUsd)) {
+    base.trialAlertMinUsd = Math.max(0, Math.min(100_000, Math.round(raw.trialAlertMinUsd * 100) / 100))
+  }
+  if (typeof raw.trialAlertMaxDays === 'number' && Number.isFinite(raw.trialAlertMaxDays)) {
+    base.trialAlertMaxDays = Math.max(0, Math.min(365, Math.round(raw.trialAlertMaxDays)))
+  }
+  if (typeof raw.alertCooldownMinutes === 'number' && Number.isFinite(raw.alertCooldownMinutes)) {
+    base.alertCooldownMinutes = Math.max(0, Math.min(10_080, Math.round(raw.alertCooldownMinutes)))
+  }
+  if (raw.cooldownState && typeof raw.cooldownState === 'object' && !Array.isArray(raw.cooldownState)) {
+    const cleanMap: Record<string, TelegramAlertCooldownEntry> = {}
+    for (const [k, v] of Object.entries(raw.cooldownState)) {
+      if (!v || typeof v !== 'object') continue
+      const lastAlertAt = Number((v as TelegramAlertCooldownEntry).lastAlertAt)
+      const lastDebtUsd = Number((v as TelegramAlertCooldownEntry).lastDebtUsd)
+      if (Number.isFinite(lastAlertAt) && Number.isFinite(lastDebtUsd)) {
+        cleanMap[k] = { lastAlertAt, lastDebtUsd }
+      }
+    }
+    base.cooldownState = cleanMap
+  }
+  return base
+}
+
+type StoredDiskAccountMeta = AccountMeta & { bankCardEnc?: string }
+
+function decryptAccountMetaMap(raw: unknown): Record<string, AccountMeta> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, AccountMeta> = {}
+  for (const [sid, value] of Object.entries(raw as Record<string, StoredDiskAccountMeta>)) {
+    if (!value || typeof value !== 'object') continue
+    const copy: StoredDiskAccountMeta = { ...value }
+    if (typeof copy.bankCardEnc === 'string' && copy.bankCardEnc) {
+      copy.bankCard = decryptSecret(copy.bankCardEnc).trim().slice(0, 64)
+    } else if (typeof copy.bankCard === 'string') {
+      copy.bankCard = copy.bankCard.trim().slice(0, 64)
+    }
+    delete copy.bankCardEnc
+    out[sid] = copy
+  }
+  return out
+}
+
+/** 落盘前对账号银行卡与 Telegram 自定义代理（可能含账密）做 safeStorage 加密，不把明文敏感字段写进磁盘 JSON */
+export function serializeDbForDisk(db: CloudDockDbSchema): Record<string, unknown> {
+  const diskAccountMeta: Record<string, Record<string, unknown>> = {}
+  for (const [sid, meta] of Object.entries(db.accountMeta)) {
+    const rec: Record<string, unknown> = { ...meta }
+    const rawCard = typeof meta.bankCard === 'string' ? meta.bankCard.trim().slice(0, 64) : ''
+    delete rec.bankCard
+    if (rawCard) {
+      rec.bankCardEnc = encryptSecret(rawCard)
+    } else {
+      delete rec.bankCardEnc
+    }
+    diskAccountMeta[sid] = rec
+  }
+
+  const tgDisk: Record<string, unknown> = { ...db.telegramConfig }
+  const rawProxyUrl = db.telegramConfig.customProxyUrl?.trim() || ''
+  delete tgDisk.customProxyUrl
+  if (rawProxyUrl) {
+    tgDisk.customProxyUrlEnc = encryptSecret(rawProxyUrl)
+  } else {
+    delete tgDisk.customProxyUrlEnc
+  }
+
+  return {
+    ...db,
+    accountMeta: diskAccountMeta,
+    telegramConfig: tgDisk
+  }
+}
+
 function createEmptyDb(): CloudDockDbSchema {
   return {
     version: CLOUDDOCK_DB_VERSION,
@@ -89,7 +305,9 @@ function createEmptyDb(): CloudDockDbSchema {
     vtApiRecords: {},
     vtSaRecords: {},
     twoFaEntries: [],
-    savedAddresses: []
+    savedAddresses: [],
+    telegramConfig: createDefaultStoredTelegramConfig(),
+    telegramLogs: []
   }
 }
 
@@ -106,14 +324,14 @@ async function tightenFilePermission(filePath: string): Promise<void> {
   await chmod(filePath, 0o600).catch(() => undefined)
 }
 
-function parseRawDbContent(content: string): CloudDockDbSchema | null {
+export function parseRawDbContent(content: string): CloudDockDbSchema | null {
   const parsed = JSON.parse(content) as unknown
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const rec = parsed as Partial<CloudDockDbSchema>
   return {
     version: typeof rec.version === 'number' ? rec.version : CLOUDDOCK_DB_VERSION,
     settings: normalizeSettings(rec.settings),
-    accountMeta: rec.accountMeta && typeof rec.accountMeta === 'object' ? rec.accountMeta : {},
+    accountMeta: decryptAccountMetaMap(rec.accountMeta),
     proxies: Array.isArray(rec.proxies) ? rec.proxies : [],
     billingLatest:
       rec.billingLatest && typeof rec.billingLatest === 'object' ? rec.billingLatest : {},
@@ -136,6 +354,10 @@ function parseRawDbContent(content: string): CloudDockDbSchema | null {
     twoFaEntries: Array.isArray(rec.twoFaEntries) ? (rec.twoFaEntries as StoredTwoFaRecord[]) : [],
     savedAddresses: Array.isArray(rec.savedAddresses)
       ? (rec.savedAddresses as SavedAddressRecord[])
+      : [],
+    telegramConfig: normalizeStoredTelegramConfig(rec.telegramConfig),
+    telegramLogs: Array.isArray(rec.telegramLogs)
+      ? (rec.telegramLogs as TelegramDeliveryLogEntry[]).slice(0, 50)
       : []
   }
 }
@@ -314,6 +536,8 @@ export function createCloudDockStorage(): CloudDockStorage {
       result = await fn(db)
       db.settings = normalizeSettings(db.settings)
       db.exchangeRates = normalizeExchangeRates(db.exchangeRates)
+      db.telegramConfig = normalizeStoredTelegramConfig(db.telegramConfig)
+      db.telegramLogs = Array.isArray(db.telegramLogs) ? db.telegramLogs.slice(0, 50) : []
       db.version = CLOUDDOCK_DB_VERSION
       const dbPath = getDbPath()
       const backupPath = getBackupPath()
@@ -321,7 +545,7 @@ export function createCloudDockStorage(): CloudDockStorage {
       await copyFile(dbPath, backupPath)
         .then(() => tightenFilePermission(backupPath))
         .catch(() => undefined)
-      await atomicWriteJson(dbPath, db, 0o600)
+      await atomicWriteJson(dbPath, serializeDbForDisk(db), 0o600)
       await tightenFilePermission(dbPath)
     })
     writeChain = next.then(

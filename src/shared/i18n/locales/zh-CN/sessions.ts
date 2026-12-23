@@ -24,7 +24,7 @@ export const sessions = {
     menuAria: '会话操作',
     menu: {
       rename: '重命名',
-      editNote: '编辑备注',
+      editNote: '编辑备注 / 银行卡',
       clone: '克隆会话',
       move: '移动到工作区…',
       runVtApi: '执行 VT API',

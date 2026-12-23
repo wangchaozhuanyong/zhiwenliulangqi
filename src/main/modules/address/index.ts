@@ -1,5 +1,5 @@
 // 模块 8：多国地址/测试资料生成器与常用地址库引擎
-// 基于 MIT 开源 @faker-js/faker + 12 国真实城市/州省/邮编/区号映射；
+// 基于 MIT 开源 @faker-js/faker + 13 国真实城市/州省/邮编/区号映射；
 // 测试卡区块仅提供公开文档标准的沙盒测试卡号（仅用于前端/沙盒表单校验，非真实银行卡）。
 
 import { BrowserWindow, clipboard, ipcMain, type WebContents } from 'electron'
@@ -378,6 +378,113 @@ const COUNTRY_CONFIGS: InternalCountryConfig[] = [
     ]
   },
   {
+    code: 'MY',
+    nameZh: '马来西亚',
+    nameEn: 'Malaysia',
+    flag: '🇲🇾',
+    dialCode: '+60',
+    faker: fakerEN,
+    cities: [
+      {
+        id: 'my-kuala-lumpur',
+        city: 'Kuala Lumpur',
+        cityZh: '吉隆坡',
+        state: 'Kuala Lumpur',
+        stateCode: 'KL',
+        streets: [
+          'Jalan Bukit Bintang',
+          'Jalan Ampang',
+          'Jalan Sultan Ismail',
+          'Jalan Raja Chulan',
+          'Jalan Tun Razak',
+          'Jalan Imbi'
+        ],
+        postcodes: ['50088', '50200', '50250', '50450', '50470', '55100'],
+        areaCodes: ['3', '12', '16', '17', '19']
+      },
+      {
+        id: 'my-petaling-jaya',
+        city: 'Petaling Jaya',
+        cityZh: '八打灵再也',
+        state: 'Selangor',
+        stateCode: 'SGR',
+        streets: [
+          'Jalan Universiti',
+          'Jalan Utara',
+          'Jalan SS 2/55',
+          'Persiaran Bandar Utama',
+          'Jalan Damansara'
+        ],
+        postcodes: ['46200', '47301', '47400', '47800', '47810'],
+        areaCodes: ['3', '12', '16', '17', '19']
+      },
+      {
+        id: 'my-george-town',
+        city: 'George Town',
+        cityZh: '槟城·乔治市',
+        state: 'Penang',
+        stateCode: 'PNG',
+        streets: [
+          'Jalan Penang',
+          'Jalan Macalister',
+          'Jalan Burma',
+          'Lebuh Pantai',
+          'Persiaran Gurney'
+        ],
+        postcodes: ['10000', '10200', '10250', '10300', '10400'],
+        areaCodes: ['4', '12', '16', '17']
+      },
+      {
+        id: 'my-johor-bahru',
+        city: 'Johor Bahru',
+        cityZh: '新山',
+        state: 'Johor',
+        stateCode: 'JHR',
+        streets: [
+          'Jalan Wong Ah Fook',
+          'Jalan Tun Abdul Razak',
+          'Jalan Tebrau',
+          'Jalan Ibrahim',
+          'Jalan Skudai'
+        ],
+        postcodes: ['80000', '80100', '80200', '80250', '80300'],
+        areaCodes: ['7', '12', '16', '19']
+      },
+      {
+        id: 'my-kota-kinabalu',
+        city: 'Kota Kinabalu',
+        cityZh: '亚庇',
+        state: 'Sabah',
+        stateCode: 'SBH',
+        streets: [
+          'Jalan Gaya',
+          'Jalan Tun Fuad Stephens',
+          'Jalan Lintas',
+          'Jalan Tuaran',
+          'Jalan Coastal'
+        ],
+        postcodes: ['88000', '88100', '88200', '88300', '88400'],
+        areaCodes: ['88', '13', '16', '19']
+      },
+      {
+        id: 'my-kuching',
+        city: 'Kuching',
+        cityZh: '古晋',
+        state: 'Sarawak',
+        stateCode: 'SWK',
+        streets: [
+          'Jalan Padungan',
+          'Jalan Tunku Abdul Rahman',
+          'Jalan Tun Jugah',
+          'Jalan Song',
+          'Jalan Green'
+        ],
+        postcodes: ['93000', '93100', '93200', '93300', '93350'],
+        areaCodes: ['82', '13', '16', '19']
+      }
+    ]
+  },
+  {
     code: 'HK',
     nameZh: '中国香港',
     nameEn: 'Hong Kong',
@@ -567,6 +674,14 @@ function buildPhone(country: InternalCountryConfig, city: InternalCityPreset): s
       return `+81 ${area}-${randomDigits(4)}-${randomDigits(4)}`
     case 'SG':
       return `+65 ${area}${randomDigits(3)} ${randomDigits(4)}`
+    case 'MY':
+      if (area === '3') {
+        return `+60 3-${randomInt(2000, 9999)} ${randomDigits(4)}`
+      }
+      if (area.startsWith('8')) {
+        return `+60 ${area}-${randomInt(200, 999)} ${randomDigits(3)}`
+      }
+      return `+60 ${area}-${randomInt(200, 999)} ${randomDigits(4)}`
     case 'HK':
       return `+852 ${area}${randomDigits(3)} ${randomDigits(4)}`
     case 'TW':
@@ -892,7 +1007,18 @@ export function createAddressModule(deps: {
       return { ok: true, inserted: false }
     }
     try {
+      const targetWin = BrowserWindow.fromWebContents(wc)
+      const mainWin = deps.getMainWindow()
+      const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
+      if (isPopupWin && targetWin) {
+        if (targetWin.isMinimized()) targetWin.restore()
+        targetWin.focus()
+      }
       wc.focus()
+      if (isPopupWin) {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        if (wc.isDestroyed()) return { ok: true, inserted: false }
+      }
       await wc.insertText(clean)
       return { ok: true, inserted: true }
     } catch {

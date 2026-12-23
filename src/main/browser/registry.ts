@@ -1150,6 +1150,10 @@ export function createSessionBrowserRegistry(deps: {
     return scopedManager(windowId)?.getActiveWebContents(windowId) ?? null
   }
 
+  function getPreferredFillWebContents(windowId: string = WINDOW_ID_MAIN): WebContents | null {
+    return scopedManager(windowId)?.getPreferredFillWebContents(windowId) ?? null
+  }
+
   function getTabWebContents(tabId: string, windowId: string = WINDOW_ID_MAIN): WebContents | null {
     return scopedManager(windowId)?.getTabWebContents(tabId, windowId) ?? null
   }
@@ -1630,6 +1634,7 @@ export function createSessionBrowserRegistry(deps: {
     toggleDevTools,
     closeDevTools,
     getActiveWebContents,
+    getPreferredFillWebContents,
     getTabWebContents,
     getSessionTabWebContents,
     findWindowIdByWebContents,

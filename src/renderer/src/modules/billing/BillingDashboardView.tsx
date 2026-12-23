@@ -1,6 +1,6 @@
 // Phase 4 双平台多币种财务对账大盘：支持全球 24 币种（含马币 RM/MYR）原币忠实记录 + 实时/自定义汇率折算统一 USD 汇总、分页检索、手工校准与双轨 CSV 导出
 import { useMemo, useState } from 'react'
-import { App as AntdApp, InputNumber, Modal, Select } from 'antd'
+import { App as AntdApp, Input, InputNumber, Modal, Select } from 'antd'
 import {
   SUPPORTED_CURRENCIES,
   convertToUsd,
@@ -37,6 +37,7 @@ export default function BillingDashboardView(): React.JSX.Element {
   const collectorConfig = useCloudDockStore((s) => s.collectorConfig)
   const collectorState = useCloudDockStore((s) => s.collectorState)
   const manualUpsertBilling = useCloudDockStore((s) => s.manualUpsertBilling)
+  const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
   const exportBillingCsv = useCloudDockStore((s) => s.exportBillingCsv)
   const refreshExchangeRates = useCloudDockStore((s) => s.refreshExchangeRates)
@@ -65,6 +66,7 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [gcpTrialInput, setGcpTrialInput] = useState<number | null>(null)
   const [gcpTrialDaysInput, setGcpTrialDaysInput] = useState<number | null>(null)
   const [aisRawInput, setAisRawInput] = useState<number | null>(null)
+  const [bankCardInput, setBankCardInput] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
 
   // 汇率管理弹窗
@@ -177,7 +179,7 @@ export default function BillingDashboardView(): React.JSX.Element {
       if (statusFilter === 'uncollected' && hasAnyData) return false
 
       if (q) {
-        const hay = `${s.name} ${meta?.email ?? ''} ${s.note} ${gCur} ${aCur} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
+        const hay = `${s.name} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${s.note} ${gCur} ${aCur} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -201,6 +203,7 @@ export default function BillingDashboardView(): React.JSX.Element {
 
   const openEditModal = (s: StoredSession): void => {
     const b = billing[s.id]
+    const meta = accountMeta[s.id]
     setEditTarget(s)
     setGcpCurrencyInput(resolveGcpCurrency(b))
     setAisCurrencyInput(resolveAisCurrency(b))
@@ -208,6 +211,7 @@ export default function BillingDashboardView(): React.JSX.Element {
     setGcpTrialInput(b?.gcpTrialRemaining ?? null)
     setGcpTrialDaysInput(b?.gcpTrialDaysLeft ?? null)
     setAisRawInput(b?.aisRawAmount ?? null)
+    setBankCardInput(meta?.bankCard ?? '')
   }
 
   const handleSaveEdit = async (): Promise<void> => {
@@ -223,7 +227,11 @@ export default function BillingDashboardView(): React.JSX.Element {
         gcpTrialDaysLeft: gcpTrialDaysInput,
         aisRawAmount: aisRawInput
       })
-      message.success(`已更新「${editTarget.name}」双平台多币种账单并自动折算 USD`)
+      const currentCard = accountMeta[editTarget.id]?.bankCard ?? ''
+      if (bankCardInput.trim() !== currentCard) {
+        await updateAccountMeta({ sessionId: editTarget.id, bankCard: bankCardInput.trim() })
+      }
+      message.success(`已更新「${editTarget.name}」账单与绑定银行卡并自动折算 USD`)
       setEditTarget(null)
     } finally {
       setSavingEdit(false)
@@ -702,10 +710,10 @@ export default function BillingDashboardView(): React.JSX.Element {
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <input
               className="cd-input"
-              style={{ width: 210 }}
+              style={{ width: 220 }}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索账号名、邮箱、币种或分组..."
+              placeholder="搜索账号名、邮箱、银行卡、币种或分组..."
             />
             <select
               className="cd-select"
@@ -757,6 +765,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             <thead>
               <tr>
                 <th>谷歌账号 / 分组</th>
+                <th>绑定银行卡</th>
                 <th>GCP 原始显示</th>
                 <th>GCP 原币余额 (≈USD)</th>
                 <th>赠金剩余 (原币)</th>
@@ -769,7 +778,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             <tbody>
               {pagedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', padding: 32, color: 'var(--cd-text-faint)' }}>
+                  <td colSpan={9} style={{ textAlign: 'center', padding: 32, color: 'var(--cd-text-faint)' }}>
                     没有匹配的账号账单记录
                   </td>
                 </tr>
@@ -846,6 +855,28 @@ export default function BillingDashboardView(): React.JSX.Element {
                         ) : null}
                       </td>
 
+                      <td className="cd-mono">
+                        {meta?.bankCard ? (
+                          <span
+                            className="cd-mini-tag card cd-mono"
+                            style={{ fontSize: 11, padding: '2px 7px', maxWidth: 180 }}
+                            title={`绑定银行卡：${meta.bankCard}（点击修改）`}
+                            onClick={() => openEditModal(s)}
+                          >
+                            💳 {meta.bankCard}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="cd-btn"
+                            style={{ height: 22, fontSize: 10.5, padding: '0 7px', color: 'var(--cd-text-faint)' }}
+                            onClick={() => openEditModal(s)}
+                          >
+                            + 填卡号
+                          </button>
+                        )}
+                      </td>
+
                       <td className="cd-mono" style={{ color: 'var(--cd-text-sec)' }}>
                         <div>{b?.gcpRawText ?? '—'}</div>
                         {b?.gcpRawText && gCur !== 'USD' && (
@@ -898,6 +929,28 @@ export default function BillingDashboardView(): React.JSX.Element {
                           </div>
                         ) : (
                           <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
+                        )}
+                      </td>
+
+                      <td className="cd-mono">
+                        {meta?.bankCard ? (
+                          <span
+                            className="cd-mini-tag card cd-mono"
+                            style={{ fontSize: 11, padding: '2px 7px', maxWidth: 180 }}
+                            title={`绑定银行卡：${meta.bankCard}（点击修改）`}
+                            onClick={() => openEditModal(s)}
+                          >
+                            💳 {meta.bankCard}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="cd-btn"
+                            style={{ height: 22, fontSize: 10.5, padding: '0 7px', color: 'var(--cd-text-faint)' }}
+                            onClick={() => openEditModal(s)}
+                          >
+                            + 填卡号
+                          </button>
                         )}
                       </td>
 
@@ -1014,6 +1067,19 @@ export default function BillingDashboardView(): React.JSX.Element {
         width={560}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="cd-card" style={{ padding: 12 }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>
+              绑定银行卡（原样显示不脱敏，用于大盘核对与 Telegram 通知）
+            </div>
+            <Input
+              maxLength={64}
+              value={bankCardInput}
+              className="cd-mono"
+              placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
+              onChange={(e) => setBankCardInput(e.target.value)}
+            />
+          </div>
+
           <div className="cd-card" style={{ padding: 12 }}>
             <div
               style={{

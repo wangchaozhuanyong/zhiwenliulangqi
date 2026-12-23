@@ -33,6 +33,7 @@ import type { ProxyPoolModule } from '../proxy-pool'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
 import type { BillingLedgerModule } from '../billing'
+import type { TelegramNotifyModule } from '../telegram'
 import { aiStudioBillingProvider, gcpVtBillingProvider } from './providers'
 import {
   extractCreditsFromWebContents,
@@ -258,6 +259,7 @@ export function createCollectorModule(deps: {
   proxyBridge: ProxyBridgeService
   antiLeak: AntiLeakModule
   billing: BillingLedgerModule
+  telegram?: TelegramNotifyModule
   getMainWindow: () => BrowserWindow | null
 }): CollectorModule {
   let state: CollectorRunState = {
@@ -386,7 +388,7 @@ export function createCollectorModule(deps: {
       // 先清空下次时间，待本轮结束后按墙钟精准顺延下一个周期
       state.nextScheduledAt = null
       broadcastState()
-      void startNow()
+      void startNow(undefined, 'scheduled')
     }
   }
 
@@ -933,7 +935,11 @@ export function createCollectorModule(deps: {
     }
   }
 
-  async function notifyRoundSummary(cfg: CollectorConfig): Promise<void> {
+  async function notifyRoundSummary(
+    cfg: CollectorConfig,
+    trigger: 'scheduled' | 'manual_batch',
+    targetSessionIds?: string[]
+  ): Promise<void> {
     const db = deps.storage.getCached()
     const rates = db.exchangeRates?.rates
     const alerts: string[] = []
@@ -997,9 +1003,42 @@ export function createCollectorModule(deps: {
         appendLog('warn', `Webhook 告警推送失败：${res.error || '未知错误'}`)
       }
     }
+
+    if (deps.telegram) {
+      try {
+        const tgRes = await deps.telegram.notifyCollectionCompleted({
+          trigger,
+          totalCount: state.totalCount,
+          okCount: state.okCount,
+          needLoginCount: state.needLoginCount,
+          skippedProxyCount: state.skippedProxyCount,
+          failedCount: state.failedCount,
+          flaggedAccounts: [...state.flaggedAccounts],
+          targetSessionIds
+        })
+        const sentParts: string[] = []
+        if (tgRes.summarySent > 0) sentParts.push(`汇总×${tgRes.summarySent}`)
+        if (tgRes.debtAlertSent > 0) sentParts.push(`欠费预警×${tgRes.debtAlertSent}`)
+        if (tgRes.anomalySent > 0) sentParts.push(`异常提醒×${tgRes.anomalySent}`)
+        if (sentParts.length > 0) {
+          appendLog('ok', `[Telegram] 已推送 ${sentParts.join(' · ')}`)
+        }
+        if (tgRes.errors.length > 0) {
+          appendLog('warn', `[Telegram] 部分推送失败：${tgRes.errors.join('；')}`)
+        }
+      } catch (error) {
+        appendLog(
+          'warn',
+          `[Telegram] 推送异常：${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+    }
   }
 
-  async function startNow(payload?: CollectorStartPayload): Promise<CollectorRunState> {
+  async function startNow(
+    payload?: CollectorStartPayload,
+    trigger: 'scheduled' | 'manual_batch' = 'manual_batch'
+  ): Promise<CollectorRunState> {
     if (state.running) return getState()
     const db = await deps.storage.load()
     const cfg = normalizeCollectorConfig(db.collectorConfig)
@@ -1111,7 +1150,11 @@ export function createCollectorModule(deps: {
               lastCompletedRunAt: completedAt
             })
           })
-          await notifyRoundSummary(cfg)
+          await notifyRoundSummary(
+            cfg,
+            trigger,
+            targets.map((t) => t.id)
+          )
         }
         rescheduleTimer()
       }
@@ -1260,6 +1303,7 @@ export function createCollectorModule(deps: {
           }
           const summaryText = `「${accountName}」已直接复用前台账单页读取：${parts.join(' · ') || '已更新账单记录'}`
           appendLog('ok', `[前台复用直读] ${summaryText}`, { sessionId, accountName })
+          void deps.telegram?.notifySingleReadResult(sessionId).catch(() => undefined)
           return {
             ok: true,
             sessionId,
@@ -1464,6 +1508,7 @@ export function createCollectorModule(deps: {
 
           const summaryText = `「${accountName}」读账单完成：${parts.join(' · ') || '已更新账单记录'}`
           appendLog('ok', `[单号直读成功] ${summaryText}`, { sessionId, accountName })
+          void deps.telegram?.notifySingleReadResult(sessionId).catch(() => undefined)
           return {
             ok: true,
             sessionId,

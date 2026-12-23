@@ -4,6 +4,7 @@ import {
   DEFAULT_CLOUDDOCK_SETTINGS,
   DEFAULT_COLLECTOR_CONFIG,
   DEFAULT_EXCHANGE_RATES_SNAPSHOT,
+  DEFAULT_TELEGRAM_NOTIFY_CONFIG,
   type AccountMeta,
   type AddressCountryOption,
   type AddressProfileData,
@@ -51,6 +52,14 @@ import {
   type SavedAddressRecord,
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
+  type TelegramConnectionOverride,
+  type TelegramDeliveryLogEntry,
+  type TelegramDiscoverChatsResult,
+  type TelegramNotifyConfig,
+  type TelegramTestBotResult,
+  type TelegramTestSendPayload,
+  type TelegramTestSendResult,
+  type TelegramUpdateConfigPayload,
   type TwoFaActionResult,
   type TwoFaLiveItem,
   type UpdateAccountMetaPayload,
@@ -97,6 +106,8 @@ interface CloudDockState {
   vtSaRecords: Record<string, VtSaCredentialRecord[]>
   twoFaItems: TwoFaLiveItem[]
   savedAddresses: SavedAddressRecord[]
+  telegramConfig: TelegramNotifyConfig
+  telegramLogs: TelegramDeliveryLogEntry[]
   init: () => Promise<void>
   setActiveView: (view: CloudDockViewId) => void
   setOverlayModalOpen: (open: boolean, source?: string) => void
@@ -181,6 +192,14 @@ interface CloudDockState {
   updateSavedAddress: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
   deleteSavedAddress: (id: string) => Promise<SavedAddressActionResult>
   fillAddressText: (text: string) => Promise<FillAddressFieldResult>
+  // Phase 9 Telegram Auto Notifications & Group Alerts
+  updateTelegramConfig: (payload: TelegramUpdateConfigPayload) => Promise<TelegramNotifyConfig>
+  clearTelegramLogs: () => Promise<TelegramDeliveryLogEntry[]>
+  testTelegramBot: (override?: TelegramConnectionOverride) => Promise<TelegramTestBotResult>
+  discoverTelegramChats: (
+    override?: TelegramConnectionOverride
+  ) => Promise<TelegramDiscoverChatsResult>
+  sendTelegramTest: (payload?: TelegramTestSendPayload) => Promise<TelegramTestSendResult>
 }
 
 let inited = false
@@ -198,6 +217,8 @@ let unsubVtSaState: (() => void) | null = null
 let unsubVtSaRecords: (() => void) | null = null
 let unsubTwoFa: (() => void) | null = null
 let unsubSavedAddresses: (() => void) | null = null
+let unsubTelegramConfig: (() => void) | null = null
+let unsubTelegramLogs: (() => void) | null = null
 
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
@@ -225,6 +246,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   vtSaRecords: {},
   twoFaItems: [],
   savedAddresses: [],
+  telegramConfig: { ...DEFAULT_TELEGRAM_NOTIFY_CONFIG, targets: [] },
+  telegramLogs: [],
   collectorState: {
     running: false,
     startedAt: null,
@@ -288,6 +311,12 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubSavedAddresses = window.api.cloudDock.address.onSavedChanged((savedAddresses) => {
         set({ savedAddresses })
       })
+      unsubTelegramConfig = window.api.cloudDock.telegram.onConfigChanged((telegramConfig) => {
+        set({ telegramConfig })
+      })
+      unsubTelegramLogs = window.api.cloudDock.telegram.onLogsChanged((telegramLogs) => {
+        set({ telegramLogs })
+      })
       const boot = await window.api.cloudDock.bootstrap()
       set({
         initialized: true,
@@ -304,7 +333,9 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
         vtSaState: boot.vtSaState ?? null,
         vtSaRecords: boot.vtSaRecords ?? {},
         twoFaItems: boot.twoFaItems ?? [],
-        savedAddresses: boot.savedAddresses ?? []
+        savedAddresses: boot.savedAddresses ?? [],
+        telegramConfig: boot.telegramConfig ?? { ...DEFAULT_TELEGRAM_NOTIFY_CONFIG, targets: [] },
+        telegramLogs: boot.telegramLogs ?? []
       })
     } catch (error) {
       inited = false
@@ -322,6 +353,8 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubVtSaRecords?.()
       unsubTwoFa?.()
       unsubSavedAddresses?.()
+      unsubTelegramConfig?.()
+      unsubTelegramLogs?.()
       console.error('[clouddock] 初始化失败:', error)
     }
   },
@@ -700,6 +733,30 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   fillAddressText: async (text) => {
     return window.api.cloudDock.address.fillText(text)
+  },
+
+  updateTelegramConfig: async (payload) => {
+    const telegramConfig = await window.api.cloudDock.telegram.updateConfig(payload)
+    set({ telegramConfig })
+    return telegramConfig
+  },
+
+  clearTelegramLogs: async () => {
+    const telegramLogs = await window.api.cloudDock.telegram.clearLogs()
+    set({ telegramLogs })
+    return telegramLogs
+  },
+
+  testTelegramBot: async (override) => {
+    return window.api.cloudDock.telegram.testBot(override)
+  },
+
+  discoverTelegramChats: async (override) => {
+    return window.api.cloudDock.telegram.discoverChats(override)
+  },
+
+  sendTelegramTest: async (payload) => {
+    return window.api.cloudDock.telegram.sendTest(payload)
   }
 }))
 
@@ -719,6 +776,8 @@ if (import.meta.hot) {
     unsubVtSaRecords?.()
     unsubTwoFa?.()
     unsubSavedAddresses?.()
+    unsubTelegramConfig?.()
+    unsubTelegramLogs?.()
     inited = false
   })
 }

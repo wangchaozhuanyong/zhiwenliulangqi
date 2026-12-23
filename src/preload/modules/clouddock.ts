@@ -6,6 +6,7 @@ import {
   CLOUDDOCK_CHANNELS,
   COLLECTOR_CHANNELS,
   PROXY_POOL_CHANNELS,
+  TELEGRAM_CHANNELS,
   TWO_FA_CHANNELS,
   VT_API_CHANNELS,
   VT_SA_CHANNELS,
@@ -57,6 +58,14 @@ import {
   type SavedAddressRecord,
   type SessionEnvProfile,
   type SyncExternalCookiesResult,
+  type TelegramConnectionOverride,
+  type TelegramDeliveryLogEntry,
+  type TelegramDiscoverChatsResult,
+  type TelegramNotifyConfig,
+  type TelegramTestBotResult,
+  type TelegramTestSendPayload,
+  type TelegramTestSendResult,
+  type TelegramUpdateConfigPayload,
   type TwoFaActionResult,
   type TwoFaLiveItem,
   type UpdateAccountMetaPayload,
@@ -208,6 +217,17 @@ export interface CloudDockPreloadApi {
     deleteSaved: (id: string) => Promise<SavedAddressActionResult>
     fillText: (text: string) => Promise<FillAddressFieldResult>
     onSavedChanged: (callback: (items: SavedAddressRecord[]) => void) => () => void
+  }
+  telegram: {
+    getConfig: () => Promise<TelegramNotifyConfig>
+    updateConfig: (payload: TelegramUpdateConfigPayload) => Promise<TelegramNotifyConfig>
+    listLogs: () => Promise<TelegramDeliveryLogEntry[]>
+    clearLogs: () => Promise<TelegramDeliveryLogEntry[]>
+    testBot: (override?: TelegramConnectionOverride) => Promise<TelegramTestBotResult>
+    discoverChats: (override?: TelegramConnectionOverride) => Promise<TelegramDiscoverChatsResult>
+    sendTest: (payload?: TelegramTestSendPayload) => Promise<TelegramTestSendResult>
+    onConfigChanged: (callback: (cfg: TelegramNotifyConfig) => void) => () => void
+    onLogsChanged: (callback: (logs: TelegramDeliveryLogEntry[]) => void) => () => void
   }
 }
 
@@ -442,6 +462,29 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(ADDRESS_CHANNELS.savedChanged, listener)
         return () => ipcRenderer.removeListener(ADDRESS_CHANNELS.savedChanged, listener)
+      }
+    },
+    telegram: {
+      getConfig: () => ipcRenderer.invoke(TELEGRAM_CHANNELS.getConfig),
+      updateConfig: (payload) => ipcRenderer.invoke(TELEGRAM_CHANNELS.updateConfig, payload),
+      listLogs: () => ipcRenderer.invoke(TELEGRAM_CHANNELS.listLogs),
+      clearLogs: () => ipcRenderer.invoke(TELEGRAM_CHANNELS.clearLogs),
+      testBot: (override) => ipcRenderer.invoke(TELEGRAM_CHANNELS.testBot, override),
+      discoverChats: (override) => ipcRenderer.invoke(TELEGRAM_CHANNELS.discoverChats, override),
+      sendTest: (payload) => ipcRenderer.invoke(TELEGRAM_CHANNELS.sendTest, payload),
+      onConfigChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, cfg: TelegramNotifyConfig): void => {
+          callback(cfg)
+        }
+        ipcRenderer.on(TELEGRAM_CHANNELS.configChanged, listener)
+        return () => ipcRenderer.removeListener(TELEGRAM_CHANNELS.configChanged, listener)
+      },
+      onLogsChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, logs: TelegramDeliveryLogEntry[]): void => {
+          callback(logs)
+        }
+        ipcRenderer.on(TELEGRAM_CHANNELS.logsChanged, listener)
+        return () => ipcRenderer.removeListener(TELEGRAM_CHANNELS.logsChanged, listener)
       }
     }
   }

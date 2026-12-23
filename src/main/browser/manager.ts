@@ -12,7 +12,7 @@ import { isUpdatePreparing, canCompleteUpdateRestore } from '../updatePreparatio
 // 激活 Tab = 焦点窗格激活 Tab）、容器矩形（containerByWindow）、悬挂与 HTML 全屏。
 // 不变量 I1—I4 见 shared/splitLayout.ts 与分栏开发计划 Phase 2。
 
-import { BrowserWindow, WebContentsView, dialog, session } from 'electron'
+import { BrowserWindow, WebContentsView, dialog, screen, session } from 'electron'
 import { prepareStorePageSession, attachStorePageTarget } from '../extensions/store-page'
 import type { Input, WebContents } from 'electron'
 import {
@@ -208,6 +208,8 @@ export interface TabManager {
   closeDevTools: (windowId?: string) => BrowserSnapshot
   /** 该窗口焦点窗格激活 Tab 的 webContents；无激活 Tab 或已销毁时返回 null（导航类命令的唯一取用口） */
   getActiveWebContents: (windowId?: string) => WebContents | null
+  /** 2FA / 地址「填入」优先目标：若用户最近聚焦的是当前会话打开的独立子弹窗则返回该弹窗，否则回退激活 Tab */
+  getPreferredFillWebContents: (windowId?: string) => WebContents | null
   /** 按精确 tabId 与窗口作用域取受控 WebContents（不依赖焦点/激活位，防止误操作他标签） */
   getTabWebContents: (tabId: string, windowId?: string) => WebContents | null
   /** 窗口（重）建后重挂该窗口全部窗格的激活 view；macOS 关窗重开由 index.ts 调用 */
@@ -462,6 +464,13 @@ export function createTabManager(
   const htmlFullscreenByWindow = new Map<string, string>()
   // 注销标志（注册表销毁会话前置位）：封死 newTab 创建路径，防垂死页面复生 webContents
   let disposed = false
+  // 放行的独立子弹窗（OAuth / 3DS / 空白重定向 / blob）按宿主窗口追踪：
+  // 1. 绑定 parent 始终悬浮在宿主窗口之上（点右侧 2FA/地址抽屉时不再沉到主窗后面）；
+  // 2. 切账号（detachFromWindow / attachToWindow）时随会话隐藏/恢复，不跨账号漂浮；
+  // 3. 记录最近聚焦页面（主标签或弹窗），供 2FA/地址「填入」精准回填到目标输入框。
+  const popupWindowsByWindow = new Map<string, Set<BrowserWindow>>()
+  const hiddenPopupsOnDetach = new Map<string, Set<BrowserWindow>>()
+  const lastFocusedFillWcByWindow = new Map<string, WebContents>()
   const listeners = new Set<SnapshotListener>()
   const focusListeners = new Set<FocusAddressListener>()
   const findResultListeners = new Set<FindResultListener>()
@@ -1439,9 +1448,144 @@ export function createTabManager(
     //    空白同步弹窗（window.open('', '_blank') / window.open('about:blank', '_blank')，常见于云控制台先开窗再异步写 location）、
     //    blob: 预览/PDF 发票弹窗、命名目标窗口（保留 window.opener / postMessage / 窗口复用语义）、
     //    以及未带 noopener 的 OAuth/MSAL 登录与支付认证弹窗：
-    //    一律放行同分区独立子窗，保留完整 window.opener.postMessage 通信能力，严禁跨账号串联；
+    //    一律放行同分区独立子窗并绑定 parent 悬浮在宿主窗口上方，点击右侧 2FA/地址抽屉时不会被主窗盖住，
+    //    同时保留完整 window.opener.postMessage 通信能力，严禁跨账号串联；
     // 2. 普通 <a target="_blank"> 与独立网页外链：继续在本浏览器同窗格开新 Tab，零弹窗打扰。
     const isBlobWebUrl = (u: string): boolean => /^blob:https?:\/\//i.test(u)
+    const computePopupPosition = (
+      ownerWindowId: string,
+      popupW: number,
+      popupH: number,
+      ownerWin: BrowserWindow | null
+    ): { x?: number; y?: number } => {
+      if (!ownerWin || ownerWin.isDestroyed()) return {}
+      try {
+        const winBounds = ownerWin.getContentBounds()
+        const pane = containerByWindow.get(ownerWindowId)
+        // 优先居中于中间浏览区（自然避让左侧账号栏与右侧 2FA/地址抽屉），无容器缓存时居中于宿主窗
+        const anchorX = pane && pane.width > 0 ? winBounds.x + pane.x : winBounds.x
+        const anchorY = pane && pane.height > 0 ? winBounds.y + pane.y : winBounds.y
+        const anchorW = pane && pane.width > 0 ? pane.width : winBounds.width
+        const anchorH = pane && pane.height > 0 ? pane.height : winBounds.height
+        const rawX = Math.round(anchorX + (anchorW - popupW) / 2)
+        const rawY = Math.round(anchorY + (anchorH - popupH) / 2)
+        const area = screen.getDisplayMatching(winBounds).workArea
+        const x = Math.max(area.x, Math.min(rawX, area.x + area.width - popupW))
+        const y = Math.max(area.y, Math.min(rawY, area.y + area.height - popupH))
+        return { x, y }
+      } catch {
+        return {}
+      }
+    }
+    const attachPopupWindowHandlers = (
+      childWin: BrowserWindow,
+      ownerWindowId: string,
+      preferredParent: BrowserWindow | null
+    ): void => {
+      if (childWin.isDestroyed()) return
+      // 双保险绑定父子关系：避免个别平台或版本忽略 overrideBrowserWindowOptions.parent
+      const parentWin =
+        preferredParent && !preferredParent.isDestroyed()
+          ? preferredParent
+          : (() => {
+              const host = getWindow(ownerWindowId)
+              return host && !host.isDestroyed() ? host : null
+            })()
+      if (parentWin && childWin.getParentWindow() !== parentWin) {
+        try {
+          childWin.setParentWindow(parentWin)
+        } catch {
+          // 忽略平台不支持或已销毁竞态
+        }
+      }
+
+      let winSet = popupWindowsByWindow.get(ownerWindowId)
+      if (!winSet) {
+        winSet = new Set<BrowserWindow>()
+        popupWindowsByWindow.set(ownerWindowId, winSet)
+      }
+      winSet.add(childWin)
+
+      const childWc = childWin.webContents
+      lastFocusedFillWcByWindow.set(ownerWindowId, childWc)
+
+      const markFocused = (): void => {
+        if (!disposed && !childWin.isDestroyed() && !childWc.isDestroyed()) {
+          lastFocusedFillWcByWindow.set(ownerWindowId, childWc)
+        }
+      }
+      childWin.on('focus', markFocused)
+      childWc.on('focus', markFocused)
+
+      childWin.on('closed', () => {
+        const currentSet = popupWindowsByWindow.get(ownerWindowId)
+        currentSet?.delete(childWin)
+        if (currentSet && currentSet.size === 0) popupWindowsByWindow.delete(ownerWindowId)
+        hiddenPopupsOnDetach.get(ownerWindowId)?.delete(childWin)
+        if (lastFocusedFillWcByWindow.get(ownerWindowId) === childWc) {
+          let fallbackPopupWc: WebContents | null = null
+          if (currentSet) {
+            for (const w of currentSet) {
+              if (!w.isDestroyed() && w.isVisible() && !w.webContents.isDestroyed()) {
+                fallbackPopupWc = w.webContents
+              }
+            }
+          }
+          if (fallbackPopupWc) {
+            lastFocusedFillWcByWindow.set(ownerWindowId, fallbackPopupWc)
+          } else {
+            lastFocusedFillWcByWindow.delete(ownerWindowId)
+          }
+        }
+      })
+
+      childWc.on('will-navigate', (event, targetUrl) => {
+        if (isUpdatePreparing()) {
+          event.preventDefault()
+          return
+        }
+        if (targetUrl && !isOpenableUrl(targetUrl) && !isBlobWebUrl(targetUrl)) {
+          event.preventDefault()
+        }
+      })
+      childWc.setWindowOpenHandler((nested) => {
+        if (isUpdatePreparing()) return { action: 'deny' }
+        const nestedUrl = nested.url || ''
+        if (
+          nestedUrl === '' ||
+          nestedUrl === 'about:blank' ||
+          isOpenableUrl(nestedUrl) ||
+          isBlobWebUrl(nestedUrl)
+        ) {
+          const nestedParent = !childWin.isDestroyed() ? childWin : getWindow(ownerWindowId)
+          const validNestedParent =
+            nestedParent && !nestedParent.isDestroyed() ? nestedParent : null
+          const pos = computePopupPosition(ownerWindowId, 960, 720, validNestedParent)
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              width: 960,
+              height: 720,
+              ...pos,
+              minWidth: 360,
+              minHeight: 420,
+              autoHideMenuBar: true,
+              ...(validNestedParent ? { parent: validNestedParent } : {}),
+              webPreferences: {
+                partition: opts.partition,
+                sandbox: true,
+                contextIsolation: true,
+                nodeIntegration: false
+              }
+            }
+          }
+        }
+        return { action: 'deny' }
+      })
+      childWc.on('did-create-window', (nestedWin) => {
+        attachPopupWindowHandlers(nestedWin, ownerWindowId, childWin)
+      })
+    }
     const isAuthOrPaymentPopupUrl = (u: string): boolean => {
       try {
         const parsed = new URL(u)
@@ -1528,14 +1672,19 @@ export function createTabManager(
         const defaultH = preferWideWindow ? 760 : 700
         const popupW = Math.min(1360, Math.max(420, widthMatch ? Number(widthMatch[1]) : defaultW))
         const popupH = Math.min(960, Math.max(480, heightMatch ? Number(heightMatch[1]) : defaultH))
+        const ownerWin = getWindow(tab.windowId)
+        const validOwner = ownerWin && !ownerWin.isDestroyed() ? ownerWin : null
+        const pos = computePopupPosition(tab.windowId, popupW, popupH, validOwner)
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
             width: popupW,
             height: popupH,
+            ...pos,
             minWidth: 360,
             minHeight: 420,
             autoHideMenuBar: true,
+            ...(validOwner ? { parent: validOwner } : {}),
             webPreferences: {
               partition: opts.partition,
               sandbox: true,
@@ -1554,46 +1703,9 @@ export function createTabManager(
       return { action: 'deny' }
     })
 
-    // 对放行的 OAuth / 3DS / 空白重定向 / blob 子弹窗补齐嵌套跳转白名单保护，禁止打开非 web 危险协议
+    // 对放行的 OAuth / 3DS / 空白重定向 / blob 子弹窗补齐父子置顶、焦点追踪与嵌套跳转白名单保护
     wc.on('did-create-window', (childWin) => {
-      const childWc = childWin.webContents
-      childWc.on('will-navigate', (event, targetUrl) => {
-        if (isUpdatePreparing()) {
-          event.preventDefault()
-          return
-        }
-        if (targetUrl && !isOpenableUrl(targetUrl) && !isBlobWebUrl(targetUrl)) {
-          event.preventDefault()
-        }
-      })
-      childWc.setWindowOpenHandler((nested) => {
-        if (isUpdatePreparing()) return { action: 'deny' }
-        const nestedUrl = nested.url || ''
-        if (
-          nestedUrl === '' ||
-          nestedUrl === 'about:blank' ||
-          isOpenableUrl(nestedUrl) ||
-          isBlobWebUrl(nestedUrl)
-        ) {
-          return {
-            action: 'allow',
-            overrideBrowserWindowOptions: {
-              width: 960,
-              height: 720,
-              minWidth: 360,
-              minHeight: 420,
-              autoHideMenuBar: true,
-              webPreferences: {
-                partition: opts.partition,
-                sandbox: true,
-                contextIsolation: true,
-                nodeIntegration: false
-              }
-            }
-          }
-        }
-        return { action: 'deny' }
-      })
+      attachPopupWindowHandlers(childWin, tab.windowId, getWindow(tab.windowId))
     })
 
     // 普通前台打开立即激活（挂入 contentView、应用当前 bounds）；Cmd+Click / 中键后台打开
@@ -1898,6 +2010,16 @@ export function createTabManager(
     // 结构共享两缓存按窗清理（分栏审查低-6）：原级联漏删，残留键直到进程退出
     lastSnapshots.delete(windowId)
     enrichedLayoutCache.delete(windowId)
+    // 关闭该窗口下属的残留独立子弹窗并清槽
+    const popups = popupWindowsByWindow.get(windowId)
+    if (popups) {
+      for (const popupWin of [...popups]) {
+        if (!popupWin.isDestroyed()) popupWin.close()
+      }
+      popupWindowsByWindow.delete(windowId)
+    }
+    hiddenPopupsOnDetach.delete(windowId)
+    lastFocusedFillWcByWindow.delete(windowId)
     if (doomed.length === 0) return
     for (const tab of doomed) {
       tabs.delete(tab.id)
@@ -1918,6 +2040,9 @@ export function createTabManager(
       return buildSnapshot(windowId)
     }
     activate(id, windowId)
+    if (!target.view.webContents.isDestroyed()) {
+      lastFocusedFillWcByWindow.set(windowId, target.view.webContents)
+    }
     emitChange()
     return buildSnapshot(windowId)
   }
@@ -2120,6 +2245,7 @@ export function createTabManager(
       const tab = tabs.get(id)
       if (!tab) return
       if (activeByPane.get(tab.paneId) !== id) return
+      lastFocusedFillWcByWindow.set(tab.windowId, wc)
       // 网页区获焦时通知宿主收起地址栏建议子窗，避免单窗格或多窗格切回后建议窗遮挡顶栏
       opts.onPageFocus?.(tab.windowId)
       if (htmlFullscreenByWindow.has(tab.windowId)) return
@@ -2481,6 +2607,22 @@ export function createTabManager(
     return tab.view.webContents
   }
 
+  function getPreferredFillWebContents(windowId: string = WINDOW_ID_MAIN): WebContents | null {
+    const recent = lastFocusedFillWcByWindow.get(windowId)
+    if (recent && !recent.isDestroyed()) {
+      const hostWin = getWindow(windowId)
+      const recentWin = BrowserWindow.fromWebContents(recent)
+      if (recentWin && recentWin !== hostWin) {
+        if (!recentWin.isDestroyed() && recentWin.isVisible()) {
+          return recent
+        }
+      } else if (recent === getActiveWebContents(windowId)) {
+        return recent
+      }
+    }
+    return getActiveWebContents(windowId)
+  }
+
   function getTabWebContents(tabId: string, windowId: string = WINDOW_ID_MAIN): WebContents | null {
     const tab = tabs.get(tabId)
     if (!tab || tab.windowId !== windowId || tab.view.webContents.isDestroyed()) return null
@@ -2561,6 +2703,22 @@ export function createTabManager(
     }
     // 全窗格挂摘收尾：alignEngineToFocused 内含合成层底角聚合（结构变化统一收尾点）
     alignEngineToFocused(windowId)
+    // 切回本会话时恢复之前随会话切走隐藏的独立子弹窗，并重绑父子层级
+    const hidden = hiddenPopupsOnDetach.get(windowId)
+    if (hidden) {
+      hiddenPopupsOnDetach.delete(windowId)
+      for (const popupWin of hidden) {
+        if (popupWin.isDestroyed()) continue
+        if (win && !win.isDestroyed()) {
+          try {
+            popupWin.setParentWindow(win)
+          } catch {
+            // 忽略
+          }
+        }
+        popupWin.showInactive()
+      }
+    }
   }
 
   function onSnapshotChanged(cb: SnapshotListener): () => void {
@@ -2581,6 +2739,22 @@ export function createTabManager(
     }
     // 全部摘下后清除本窗合成层裁切（空集等价清除，防陈旧蒙版裁切下一个会话）
     applyNativeCornersFor(windowId)
+    // 切走会话时临时隐藏该会话的独立子弹窗，避免 A 账号的弹窗漂浮在 B 账号上方
+    const popups = popupWindowsByWindow.get(windowId)
+    if (popups && popups.size > 0) {
+      const hidden = hiddenPopupsOnDetach.get(windowId) ?? new Set<BrowserWindow>()
+      for (const popupWin of popups) {
+        if (popupWin.isDestroyed() || !popupWin.isVisible()) continue
+        hidden.add(popupWin)
+        try {
+          popupWin.setParentWindow(null)
+        } catch {
+          // 忽略
+        }
+        popupWin.hide()
+      }
+      if (hidden.size > 0) hiddenPopupsOnDetach.set(windowId, hidden)
+    }
   }
 
   function onFocusAddressRequest(cb: FocusAddressListener): () => void {
@@ -2604,6 +2778,14 @@ export function createTabManager(
 
   function dispose(): void {
     disposed = true
+    for (const popups of popupWindowsByWindow.values()) {
+      for (const popupWin of [...popups]) {
+        if (!popupWin.isDestroyed()) popupWin.close()
+      }
+    }
+    popupWindowsByWindow.clear()
+    hiddenPopupsOnDetach.clear()
+    lastFocusedFillWcByWindow.clear()
   }
 
   function applyFallbackBackground(color: string): void {
@@ -2647,6 +2829,7 @@ export function createTabManager(
     toggleDevTools,
     closeDevTools,
     getActiveWebContents,
+    getPreferredFillWebContents,
     getTabWebContents,
     attachToWindow,
     detachFromWindow,

@@ -53,6 +53,12 @@ const COUNTRY_GEO_MAP: Record<string, GeoDefaults> = {
   GB: { locale: 'en-GB', acceptLanguage: 'en-GB,en;q=0.9', timezone: 'Europe/London' },
   JP: { locale: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7', timezone: 'Asia/Tokyo' },
   SG: { locale: 'en-SG', acceptLanguage: 'en-SG,en;q=0.9,zh-SG;q=0.8', timezone: 'Asia/Singapore' },
+  MY: {
+    locale: 'en-MY',
+    acceptLanguage: 'en-MY,en;q=0.9,ms-MY;q=0.8',
+    timezone: 'Asia/Kuala_Lumpur'
+  },
+  IN: { locale: 'en-IN', acceptLanguage: 'en-IN,en;q=0.9,hi-IN;q=0.8', timezone: 'Asia/Kolkata' },
   HK: { locale: 'zh-HK', acceptLanguage: 'zh-HK,zh;q=0.9,en;q=0.8', timezone: 'Asia/Hong_Kong' },
   TW: { locale: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9,en;q=0.8', timezone: 'Asia/Taipei' },
   KR: { locale: 'ko-KR', acceptLanguage: 'ko-KR,ko;q=0.9,en;q=0.8', timezone: 'Asia/Seoul' },

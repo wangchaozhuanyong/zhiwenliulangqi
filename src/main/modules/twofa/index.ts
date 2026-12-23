@@ -611,7 +611,18 @@ export function createTwoFaModule(deps: {
       return { ok: true, code: live.code, inserted: false }
     }
     try {
+      const targetWin = BrowserWindow.fromWebContents(wc)
+      const mainWin = deps.getMainWindow()
+      const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
+      if (isPopupWin && targetWin) {
+        if (targetWin.isMinimized()) targetWin.restore()
+        targetWin.focus()
+      }
       wc.focus()
+      if (isPopupWin) {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        if (wc.isDestroyed()) return { ok: true, code: live.code, inserted: false }
+      }
       await wc.insertText(live.code)
       return { ok: true, code: live.code, inserted: true }
     } catch {

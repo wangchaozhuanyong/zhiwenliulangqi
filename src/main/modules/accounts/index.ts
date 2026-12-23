@@ -75,6 +75,7 @@ export function createCloudDockAccountsModule(deps: {
     const created: AccountMeta = {
       sessionId,
       email: '',
+      bankCard: '',
       preferredCountry: 'US',
       pinned: false,
       proxyId: null,
@@ -99,6 +100,7 @@ export function createCloudDockAccountsModule(deps: {
     const { item, all } = await deps.storage.mutate((db) => {
       const entry = ensureMetaEntry(db.accountMeta, payload.sessionId)
       if (typeof payload.email === 'string') entry.email = payload.email.trim().slice(0, 120)
+      if (typeof payload.bankCard === 'string') entry.bankCard = payload.bankCard.trim().slice(0, 64)
       if (typeof payload.preferredCountry === 'string' && payload.preferredCountry.trim()) {
         entry.preferredCountry = payload.preferredCountry.trim().toUpperCase().slice(0, 12)
       }
@@ -167,6 +169,7 @@ export function createCloudDockAccountsModule(deps: {
     const metaToInsert: Array<{
       sessionId: string
       email: string
+      bankCard: string
       preferredCountry: string
     }> = []
 
@@ -232,6 +235,7 @@ export function createCloudDockAccountsModule(deps: {
         metaToInsert.push({
           sessionId: newId,
           email: rawEmail,
+          bankCard: typeof row.bankCard === 'string' ? row.bankCard.trim().slice(0, 64) : '',
           preferredCountry:
             typeof row.preferredCountry === 'string' && row.preferredCountry.trim()
               ? row.preferredCountry.trim().toUpperCase().slice(0, 12)
@@ -248,6 +252,7 @@ export function createCloudDockAccountsModule(deps: {
         db.accountMeta[item.sessionId] = {
           sessionId: item.sessionId,
           email: item.email,
+          bankCard: item.bankCard,
           preferredCountry: item.preferredCountry,
           pinned: false,
           proxyId: null,

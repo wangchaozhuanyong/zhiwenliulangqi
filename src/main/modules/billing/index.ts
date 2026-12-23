@@ -541,6 +541,7 @@ export function createBillingLedgerModule(deps: {
       const header = [
         '窗口名称',
         '谷歌邮箱',
+        '绑定银行卡',
         '分组',
         '绑定代理',
         'GCP币种',
@@ -578,6 +579,7 @@ export function createBillingLedgerModule(deps: {
         return [
           s.name,
           meta?.email || s.note || '',
+          meta?.bankCard || '',
           s.workspaceId ? (wsMap.get(s.workspaceId) ?? '') : '未分组',
           px ? `${px.country} ${px.host}:${px.port}` : '',
           gCur,

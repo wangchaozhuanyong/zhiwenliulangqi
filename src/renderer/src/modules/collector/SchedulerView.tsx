@@ -30,6 +30,7 @@ export default function SchedulerView(): React.JSX.Element {
 
   const config = useCloudDockStore((s) => s.collectorConfig)
   const runState = useCloudDockStore((s) => s.collectorState)
+  const telegramConfig = useCloudDockStore((s) => s.telegramConfig)
   const updateCollectorConfig = useCloudDockStore((s) => s.updateCollectorConfig)
   const startCollectorNow = useCloudDockStore((s) => s.startCollectorNow)
   const stopCollector = useCloudDockStore((s) => s.stopCollector)
@@ -335,9 +336,27 @@ export default function SchedulerView(): React.JSX.Element {
             />
           </div>
 
+          <div className="cd-setting-row" style={{ marginTop: 10 }}>
+            <div>
+              <div style={{ fontWeight: 600 }}>✈️ Telegram 自动汇总与独立欠费预警</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                {telegramConfig.enabled
+                  ? `已启用 · ${telegramConfig.targets.filter((t) => t.enabled).length} 个目标 · GCP 欠费 ≥ $${telegramConfig.gcpDebtThresholdUsd} / AS 欠费 ≥ $${telegramConfig.aisDebtThresholdUsd}`
+                  : '支持私聊/群推送采集汇总（含银行卡原样通知）与 GCP/AI Studio 独立欠费预警'}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="cd-btn cd-btn-soft"
+              onClick={() => setActiveView('settings')}
+            >
+              前往设置配置
+            </button>
+          </div>
+
           <div style={{ marginTop: 12 }}>
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              欠款 / 低余额 Webhook 告警（飞书 / 钉钉 / 自定义）
+              其他 Webhook 告警（飞书 / 钉钉 / 自定义）
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <Input

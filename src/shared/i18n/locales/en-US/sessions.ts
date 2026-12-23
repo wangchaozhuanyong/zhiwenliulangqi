@@ -20,7 +20,7 @@ export const sessions: Dictionary['sessions'] = {
     menuAria: 'Session actions',
     menu: {
       rename: 'Rename',
-      editNote: 'Edit note',
+      editNote: 'Edit note / Bank card',
       clone: 'Clone session',
       move: 'Move to workspace…',
       runVtApi: 'Run VT API',

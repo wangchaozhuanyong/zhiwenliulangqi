@@ -1,7 +1,7 @@
-// 多国地址/测试资料生成器与常用地址库共享契约（基于 MIT 开源 @faker-js/faker + 12 国城市/邮编映射）
+// 多国地址/测试资料生成器与常用地址库共享契约（基于 MIT 开源 @faker-js/faker + 13 国城市/邮编映射）
 
 export type AddressCountryCode =
-  'US' | 'GB' | 'CA' | 'AU' | 'JP' | 'SG' | 'HK' | 'TW' | 'DE' | 'FR' | 'NL' | 'KR'
+  'US' | 'GB' | 'CA' | 'AU' | 'JP' | 'SG' | 'MY' | 'HK' | 'TW' | 'DE' | 'FR' | 'NL' | 'KR'
 
 export interface AddressCityPreset {
   id: string

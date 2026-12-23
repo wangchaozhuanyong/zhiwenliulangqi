@@ -20,6 +20,7 @@ const COUNTRY_OPTIONS: Array<{ code: string; label: string }> = [
   { code: 'JP', label: 'JP · 日本' },
   { code: 'SG', label: 'SG · 新加坡' },
   { code: 'MY', label: 'MY · 马来西亚' },
+  { code: 'IN', label: 'IN · 印度' },
   { code: 'AU', label: 'AU · 澳大利亚' },
   { code: 'GB', label: 'GB · 英国' },
   { code: 'CA', label: 'CA · 加拿大' },
@@ -74,6 +75,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   const [newGroupName, setNewGroupName] = useState('')
   const [preferredCountry, setPreferredCountry] = useState('US')
   const [note, setNote] = useState('')
+  const [bankCard, setBankCard] = useState('')
   const [proxyMode, setProxyMode] = useState<ProxySetupMode>(() =>
     availableProxySlots > 0 ? 'auto' : 'direct_bypass'
   )
@@ -132,7 +134,8 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
             email: inferredEmail,
             groupName: isCreateNewGroup ? newGroupName.trim().slice(0, WORKSPACE_NAME_MAX) : undefined,
             preferredCountry,
-            note: note.trim()
+            note: note.trim(),
+            bankCard: bankCard.trim()
           }
         ],
         defaultWorkspaceId: !isCreateNewGroup && groupValue ? groupValue : null,
@@ -306,16 +309,29 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           </label>
         )}
 
-        <label className="cd-create-field">
-          <span className="cd-create-label">账号备注（可选）</span>
-          <Input
-            maxLength={180}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            onPressEnter={() => void handleSubmit()}
-            placeholder="例如：美区卡 / 300 赠金 / 已开 Vertex"
-          />
-        </label>
+        <div className="cd-create-grid">
+          <label className="cd-create-field">
+            <span className="cd-create-label">绑定银行卡（可选 · 不脱敏）</span>
+            <Input
+              maxLength={64}
+              value={bankCard}
+              onChange={(e) => setBankCard(e.target.value)}
+              onPressEnter={() => void handleSubmit()}
+              placeholder="全卡号 / ******6352 / 尾号 6352"
+            />
+          </label>
+
+          <label className="cd-create-field">
+            <span className="cd-create-label">账号备注（可选）</span>
+            <Input
+              maxLength={180}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              onPressEnter={() => void handleSubmit()}
+              placeholder="例如：美区卡 / 300 赠金 / 已开 Vertex"
+            />
+          </label>
+        </div>
 
         {/* 第二区块：代理 IP 预设 */}
         <div className="cd-create-section">

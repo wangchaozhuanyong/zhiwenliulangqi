@@ -108,9 +108,10 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
 
-  // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，支持可选写备注一键保存
+  // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，支持可选写备注与绑定工作台一键保存
   const [instantInput, setInstantInput] = useState('')
   const [instantNote, setInstantNote] = useState('')
+  const [instantSessionId, setInstantSessionId] = useState<string | null>(null)
   const [instantResult, setInstantResult] = useState<{
     sourceInput: string
     ok: boolean
@@ -150,20 +151,23 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const canFill = activeView === 'workbench' && Boolean(activeSessionId)
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
 
-  const sessionOptions = useMemo(
-    () =>
-      sessions.map((s) => {
-        const meta = accountMeta[s.id]
-        const email = meta?.email?.trim() || ''
-        const suffix = s.id === activeSessionId ? '（当前窗口）' : ''
-        return {
-          value: s.id,
-          label: `${s.name}${suffix}`,
-          searchText: `${s.name} ${email} ${s.note ?? ''} ${meta?.preferredCountry ?? ''}`
-        }
-      }),
-    [sessions, accountMeta, activeSessionId]
-  )
+  const sessionOptions = useMemo(() => {
+    const ordered = activeSessionId
+      ? [...sessions].sort((a, b) =>
+          a.id === activeSessionId ? -1 : b.id === activeSessionId ? 1 : 0
+        )
+      : sessions
+    return ordered.map((s) => {
+      const meta = accountMeta[s.id]
+      const email = meta?.email?.trim() || ''
+      const suffix = s.id === activeSessionId ? '（当前窗口）' : ''
+      return {
+        value: s.id,
+        label: `${s.name}${suffix}`,
+        searchText: `${s.name}${suffix} ${email} ${s.note ?? ''} ${meta?.preferredCountry ?? ''}`
+      }
+    })
+  }, [sessions, accountMeta, activeSessionId])
 
   useEffect(() => {
     void refreshTwoFa()
@@ -368,6 +372,12 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }
 
+  const resolvedInstantSessionId = useMemo(
+    () =>
+      instantSessionId && sessions.some((s) => s.id === instantSessionId) ? instantSessionId : null,
+    [instantSessionId, sessions]
+  )
+
   const handleSaveInstantToVault = async (): Promise<void> => {
     if (!activeInstant?.ok) return
     setSavingInstant(true)
@@ -385,7 +395,8 @@ export default function TwoFaDrawer(): React.JSX.Element {
         note: '',
         digits: activeInstant.digits,
         period: activeInstant.period,
-        algorithm: activeInstant.algorithm
+        algorithm: activeInstant.algorithm,
+        sessionId: resolvedInstantSessionId
       })
       if (!res.ok) {
         message.error(res.error || '保存失败')
@@ -394,6 +405,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
       message.success('已加密保存到下方 2FA 列表')
       setInstantInput('')
       setInstantNote('')
+      setInstantSessionId(null)
       setPage(1)
     } finally {
       setSavingInstant(false)
@@ -654,6 +666,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                   onClick={() => {
                     setInstantInput('')
                     setInstantNote('')
+                    setInstantSessionId(null)
                   }}
                 >
                   清空
@@ -727,6 +740,24 @@ export default function TwoFaDrawer(): React.JSX.Element {
                     <div
                       className={`cd-twofa-instant-progress-bar ${isUrgent ? 'urgent' : ''}`}
                       style={{ width: `${pct.toFixed(1)}%` }}
+                    />
+                  </div>
+
+                  <div className="cd-twofa-instant-bind-row">
+                    <span className="cd-twofa-instant-bind-label">绑定工作台</span>
+                    <Select
+                      allowClear
+                      showSearch
+                      value={resolvedInstantSessionId ?? undefined}
+                      onChange={(val) => setInstantSessionId(val ?? null)}
+                      placeholder="可选 · 搜索工作台/邮箱..."
+                      options={sessionOptions}
+                      filterOption={(input, option) =>
+                        fuzzyMatchText(String(option?.searchText ?? option?.label ?? ''), input)
+                      }
+                      getPopupContainer={(trigger) =>
+                        (trigger.closest('.cd-root') as HTMLElement | null) ?? document.body
+                      }
                     />
                   </div>
 

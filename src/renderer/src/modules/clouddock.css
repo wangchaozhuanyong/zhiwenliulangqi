@@ -341,28 +341,52 @@
 }
 
 .cd-chips {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-bg-subtle);
 }
 .cd-chip {
   height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--cd-border);
+  padding: 0 2px;
+  border-radius: 5px;
+  border: none;
   background: transparent;
   color: var(--cd-text-sec);
-  font-size: 11px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .cd-chip:hover {
   background: var(--cd-bg-hover);
+  color: var(--cd-text);
 }
 .cd-chip.active {
   background: var(--cd-brand);
-  border-color: var(--cd-brand);
   color: #fff;
   font-weight: 600;
+}
+.cd-chip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--cd-red);
+  flex-shrink: 0;
+}
+.cd-chip.active .cd-chip-dot {
+  background: #fff;
 }
 
 .cd-btn {
@@ -511,6 +535,22 @@
 .cd-mini-tag.proxy {
   background: var(--cd-brand-soft);
   color: var(--cd-brand);
+}
+.cd-mini-tag.card {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+  cursor: pointer;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-theme='dark'] .cd-mini-tag.card {
+  background: rgba(56, 189, 248, 0.15);
+  color: #38bdf8;
+}
+.cd-mini-tag.card-shared {
+  background: var(--cd-amber-soft);
+  color: var(--cd-amber);
 }
 
 /* Right Browser Column */
@@ -1175,6 +1215,23 @@
 }
 .cd-twofa-instant-progress-bar.urgent {
   background: var(--cd-red);
+}
+.cd-twofa-instant-bind-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cd-twofa-instant-bind-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--cd-text-sec);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cd-twofa-instant-bind-row .ant-select {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
 }
 .cd-twofa-instant-save-row {
   display: flex;

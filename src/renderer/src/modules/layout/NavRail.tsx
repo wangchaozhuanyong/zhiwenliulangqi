@@ -124,7 +124,7 @@ export default function NavRail(): React.JSX.Element {
         <button
           type="button"
           className={`cd-rail-btn ${addressDrawerOpen ? 'active' : ''}`}
-          title="多国地址生成器与常用地址库（美国免税州 / 英国 / 加拿大 / 日本等 12 国 · 一键复制填入）"
+          title="多国地址生成器与常用地址库（美国免税州 / 英国 / 加拿大 / 日本 / 马来西亚等 13 国 · 一键复制填入）"
           aria-pressed={addressDrawerOpen}
           onClick={toggleAddressDrawer}
         >

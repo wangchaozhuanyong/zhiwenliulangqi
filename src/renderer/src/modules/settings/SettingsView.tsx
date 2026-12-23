@@ -4,6 +4,7 @@ import { App as AntdApp, Input, InputNumber, Slider, Switch } from 'antd'
 import { useAppearanceStore } from '../../stores/appearance'
 import { useCloudDockStore } from '../store'
 import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
+import TelegramSettingsCard from './TelegramSettingsCard'
 
 export default function SettingsView(): React.JSX.Element {
   const { message } = AntdApp.useApp()
@@ -309,6 +310,9 @@ export default function SettingsView(): React.JSX.Element {
           </div>
         </div>
       </div>
+
+      {/* Telegram 自动通知与群告警（采集汇总 + 谷歌云/AI Studio 独立欠费预警） */}
+      <TelegramSettingsCard />
     </div>
   )
 }

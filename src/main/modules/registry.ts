@@ -16,6 +16,7 @@ import { createVtApiModule } from './vt-api'
 import { createVtSaModule } from './vt-sa'
 import { createTwoFaModule } from './twofa'
 import { createAddressModule } from './address'
+import { createTelegramNotifyModule } from './telegram'
 import { attachBrowserContextMenuHook } from './context-menu'
 import { assertMainWindowSender } from './ipc-guard'
 
@@ -112,6 +113,11 @@ export async function registerCloudDockModules(deps: {
     getMainWindow: deps.getMainWindow
   })
 
+  const telegram = createTelegramNotifyModule({
+    storage,
+    getMainWindow: deps.getMainWindow
+  })
+
   const collector = createCollectorModule({
     storage,
     registry: deps.registry,
@@ -119,6 +125,7 @@ export async function registerCloudDockModules(deps: {
     proxyBridge,
     antiLeak,
     billing,
+    telegram,
     getMainWindow: deps.getMainWindow
   })
   billing.setAutoCollector((sessionId) => collector.collectOneAccountNow(sessionId))
@@ -159,13 +166,13 @@ export async function registerCloudDockModules(deps: {
   const twoFa = createTwoFaModule({
     storage,
     getMainWindow: deps.getMainWindow,
-    getActiveWebContents: () => deps.registry.getActiveWebContents()
+    getActiveWebContents: () => deps.registry.getPreferredFillWebContents()
   })
 
   const address = createAddressModule({
     storage,
     getMainWindow: deps.getMainWindow,
-    getActiveWebContents: () => deps.registry.getActiveWebContents()
+    getActiveWebContents: () => deps.registry.getPreferredFillWebContents()
   })
 
   settings.registerIpc()
@@ -179,6 +186,7 @@ export async function registerCloudDockModules(deps: {
   vtSa.registerIpc()
   twoFa.registerIpc()
   address.registerIpc()
+  telegram.registerIpc()
   await collector.initScheduler()
 
   ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (event): Promise<CloudDockBootstrapSnapshot> => {
@@ -199,7 +207,9 @@ export async function registerCloudDockModules(deps: {
       vtSaState: vtSa.getState(),
       vtSaRecords: { ...db.vtSaRecords },
       twoFaItems: twoFa.listLive(),
-      savedAddresses: address.listSaved()
+      savedAddresses: address.listSaved(),
+      telegramConfig: telegram.getConfigSync(),
+      telegramLogs: telegram.listLogsSync()
     }
   })
 
