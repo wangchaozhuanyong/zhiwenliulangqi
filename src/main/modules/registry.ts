@@ -3,7 +3,7 @@ import { BrowserWindow, ipcMain } from 'electron'
 import { CLOUDDOCK_CHANNELS, type CloudDockBootstrapSnapshot } from '../../shared/modules'
 import type { ResolvedTheme } from '../../shared/appearance'
 import type { SessionBrowserRegistry } from '../browser/registry'
-import type { SessionProxyEngine } from '../browser/proxy'
+import type { ManagedSessionProxyRoute, SessionProxyEngine } from '../browser/proxy'
 import { createCloudDockStorage } from './storage'
 import { createCloudDockSettingsModule } from './settings'
 import { createCloudDockAccountsModule } from './accounts'
@@ -24,13 +24,14 @@ import { assertMainWindowSender } from './ipc-guard'
 export interface CloudDockMainRuntime {
   getAppDisplayName(): string
   applyCustomProxy(sessionId: string): Promise<boolean>
+  resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null>
   onSessionsDeleted(ids: string[]): void
   dispose(): void
 }
 
 export async function registerCloudDockModules(deps: {
   registry: SessionBrowserRegistry
-  proxyEngine?: SessionProxyEngine
+  proxyEngine: SessionProxyEngine
   getMainWindow: () => BrowserWindow | null
   getResolvedTheme: () => ResolvedTheme
 }): Promise<CloudDockMainRuntime> {
@@ -52,6 +53,7 @@ export async function registerCloudDockModules(deps: {
 
   const proxyBridge = createProxyBridgeService({
     resolveUpstream: (sessionId) => proxyPool.resolveSessionUpstream(sessionId),
+    refreshManagedProxy: (sessionId) => deps.proxyEngine.refreshManagedProxy(sessionId),
     onSessionApplied: (sessionId) => {
       antiLeakRef?.applyForSession(sessionId)
     },
@@ -233,6 +235,7 @@ export async function registerCloudDockModules(deps: {
 
   return {
     getAppDisplayName: () => storage.getCached().settings.appName,
+    resolveManagedProxy: proxyBridge.resolveManagedProxy,
     applyCustomProxy: async (sessionId: string) => {
       // 激活或换绑代理时同步执行防泄漏（WebRTC + 代理归属地语言对齐）
       antiLeak.applyForSession(sessionId)

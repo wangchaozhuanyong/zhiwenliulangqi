@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { EventEmitter } from 'node:events'
+import { rmSync } from 'node:fs'
 import { mkdtemp, readFile, rename, mkdir, rm, writeFile, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-const dir = await mkdtemp(join(tmpdir(), 'msb-proxy-unit-'))
+const dir = await mkdtemp(join(import.meta.dirname, '.proxy-unit-'))
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
 const fixtures = new Map(),
   calls = []
 const extensionA = 'a'.repeat(32),
@@ -25,6 +26,10 @@ function target() {
         throw Error('NATIVE_FAILED')
       }
       this.current = config
+    },
+    async resolveProxy() {
+      const url = this.current?.proxyRules
+      return url ? 'PROXY ' + url.replace('http://', '') : 'DIRECT'
     },
     async closeAllConnections() {
       /* 不模拟连接池 */
@@ -236,11 +241,47 @@ await assert.rejects(
   /RETIRED/
 )
 assert.equal(calls.length, count, '退休后不得通过探测创建 Session')
+const managedId = 'sess-pool-route'
+const managed = createSessionProxyEngine({
+  partitionFor: deps.partitionFor,
+  resolveManagedProxy: async (sessionId) =>
+    sessionId === managedId ? { port: 8777, key: 'pool-test' } : null
+})
+managed.noteKnownIds([managedId])
+await managed.applySessionProxy(managedId, null)
+const pool = fixtures.get('persist:' + managedId)
+assert.equal(pool.current.proxyRules, 'http://127.0.0.1:8777', '代理池必须接管会话实际路由')
+await managed.syncExtensionProxy(pool)
+await managed.extensionProxy(pool, extensionA, 'set', { value: config(8101) }, 1)
+assert.equal(
+  (await managed.extensionProxy(pool, extensionA, 'get', {}, 0)).levelOfControl,
+  'not_controllable'
+)
+assert.equal(pool.current.proxyRules, 'http://127.0.0.1:8777')
+pool.current = { mode: 'direct' }
+await managed.refreshManagedProxy(managedId)
+assert.equal(pool.current.proxyRules, 'http://127.0.0.1:8777', '同绑定必须能够纠正路由偏离')
+const lookupManaged = pool.resolveProxy
+pool.resolveProxy = async () => 'DIRECT'
+await assert.rejects(managed.refreshManagedProxy(managedId), /MANAGED_PROXY_ROUTE_MISMATCH/)
+assert.equal(
+  (
+    await new Promise((resolve) =>
+      pool.webRequest.before({ url: 'https://example.test/' }, resolve)
+    )
+  ).cancel,
+  true
+)
+pool.resolveProxy = lookupManaged
+await managed.refreshManagedProxy(managedId)
+assert.equal(pool.current.proxyRules, 'http://127.0.0.1:8777')
+assert.equal(fixtures.get('persist:' + other).current.mode, 'direct')
+
 await writeFile(file, 'bad-json')
 const corrupt = createSessionProxyEngine(deps)
 await assert.rejects(corrupt.applySessionProxy(id, null))
 assert.equal(await readFile(file, 'utf8'), 'bad-json')
 console.log(
-  'PROXY_UNIT_PASS 控制权/手动优先/范围与配置边界/原生失败/落盘失败回滚/探测恢复/重启/删除/坏文件拒绝'
+  'PROXY_UNIT_PASS 控制权/手动优先/范围与配置边界/原生失败/落盘失败回滚/探测恢复/重启/删除/坏文件拒绝/代理池优先与路由自愈'
 )
 delete globalThis.__proxyUnit

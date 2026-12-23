@@ -68,6 +68,11 @@ function netErrorCode(error: Error): string | null {
   return match !== null ? match[0] : null
 }
 
+export interface ManagedSessionProxyRoute {
+  port: number
+  key: string
+}
+
 export interface SessionProxyEngine {
   forgetUnloadedExtensionProxies(ids: readonly string[]): Promise<void>
   syncExtensionProxy(target: Session, reapply?: boolean): Promise<void>
@@ -87,6 +92,7 @@ export interface SessionProxyEngine {
    * 随此单源维护。调用方：registry 的激活链/兜底/克隆预应用、set-proxy handler
    */
   applySessionProxy(id: string, config: SessionProxyConfig | null): Promise<void>
+  refreshManagedProxy(id: string): Promise<void>
   /**
    * Session 对象身份反查会话 id（app 级 'login' 认证路由用）：fromPartition 同分区返回
    * 同一实例，apply 时捕获的实例可直接身份命中；未 apply 过的会话走 storagePath 路径
@@ -110,6 +116,7 @@ export interface SessionProxyEngine {
 
 export interface SessionProxyEngineDeps {
   extensionProxyFile?: string
+  resolveManagedProxy?: (id: string) => Promise<ManagedSessionProxyRoute | null>
   isSessionUsable?: (target: Session) => boolean
   /** 分区串单源（registry 的 partitionFor）：本模块禁止自拼分区字面量 */
   partitionFor: (id: string) => string
@@ -136,7 +143,13 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
   void ready.catch(() => undefined)
   const effective = new Map<
     string,
-    { key: string; native: ProxyConfig; marker?: string; owner?: string }
+    {
+      key: string
+      native: ProxyConfig
+      marker?: string
+      owner?: string
+      managed?: ExtensionProxyConfig
+    }
   >()
   const listeners = new Set<(target: Session) => void>()
   const errorListeners = new Set<(target: Session, error: string) => void>()
@@ -210,11 +223,12 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
   }
   function detailsFor(id: string, target: Session, extension: string): ExtensionProxyDetails {
     const winner = selected(id, target)
+    const managed = effective.get(id)?.managed
     return {
-      value: desired(id, target, applied.get(id)),
+      value: managed ?? desired(id, target, applied.get(id)),
       incognitoSpecific: false,
       levelOfControl:
-        applied.get(id) || missingOwner(id, target)
+        managed || applied.get(id) || missingOwner(id, target)
           ? 'not_controllable'
           : winner
             ? winner[0] === extension
@@ -306,12 +320,14 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
           callback({})
           return
         }
+        const current = effective.get(id)
         if (
           dead.has(id) ||
           failedClosed.has(id) ||
-          (!applied.get(id) && missingOwner(id, target)) ||
+          (!current?.managed && !applied.get(id) && missingOwner(id, target)) ||
           applying.has(id) ||
-          (!applied.get(id) &&
+          (!current?.managed &&
+            !applied.get(id) &&
             [...(suspended.get(id) ?? [])].some(
               (extension) => records[id]?.[extension] && !target.extensions.getExtension(extension)
             ))
@@ -319,7 +335,6 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
           callback({ cancel: true })
           return
         }
-        const current = effective.get(id)
         if (!current?.marker || !/^https?:|^wss?:/.test(request.url)) {
           callback({})
           return
@@ -355,7 +370,8 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       void locked(async () => {
         await ready
         if (dead.has(id)) return
-        await applyEffective(id, target, applied.get(id))
+        const fallbackMode = effective.get(id)?.native.mode === 'system' ? 'system' : 'direct'
+        await applyEffective(id, target, applied.get(id), records, fallbackMode)
         emit(target)
       }).catch(() => console.warn('[proxy] 扩展生命周期变化后的代理应用失败'))
     }
@@ -387,28 +403,69 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       target.webRequest?.onErrorOccurred(null)
     })
   }
+  async function blockManagedRoute(id: string, target: Session): Promise<void> {
+    failedClosed.add(id)
+    effective.delete(id)
+    syncRequestGuard(id, target)
+    // 即使采集器暂时占用了请求钩子，原生分区也应停在拒绝连接的路由。
+    await target
+      .setProxy({
+        mode: 'fixed_servers',
+        proxyRules: 'http://127.0.0.1:1',
+        proxyBypassRules: '<-loopback>'
+      })
+      .catch(() => undefined)
+    await target.closeAllConnections().catch(() => undefined)
+  }
+
   async function applyEffective(
     id: string,
     target: Session,
     manual: SessionProxyConfig | null | undefined,
-    source = records
+    source = records,
+    defaultMode: 'direct' | 'system' = 'direct'
   ): Promise<void> {
     if (dead.has(id)) throw new Error('SESSION_RETIRED')
-    const config = desired(id, target, manual, source),
-      key = JSON.stringify(config)
+    const route = await deps.resolveManagedProxy?.(id).catch(async (error: unknown) => {
+      await blockManagedRoute(id, target)
+      throw error
+    })
+    if (dead.has(id)) throw new Error('SESSION_RETIRED')
+    const winner = selected(id, target, source)
+    const config = desired(id, target, manual, source)
+    const managed: ExtensionProxyConfig | undefined = route
+      ? {
+          mode: 'fixed_servers',
+          rules: {
+            singleProxy: { scheme: 'http', host: '127.0.0.1', port: route.port },
+            bypassList: ['<-loopback>']
+          }
+        }
+      : undefined
+    const selectedConfig = managed ?? (!manual && !winner ? { mode: defaultMode } : config)
+    const key = route ? route.key : JSON.stringify(selectedConfig)
     const previous = effective.get(id)
-    const owner = manual ? undefined : selected(id, target, source)?.[0]
+    const owner = managed || manual ? undefined : winner?.[0]
+    const expectedRoute = route ? `PROXY 127.0.0.1:${route.port}` : undefined
+    const resolveRoute = (): Promise<string> =>
+      bounded(target.resolveProxy('https://msb-route-validation.invalid/'), 5000)
+
     if (previous?.key === key && !failedClosed.has(id)) {
-      previous.owner = owner
-      return
+      // 分区配置可能在外部被重置。路由签名命中时仍以 Chromium 解析为准。
+      if (!expectedRoute || (await resolveRoute().catch(() => '')) === expectedRoute) {
+        previous.owner = owner
+        return
+      }
     }
-    const next = await materialize(config)
+    const next = await materialize(selectedConfig)
     applying.add(id)
     syncRequestGuard(id, target)
     try {
       await target.setProxy(next.native)
       await target.closeAllConnections()
-      effective.set(id, { key, ...next, owner })
+      if (expectedRoute && (await resolveRoute()) !== expectedRoute)
+        throw new Error('MANAGED_PROXY_ROUTE_MISMATCH')
+      effective.set(id, { key, ...next, owner, managed })
       if (next.marker) {
         const result = await bounded(
           target.resolveProxy('http://msb-pac-validation.invalid/'),
@@ -419,7 +476,11 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       }
       failedClosed.delete(id)
     } catch (error) {
-      // 回滚同样等原生落定；回滚失败保留强制标记或封闭状态，不能悄悄直连。
+      // 受保护的分区不能在代理装配失败时退回 direct。
+      if (managed || previous?.managed) {
+        await blockManagedRoute(id, target)
+        throw error
+      }
       try {
         if (previous) {
           await target.setProxy(previous.native)
@@ -439,6 +500,23 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       syncRequestGuard(id, target)
     }
   }
+
+  async function refreshManagedProxy(id: string): Promise<void> {
+    return locked(async () => {
+      if (dead.has(id)) throw new Error('SESSION_RETIRED')
+      const target = session.fromPartition(deps.partitionFor(id))
+      await ready.catch(async (error: unknown) => {
+        await blockManagedRoute(id, target)
+        throw error
+      })
+      appliedSessions.set(id, target)
+      knownIds.add(id)
+      wire(id, target)
+      await applyEffective(id, target, applied.get(id), records, 'system')
+      emit(target)
+    })
+  }
+
   async function applySessionProxy(id: string, config: SessionProxyConfig | null): Promise<void> {
     return locked(async () => {
       await ready
@@ -499,6 +577,8 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
       try {
         await saveExtensionProxyRecords(deps.extensionProxyFile, next)
       } catch (error) {
+        // 扩展记录落盘失败时，已验证的代理池路由仍独立有效。
+        if (effective.get(id)?.managed) throw error
         applying.add(id)
         try {
           await target.setProxy(oldEffective?.native ?? { mode: 'direct' })
@@ -675,6 +755,14 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
     return locked(async () => {
       await ready
       if (dead.has(id)) throw new Error('SESSION_RETIRED')
+      if (
+        effective.get(id)?.managed ||
+        failedClosed.has(id) ||
+        (await deps.resolveManagedProxy?.(id))
+      ) {
+        const target = session.fromPartition('proxy-draft-probe', { cache: false })
+        return probeOnSession(null, target, config)
+      }
       const target = session.fromPartition(deps.partitionFor(id))
       return probeOnSession(id, target, config)
     })
@@ -711,7 +799,8 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
         await ready
         const id = findSessionIdBySession(target)
         if (id && !dead.has(id) && reapply) {
-          await applyEffective(id, target, applied.get(id))
+          const fallbackMode = effective.get(id)?.native.mode === 'system' ? 'system' : 'direct'
+          await applyEffective(id, target, applied.get(id), records, fallbackMode)
           emit(target)
         }
       }),
@@ -731,6 +820,7 @@ export function createSessionProxyEngine(deps: SessionProxyEngineDeps): SessionP
     },
     forgetUnloadedExtensionProxies,
     applySessionProxy,
+    refreshManagedProxy,
     findSessionIdBySession,
     getCredentials,
     probeExitIpForId,

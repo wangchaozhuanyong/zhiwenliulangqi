@@ -769,6 +769,7 @@ app.whenReady().then(async () => {
   // checkProxyExitIp）及下方 app 级 login 认证共用同一实例
   const engine = createSessionProxyEngine({
     partitionFor,
+    resolveManagedProxy: (id) => cloudDockRuntime?.resolveManagedProxy(id) ?? Promise.resolve(null),
     isSessionUsable: (target) => !isExtensionSessionUnavailable(target),
     extensionProxyFile: join(app.getPath('userData'), 'extensions/proxy-settings.json'),
     idsProvider: () => knownSessionIds

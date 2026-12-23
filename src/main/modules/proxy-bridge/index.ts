@@ -4,13 +4,13 @@
 // 2. Resilient DNS（dns.resolve4 + dns.lookup + 公共 DNS 兜底）+ 多 IP 阶梯竞速直连（自动锁定低延迟网关 IP）
 // 3. 标准 HTTP/1.x Content-Length & chunked 帧解析（收齐即刻返回，不被 CDN Keep-Alive 拖死）
 
-import { session } from 'electron'
+import { createHash } from 'node:crypto'
 import dns from 'node:dns/promises'
 import http from 'node:http'
 import net from 'node:net'
 import tls from 'node:tls'
 import type { ProxyPoolProtocol } from '../../../shared/modules'
-import { partitionFor } from '../../browser/registry'
+import type { ManagedSessionProxyRoute } from '../../browser/proxy'
 
 export interface UpstreamProxyCredentials {
   id: string
@@ -772,7 +772,8 @@ export async function probeUpstreamProxy(
 
 export interface ProxyBridgeService {
   applyForSession(sessionId: string): Promise<boolean>
-  refreshSessions(sessionIds: string[]): Promise<void>
+  refreshSessions(sessionIds: string[]): Promise<Set<string>>
+  resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null>
   ensureLocalPort(sessionId: string): Promise<number>
   disposeSession(sessionId: string): void
   disposeAll(): void
@@ -783,24 +784,11 @@ export function createProxyBridgeService(deps: {
     proxy: UpstreamProxyCredentials | null
     killSwitchEnabled: boolean
   }
+  refreshManagedProxy: (sessionId: string) => Promise<void>
   onSessionApplied?: (sessionId: string) => void
   onSessionReadyToConnect?: (sessionId: string) => void
 }): ProxyBridgeService {
-  const servers = new Map<string, { server: http.Server; port: number }>()
-  /** 记录每个会话当前已落地的代理路由签名，避免未变更时重复 closeAllConnections 击穿 HTTP/2 长连接池 */
-  const appliedRouteKeyBySession = new Map<string, string>()
-
-  function buildRouteKey(
-    localPort: number | null,
-    proxy: UpstreamProxyCredentials | null,
-    killSwitchEnabled: boolean
-  ): string {
-    if (localPort === null) return 'system'
-    const up = proxy
-      ? `${proxy.id}|${proxy.protocol}|${proxy.host}:${proxy.port}|${proxy.enabled ? 1 : 0}|${proxy.status}|${proxy.username}`
-      : 'none'
-    return `bridge:${localPort}|ks:${killSwitchEnabled ? 1 : 0}|${up}`
-  }
+  const servers = new Map<string, Promise<{ server: http.Server; port: number }>>()
 
   function createSessionServer(sessionId: string): Promise<{ server: http.Server; port: number }> {
     const server = http.createServer((req, res) => {
@@ -983,71 +971,72 @@ export function createProxyBridgeService(deps: {
   }
 
   async function ensureLocalPort(sessionId: string): Promise<number> {
-    const existing = servers.get(sessionId)
-    if (existing) return existing.port
-    const created = await createSessionServer(sessionId)
-    servers.set(sessionId, created)
-    return created.port
+    let pending = servers.get(sessionId)
+    if (!pending) {
+      pending = createSessionServer(sessionId)
+      servers.set(sessionId, pending)
+    }
+    try {
+      return (await pending).port
+    } catch (error) {
+      if (servers.get(sessionId) === pending) servers.delete(sessionId)
+      throw error
+    }
+  }
+
+  async function resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null> {
+    const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
+    if (!proxy && !killSwitchEnabled) return null
+    const port = await ensureLocalPort(sessionId)
+    const passwordDigest = proxy?.password
+      ? createHash('sha256').update(proxy.password).digest('hex').slice(0, 12)
+      : ''
+    const upstream = proxy
+      ? [
+          proxy.id,
+          proxy.protocol,
+          proxy.host,
+          proxy.port,
+          proxy.enabled,
+          proxy.status,
+          proxy.username,
+          passwordDigest
+        ]
+      : null
+    return { port, key: JSON.stringify(['bridge', port, killSwitchEnabled, upstream]) }
   }
 
   async function applyForSession(sessionId: string): Promise<boolean> {
     deps.onSessionApplied?.(sessionId)
     const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
-    if (!proxy && !killSwitchEnabled) {
-      return false
-    }
-    const localPort = await ensureLocalPort(sessionId)
-    const nextKey = buildRouteKey(localPort, proxy, killSwitchEnabled)
-    if (appliedRouteKeyBySession.get(sessionId) === nextKey) {
-      return true
-    }
-    const targetSession = session.fromPartition(partitionFor(sessionId))
-    // 使用单代理全协议通配规则（不限 http/https，兜住 ws/wss/ftp 等全部协议），同时禁用 loopback 绕过
-    await targetSession.setProxy({
-      proxyRules: `http://127.0.0.1:${localPort}`,
-      proxyBypassRules: '<-loopback>'
-    })
-    await targetSession.closeAllConnections()
-    appliedRouteKeyBySession.set(sessionId, nextKey)
+    if (!proxy && !killSwitchEnabled) return false
+    await deps.refreshManagedProxy(sessionId)
     return true
   }
 
-  async function refreshSessions(sessionIds: string[]): Promise<void> {
+  async function refreshSessions(sessionIds: string[]): Promise<Set<string>> {
+    const applied = new Set<string>()
     for (const id of sessionIds) {
       try {
-        const handled = await applyForSession(id)
-        if (!handled) {
-          const prevKey = appliedRouteKeyBySession.get(id)
-          if (prevKey !== 'system') {
-            const targetSession = session.fromPartition(partitionFor(id))
-            await targetSession.setProxy({ mode: 'system' })
-            await targetSession.closeAllConnections()
-            appliedRouteKeyBySession.set(id, 'system')
-          }
-        }
+        deps.onSessionApplied?.(id)
+        await deps.refreshManagedProxy(id)
+        applied.add(id)
         const { proxy, killSwitchEnabled } = deps.resolveUpstream(id)
-        const canConnect = Boolean(
-          (proxy && proxy.enabled && proxy.status !== 'offline') || !killSwitchEnabled
-        )
-        if (canConnect) {
+        if ((proxy && proxy.enabled && proxy.status !== 'offline') || !killSwitchEnabled) {
           deps.onSessionReadyToConnect?.(id)
         }
-      } catch (error) {
-        console.warn(`[clouddock:proxy-bridge] 刷新会话 ${id} 代理路由失败:`, error)
+      } catch {
+        console.warn(`[clouddock:proxy-bridge] 刷新会话 ${id} 代理路由失败`)
       }
     }
+    return applied
   }
 
   function disposeSession(sessionId: string): void {
-    appliedRouteKeyBySession.delete(sessionId)
-    const entry = servers.get(sessionId)
-    if (!entry) return
+    const pending = servers.get(sessionId)
+    if (!pending) return
     servers.delete(sessionId)
-    try {
-      entry.server.close()
-    } catch {
-      // ignore
-    }
+    void pending.then(({ server }) => server.close()).catch(() => undefined)
   }
 
   function disposeAll(): void {
@@ -1059,6 +1048,7 @@ export function createProxyBridgeService(deps: {
   return {
     applyForSession,
     refreshSessions,
+    resolveManagedProxy,
     ensureLocalPort,
     disposeSession,
     disposeAll

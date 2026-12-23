@@ -570,8 +570,19 @@ export function createProxyPoolModule(deps: {
       return { ok: false, sessionId: payload.sessionId, proxyId: payload.proxyId, error: errorMsg }
     }
 
-    await deps.getBridge()?.refreshSessions([payload.sessionId])
+    const applied = await deps.getBridge()?.refreshSessions([payload.sessionId])
     await broadcastPoolAndMeta()
+    if (
+      !applied?.has(payload.sessionId) ||
+      deps.storage.getCached().accountMeta[payload.sessionId]?.proxyId !== payload.proxyId
+    ) {
+      return {
+        ok: false,
+        sessionId: payload.sessionId,
+        proxyId: payload.proxyId,
+        error: '窗口代理路由未生效，请重试应用代理'
+      }
+    }
     return { ok: true, sessionId: payload.sessionId, proxyId: payload.proxyId, overbound }
   }
 
@@ -674,16 +685,22 @@ export function createProxyPoolModule(deps: {
       }
     })
 
-    if (assignments.length > 0) {
-      await deps.getBridge()?.refreshSessions(assignments.map((a) => a.sessionId))
-      await broadcastPoolAndMeta()
+    if (assignments.length === 0) {
+      return { assignedCount: 0, skippedCount, insufficientCount, assignments }
     }
 
+    const applied = await deps.getBridge()?.refreshSessions(assignments.map((a) => a.sessionId))
+    await broadcastPoolAndMeta()
+    const currentMeta = deps.storage.getCached().accountMeta
+    const verified = assignments.filter(
+      ({ sessionId, proxyId }) =>
+        applied?.has(sessionId) && currentMeta[sessionId]?.proxyId === proxyId
+    )
     return {
-      assignedCount: assignments.length,
+      assignedCount: verified.length,
       skippedCount,
       insufficientCount,
-      assignments
+      assignments: verified
     }
   }
 
