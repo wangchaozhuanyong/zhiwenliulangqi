@@ -1048,9 +1048,11 @@ export function createVtApiModule(deps: {
       pushTimeline('handle_policy', 'info', `已提交项目 ${projectId} 组织策略变更，等待生效…`)
       const settleStart = Date.now()
       let settledOk = false
+      let settlePoll = 0
       while (!signal.aborted && Date.now() - settleStart < 35_000) {
-        await abortableSleep(2600, signal)
-        const postPol = await waitAndInspectPolicy(true, 9000)
+        await abortableSleep(settlePoll === 0 ? 1500 : 2800, signal)
+        const postPol = await waitAndInspectPolicy(settlePoll > 0, 9000)
+        settlePoll += 1
         if (!postPol || signal.aborted) return 'paused'
         if (postPol.alreadyAllowsTarget) {
           settledOk = true

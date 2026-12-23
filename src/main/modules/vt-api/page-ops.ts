@@ -1101,9 +1101,11 @@ export async function inspectOrgPolicyPage(wc: WebContents): Promise<OrgPolicyIn
       enforcementState = 'enforced';
     }
 
+    const allPageServices = extractServices(bodyText);
     const alreadyAllowsTarget =
       enforcementState === 'not_enforced' ||
-      configuredAllowedServices.includes(targetService);
+      configuredAllowedServices.includes(targetService) ||
+      allPageServices.includes(targetService);
 
     // 仅检测已配置规则中的真实复杂条件（Rule 2 / 非空条件表达式 / 父级合并）
     let isComplex = false;
@@ -2532,88 +2534,201 @@ export async function applyOrgPolicyServiceAppendOnce(
       };
     }
 
-    // 5A. 若参数编辑在独立抽屉/弹窗内，先点抽屉内的「保存 / 应用 / 确定 / 完成」并等待其关闭
+    // 5A. 若参数编辑在独立抽屉/弹窗内，点击抽屉底部的「保存 / 应用 / 确定 / 完成」并严格等待抽屉关闭且表格已写入目标服务
+    const findOverlaySaveBtns = () => {
+      const ov = findParamEditorOverlay();
+      const pool = [];
+      if (ov) pool.push(...findButtons(ov));
+      const cdk = document.querySelector('.cdk-overlay-container');
+      if (cdk) pool.push(...findButtons(cdk));
+      // 也兼容直接挂在页面右侧的 cfc-panel / mat-drawer 脚部按钮（仅排除主表单底部「设置政策」）
+      for (const p of document.querySelectorAll('cfc-panel, mat-drawer')) {
+        if (!isVisible(p)) continue;
+        if (/政策来源|policy\\s*source|继承父资源的政策/i.test(p.innerText || '')) continue;
+        pool.push(...findButtons(p));
+      }
+      return dedupNested(pool).filter((el) =>
+        /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
+      );
+    };
+
     const openOverlay = findParamEditorOverlay();
     if (openOverlay) {
-      const findOverlaySaveBtns = () => {
-        const inPanel = findButtons(openOverlay).filter((el) =>
-          /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
-        );
-        if (inPanel.length > 0) return inPanel;
-        const cdk = document.querySelector('.cdk-overlay-container');
-        return cdk
-          ? findButtons(cdk).filter((el) =>
-              /^(?:保存|儲存|应用|套用|确定|確定|完成|更新|save|apply|ok|done|update)$/i.test(labelOf(el))
-            )
-          : [];
-      };
       let usableConfirm = findOverlaySaveBtns().filter((b) => !isDisabled(b));
-      for (let w = 0; w < 5 && usableConfirm.length === 0; w += 1) {
-        await sleep(400);
+      for (let w = 0; w < 6 && usableConfirm.length === 0; w += 1) {
+        await sleep(350);
         usableConfirm = findOverlaySaveBtns().filter((b) => !isDisabled(b));
       }
-      if (usableConfirm.length > 0) {
-        const btn = usableConfirm[usableConfirm.length - 1];
-        btn.scrollIntoView?.({ block: 'center' });
-        btn.click();
-        for (let w = 0; w < 10; w += 1) {
-          await sleep(350);
-          if (!findParamEditorOverlay()) break;
-        }
+      if (usableConfirm.length === 0) {
+        const ovBtns = findButtons(openOverlay).map((b) => labelOf(b) + (isDisabled(b) ? '(禁用)' : '')).filter(Boolean).slice(0, 10);
+        return {
+          ok: false,
+          reason: 'disabled',
+          detail: '参数编辑抽屉中未找到可用的「保存」按钮 [阶段=抽屉保存 | 按钮=' + ovBtns.join('/') + ']'
+        };
+      }
+      const btn = usableConfirm[usableConfirm.length - 1];
+      btn.scrollIntoView?.({ block: 'center' });
+      btn.click();
+      for (let w = 0; w < 12; w += 1) {
+        await sleep(350);
+        if (!findParamEditorOverlay()) break;
+      }
+      if (findParamEditorOverlay()) {
+        const errEl = [...document.querySelectorAll('mat-error, .mat-mdc-form-field-error, [role="alert"]')].filter(isVisible);
+        const errTxt = errEl.map((e) => (e.innerText || '').trim()).filter(Boolean).join(' | ').slice(0, 120);
+        return {
+          ok: false,
+          reason: 'not_found',
+          detail: '点击参数抽屉「保存」后抽屉未关闭 [阶段=抽屉保存' + (errTxt ? ' | 错误=' + errTxt : '') + ']'
+        };
       }
     }
 
-    // 5B. 确认规则卡片内的「完成 / Done / 应用 / 确定」按钮（若页面底部另有「设置政策」，也可先确认内层「保存」）
-    const hasOuterSetPolicy = () =>
-      findButtons().some((el) => /^(?:设置政策|設定政策|set\\s*policy)$/i.test(labelOf(el)));
-    for (let c = 0; c < 3; c += 1) {
-      const innerRe = hasOuterSetPolicy()
-        ? /^(?:完成|done|应用|套用|apply|确定|確定|ok|保存|儲存|save)$/i
-        : /^(?:完成|done|应用|套用|apply|确定|確定|ok)$/i;
-      const doneBtn = findButtons().find((el) => innerRe.test(labelOf(el)));
-      if (doneBtn && !isDisabled(doneBtn)) {
-        doneBtn.scrollIntoView?.({ block: 'center' });
-        doneBtn.click();
-        await sleep(650);
-      } else {
-        break;
+    // 核对规则卡参数表 allowedServices 行已经包含全部目标服务（确保参数保存确实生效到规则卡片）
+    const rowAfterParamSave = findAllowedServicesRow();
+    if (rowAfterParamSave) {
+      const rowLower = (rowAfterParamSave.innerText || '').toLowerCase();
+      const missingInRow = desiredServices.filter((s) => !rowLower.includes(s));
+      if (missingInRow.length > 0) {
+        return {
+          ok: false,
+          reason: 'not_found',
+          detail: '参数抽屉关闭后，规则参数表 allowedServices 行未显示 ' + missingInRow.join(', ') + ' [阶段=核对参数行]'
+        };
       }
     }
 
-    // 6. 点击页面底部「设置政策 / Set policy / 保存 / Save」提交一次（短等表单校验解锁按钮）
-    const findSaveBtns = () =>
-      findButtons().filter((el) =>
-        /^(?:设置政策|設定政策|保存|儲存|set\\s*policy|save)$/i.test(labelOf(el))
+    // 5B. 点击规则卡片底部的「完成 / Done」收起并提交该条规则
+    const findRuleDoneBtn = () =>
+      findButtons().find((el) =>
+        !el.closest('nav, [role="navigation"], header') &&
+        /^(?:完成|done|应用|套用|apply|确定|確定|ok)$/i.test(labelOf(el))
       );
-    let saveBtns = findSaveBtns();
+    for (let c = 0; c < 3; c += 1) {
+      const doneBtn = findRuleDoneBtn();
+      if (!doneBtn) break;
+      if (isDisabled(doneBtn)) {
+        await sleep(450);
+        continue;
+      }
+      doneBtn.scrollIntoView?.({ block: 'center' });
+      doneBtn.click();
+      await sleep(750);
+    }
+
+    // 6. 点击页面底部「设置政策 / Set policy」提交一次（绝不在存在「设置政策」时误点其它「保存」按钮）
+    const findExplicitSetPolicyBtns = () =>
+      findButtons().filter((el) => /^(?:设置政策|設定政策|set\\s*policy)$/i.test(labelOf(el)));
+    const findFallbackSaveBtns = () =>
+      findButtons().filter((el) => /^(?:保存|儲存|save)$/i.test(labelOf(el)));
+    const getPolicySubmitBtns = () => {
+      const explicit = findExplicitSetPolicyBtns();
+      return explicit.length > 0 ? explicit : findFallbackSaveBtns();
+    };
+
+    let saveBtns = getPolicySubmitBtns();
     let usableSaves = saveBtns.filter((b) => !isDisabled(b));
-    for (let w = 0; w < 6 && usableSaves.length === 0; w += 1) {
-      await sleep(500);
-      saveBtns = findSaveBtns();
+    for (let w = 0; w < 8 && usableSaves.length === 0; w += 1) {
+      await sleep(450);
+      saveBtns = getPolicySubmitBtns();
       usableSaves = saveBtns.filter((b) => !isDisabled(b));
     }
     if (saveBtns.length === 0) {
-      return { ok: false, reason: 'not_found', detail: '未找到策略提交按钮（设置政策 / Save）' };
+      return { ok: false, reason: 'not_found', detail: '未找到策略提交按钮（设置政策 / Set policy） [阶段=提交政策]' };
     }
     if (usableSaves.length === 0) {
-      return { ok: false, reason: 'disabled', detail: '策略提交按钮处于禁用状态，请人工检查表单校验' };
+      const remDone = findRuleDoneBtn();
+      const errTxt = [...document.querySelectorAll('mat-error, .mat-mdc-form-field-error, [role="alert"]')]
+        .filter(isVisible)
+        .map((e) => (e.innerText || '').trim())
+        .filter(Boolean)
+        .join(' | ')
+        .slice(0, 120);
+      return {
+        ok: false,
+        reason: 'disabled',
+        detail:
+          '「设置政策」按钮仍处于禁用状态 [阶段=提交政策 | 仍有完成按钮=' +
+          (remDone ? '是' : '否') +
+          (errTxt ? ' | 错误=' + errTxt : '') +
+          ']'
+      };
     }
+
     const finalSave = usableSaves[usableSaves.length - 1];
     finalSave.scrollIntoView?.({ block: 'center' });
+    await sleep(200);
     finalSave.click();
-    await sleep(1100);
 
-    // 若弹出二次确认弹窗（如「确认设置政策」），单次确认
-    const confirmDlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
-    if (confirmDlgs.length === 1) {
-      const dlgBtns = findButtons(confirmDlgs[0]).filter((el) =>
-        /^(?:设置政策|設定政策|确认|確認|保存|儲存|set\\s*policy|confirm|save)$/i.test(labelOf(el))
-      );
-      if (dlgBtns.length === 1 && !isDisabled(dlgBtns[0])) {
-        dlgBtns[0].click();
-        await sleep(800);
+    // 等待 Google Cloud 实际完成策略 RPC 提交并离开 /edit（最多 15 秒）；期间自动单次确认二次弹窗，并捕获报错提示
+    let confirmDlgClicked = false;
+    let leftEditPage = false;
+    let savedToastSeen = false;
+    for (let w = 0; w < 36; w += 1) {
+      await sleep(420);
+      if (!/\\/edit(?:\\?|#|$)/i.test(location.href || '')) {
+        leftEditPage = true;
+        break;
+      }
+
+      // 若弹出二次确认弹窗（如「确认设置政策」），仅单次确认
+      if (!confirmDlgClicked) {
+        const confirmDlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+        if (confirmDlgs.length === 1) {
+          const dlgBtns = findButtons(confirmDlgs[0]).filter((el) =>
+            /^(?:设置政策|設定政策|确认|確認|确定|確定|继续|繼續|保存|儲存|set\\s*policy|confirm|continue|ok|save)$/i.test(
+              labelOf(el)
+            )
+          );
+          const usableDlgBtns = dlgBtns.filter((b) => !isDisabled(b));
+          if (usableDlgBtns.length >= 1) {
+            usableDlgBtns[usableDlgBtns.length - 1].click();
+            confirmDlgClicked = true;
+            await sleep(600);
+            continue;
+          }
+        }
+      }
+
+      const snackbars = [...document.querySelectorAll('.mat-mdc-snack-bar-container, cfc-notification-bar, [role="status"], [role="alert"]')]
+        .filter(isVisible)
+        .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
+        .filter(Boolean);
+      const snackText = snackbars.join(' | ');
+      if (/已更新政策|已设置政策|已保存|policy\\s*(?:updated|saved|set)/i.test(snackText)) {
+        savedToastSeen = true;
+        break;
+      }
+      if (/失败|失敗|无法|無法|错误|錯誤|无权|無權|permission|denied|failed|error|invalid/i.test(snackText)) {
+        return {
+          ok: false,
+          reason: 'error',
+          detail: '提交「设置政策」后 Google 返回报错：' + snackText.slice(0, 180)
+        };
       }
     }
+
+    if (!leftEditPage && !savedToastSeen) {
+      const dlgInfo = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
+        .filter(isVisible)
+        .map((d) => (d.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80))
+        .join(' ; ');
+      const curBtns = findButtons()
+        .filter((el) => !el.closest('nav, header, [role="navigation"], cfc-left-nav'))
+        .map((el) => labelOf(el) + (isDisabled(el) ? '(禁用)' : ''))
+        .filter((t) => Boolean(t) && !/帮助|排序依据|结算/.test(t))
+        .slice(0, 14);
+      return {
+        ok: false,
+        reason: 'not_found',
+        detail:
+          '已点击「设置政策」但 15 秒内未离开编辑页 [阶段=等待提交生效' +
+          (dlgInfo ? ' | 弹窗=' + dlgInfo : '') +
+          ' | 按钮=' + curBtns.join('/') + ']'
+      };
+    }
+
     return { ok: true };
   })()`)) as ClickActionOutcome
 }
