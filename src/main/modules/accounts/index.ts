@@ -109,6 +109,9 @@ export function createCloudDockAccountsModule(deps: {
       if (typeof payload.allowDirectBypass === 'boolean') {
         entry.allowDirectBypass = payload.allowDirectBypass
       }
+      if (typeof payload.manualProxyOnly === 'boolean') {
+        entry.manualProxyOnly = payload.manualProxyOnly
+      }
       if (
         payload.accountStatus === 'active' ||
         payload.accountStatus === 'need_login' ||
@@ -256,6 +259,7 @@ export function createCloudDockAccountsModule(deps: {
           preferredCountry: item.preferredCountry,
           pinned: false,
           proxyId: null,
+          manualProxyOnly: Boolean(db.settings.defaultNewWindowManualProxyOnly),
           fingerprintSeed: generateFingerprintSeed(),
           accountStatus: 'active',
           createdAt: now,

@@ -250,6 +250,22 @@ export default function WorkbenchSidebar({
             message.error(`切换本地直连失败：${err instanceof Error ? err.message : String(err)}`)
           }
         })()
+      } else if (payload.key === 'toggleManualProxyOnly') {
+        const curMeta = useCloudDockStore.getState().accountMeta[target.id]
+        const nextManual = !curMeta?.manualProxyOnly
+        void updateAccountMeta({ sessionId: target.id, manualProxyOnly: nextManual })
+          .then(() => {
+            if (nextManual) {
+              message.success(
+                `「${target.name}」已锁定为「🔒 仅手动指定 IP」，不再参与随机 / 一键自动分配`
+              )
+            } else {
+              message.success(`「${target.name}」已恢复允许自动分配代理`)
+            }
+          })
+          .catch((err) => {
+            message.error(`更新代理锁定状态失败：${err instanceof Error ? err.message : String(err)}`)
+          })
       } else if (payload.key === 'runVtApi') {
         useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtApi(target.id).then((res) => {
@@ -958,11 +974,19 @@ export default function WorkbenchSidebar({
             style={{ width: '100%' }}
             onClick={async () => {
               const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
+              const skipParts: string[] = []
+              if ((res.skippedManualOnlyCount ?? 0) > 0) {
+                skipParts.push(`已跳过 ${res.skippedManualOnlyCount} 个「仅手动指定 IP」账号`)
+              }
+              if ((res.skippedDirectBypassCount ?? 0) > 0) {
+                skipParts.push(`已跳过 ${res.skippedDirectBypassCount} 个直连免熔断账号`)
+              }
+              const skipText = skipParts.length > 0 ? `（${skipParts.join('，')}）` : ''
               if (res.assignedCount === 0 && res.insufficientCount === 0) {
-                message.info('当前全部窗口均已绑定在线代理')
+                message.info(`当前没有需要自动匹配的窗口${skipText}`)
               } else {
                 message.success(
-                  `自动匹配完成：已绑定 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}`
+                  `自动匹配完成：已绑定 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipText}`
                 )
               }
             }}
@@ -1021,6 +1045,7 @@ export default function WorkbenchSidebar({
                 s.note ? `备注: ${s.note}` : '',
                 trimmedEmail ? `邮箱: ${trimmedEmail}` : '',
                 meta?.bankCard ? `银行卡: ${meta.bankCard}` : '',
+                meta?.manualProxyOnly ? '代理策略: 🔒 仅手动指定 IP（不参与自动分配）' : '',
                 b?.gcpBalance !== null && b?.gcpBalance !== undefined
                   ? `GCP: ${b.gcpBalance < 0 ? '欠' : '余'}${formatCurrencyAmount(Math.abs(b.gcpBalance), gCur, { compact: true })}`
                   : '',
@@ -1178,12 +1203,17 @@ export default function WorkbenchSidebar({
                               ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
                               : { cursor: 'pointer' }
                         }
-                        title="点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）"
+                        title={
+                          meta?.manualProxyOnly
+                            ? '🔒 已锁定「仅手动指定 IP」（不参与自动/随机分配），点击手动指定或修改代理'
+                            : '点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）'
+                        }
                         onClick={(e) => {
                           e.stopPropagation()
                           openProxyPicker(s.id)
                         }}
                       >
+                        {meta?.manualProxyOnly ? '🔒 ' : ''}
                         {!boundPx
                           ? meta?.allowDirectBypass
                             ? '直连·免熔断'
@@ -1279,12 +1309,17 @@ export default function WorkbenchSidebar({
                             ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
                             : { cursor: 'pointer' }
                       }
-                      title="点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）"
+                      title={
+                        meta?.manualProxyOnly
+                          ? '🔒 已锁定「仅手动指定 IP」（不参与自动/随机分配），点击手动指定或修改代理'
+                          : '点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）'
+                      }
                       onClick={(e) => {
                         e.stopPropagation()
                         openProxyPicker(s.id)
                       }}
                     >
+                      {meta?.manualProxyOnly ? '🔒 ' : ''}
                       {!boundPx
                         ? meta?.allowDirectBypass
                           ? '直连·免熔断'

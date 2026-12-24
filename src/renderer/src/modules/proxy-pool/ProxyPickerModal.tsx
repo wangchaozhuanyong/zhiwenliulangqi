@@ -33,6 +33,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
   const settings = useCloudDockStore((s) => s.settings)
   const bindProxyToSession = useCloudDockStore((s) => s.bindProxyToSession)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
+  const rotateSessionIp = useCloudDockStore((s) => s.rotateSessionIp)
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const sessions = useSessionsStore((s) => s.sessions)
@@ -58,6 +59,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
     ? (proxies.find((p) => p.id === targetBoundProxyId) ?? null)
     : null
   const targetDirectBypass = Boolean(sessionId && accountMeta[sessionId]?.allowDirectBypass)
+  const targetManualProxyOnly = Boolean(sessionId && accountMeta[sessionId]?.manualProxyOnly)
 
   const pickerOpenKey = `${sessionId ?? ''}\0${targetBoundProxyId ?? ''}\0${targetDirectBypass ? '1' : '0'}`
   const [prevPickerKey, setPrevPickerKey] = useState(pickerOpenKey)
@@ -194,17 +196,57 @@ export default function ProxyPickerModal(): React.JSX.Element {
     if (!sessionId) return
     setSubmitting(true)
     try {
+      // 先开启直连免熔断再解绑代理，避免中间毫秒窗口触发硬熔断 502 闪烁
+      await updateAccountMeta({ sessionId, allowDirectBypass: true })
       if (targetBoundProxyId !== null) {
         const res = await bindProxyToSession({ sessionId, proxyId: null })
         if (!res.ok) {
-          message.error(res.error || '切换直连失败')
+          message.error(res.error || '解除原代理失败')
           return
         }
       }
-      await updateAccountMeta({ sessionId, allowDirectBypass: true })
-      message.warning('已仅对当前窗口放行本机直连（其他账号仍受断连硬熔断保护）')
+      message.success('已仅对当前窗口切换为本地直连（跟随电脑当前网络 IP，不影响其他账号硬熔断）')
       closeProxyPicker()
     } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleToggleManualProxyOnly = async (checked: boolean): Promise<void> => {
+    if (!sessionId) return
+    setSubmitting(true)
+    try {
+      await updateAccountMeta({ sessionId, manualProxyOnly: checked })
+      message.success(
+        checked
+          ? '已锁定为「仅手动指定 IP」：该窗口不再参与任何一键自动/随机分配'
+          : '已解除「仅手动指定」限制：该窗口恢复参与自动分配'
+      )
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleRotateIpNow = async (): Promise<void> => {
+    if (!sessionId) return
+    setSubmitting(true)
+    const hide = message.loading('正在提取并测活新 IP...', 0)
+    try {
+      const res = await rotateSessionIp(sessionId)
+      if (!res.ok) {
+        message.warning(res.error || '换新 IP 失败')
+        return
+      }
+      const ipText =
+        res.oldExitIp && res.newExitIp && res.oldExitIp !== res.newExitIp
+          ? `${res.oldExitIp} → ${res.newExitIp}`
+          : res.newExitIp || res.proxyName || '新出口'
+      message.success(
+        `已换新 IP：${ipText}${res.country ? ` (${res.country})` : ''}${res.latencyMs ? ` · ${res.latencyMs}ms` : ''}（连接池已热重置）`
+      )
+      closeProxyPicker()
+    } finally {
+      hide()
       setSubmitting(false)
     }
   }
@@ -257,11 +299,22 @@ export default function ProxyPickerModal(): React.JSX.Element {
             paddingTop: 4
           }}
         >
-          <Checkbox checked={forceOverbind} onChange={(e) => setForceOverbind(e.target.checked)}>
-            <span style={{ fontSize: 12, color: 'var(--cd-amber)', fontWeight: 500 }}>
-              允许强制超绑（突破单 IP 上限）
-            </span>
-          </Checkbox>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+            <Checkbox checked={forceOverbind} onChange={(e) => setForceOverbind(e.target.checked)}>
+              <span style={{ fontSize: 12, color: 'var(--cd-amber)', fontWeight: 500 }}>
+                允许强制超绑（突破单 IP 上限）
+              </span>
+            </Checkbox>
+            <Checkbox
+              checked={targetManualProxyOnly}
+              disabled={submitting}
+              onChange={(e) => void handleToggleManualProxyOnly(e.target.checked)}
+            >
+              <span style={{ fontSize: 12, color: 'var(--cd-purple)', fontWeight: 500 }}>
+                🔒 仅手动指定 IP（不参与自动分配）
+              </span>
+            </Checkbox>
+          </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {targetBoundProxyId !== null && (
@@ -336,27 +389,41 @@ export default function ProxyPickerModal(): React.JSX.Element {
           </div>
         </div>
 
-        {targetDirectBypass ? (
-          <button
-            type="button"
-            className="cd-btn cd-btn-green"
-            style={{ height: 30, padding: '0 12px', fontWeight: 600, flexShrink: 0 }}
-            disabled={submitting}
-            onClick={() => void handleRestoreKillSwitch()}
-          >
-            🛡️ 恢复本窗口硬熔断
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="cd-btn cd-btn-amber"
-            style={{ height: 30, padding: '0 12px', fontWeight: 600, flexShrink: 0 }}
-            disabled={submitting}
-            onClick={() => void handleEnableDirectBypass()}
-          >
-            仅此窗口直连（免熔断）
-          </button>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {targetBoundProxy && (
+            <button
+              type="button"
+              className="cd-btn cd-btn-soft"
+              style={{ height: 30, padding: '0 10px', fontWeight: 600 }}
+              disabled={submitting}
+              title="自动刷新动态会话 / 提取接口或切到同国家新空位"
+              onClick={() => void handleRotateIpNow()}
+            >
+              🔄 换新 IP
+            </button>
+          )}
+          {targetDirectBypass ? (
+            <button
+              type="button"
+              className="cd-btn cd-btn-green"
+              style={{ height: 30, padding: '0 12px', fontWeight: 600, flexShrink: 0 }}
+              disabled={submitting}
+              onClick={() => void handleRestoreKillSwitch()}
+            >
+              🛡️ 恢复本窗口硬熔断
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="cd-btn cd-btn-amber"
+              style={{ height: 30, padding: '0 12px', fontWeight: 600, flexShrink: 0 }}
+              disabled={submitting}
+              onClick={() => void handleEnableDirectBypass()}
+            >
+              仅此窗口直连（免熔断）
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 区域 2：单行筛选 + 自动匹配工具条 */}
@@ -502,6 +569,11 @@ export default function ProxyPickerModal(): React.JSX.Element {
                       }}
                     >
                       <span className={`cd-badge ${meta.cls}`}>{meta.label}</span>
+                      {p.manualOnly && (
+                        <span className="cd-badge cd-badge-purple" title="专用 IP（不参与自动分配）">
+                          🔒 专用
+                        </span>
+                      )}
                       <strong style={{ fontSize: 13, color: 'var(--cd-text)' }}>{p.name}</strong>
                       <span className="cd-mono" style={{ fontSize: 11.5, color: 'var(--cd-text-muted)' }}>
                         {p.protocol.toUpperCase()} · {p.host}:{p.port}

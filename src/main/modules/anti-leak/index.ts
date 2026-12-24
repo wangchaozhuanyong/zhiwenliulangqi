@@ -232,6 +232,8 @@ interface ActiveExternalInstance {
   binaryPath: string
   profileDir: string
   cdpPort: number
+  launchedProxyMode: 'bridged' | 'direct'
+  launchedProxyPort?: number
   child: ChildProcess
   pollTimer: ReturnType<typeof setInterval> | null
   lastSnapshot: NormalizedTransferCookie[]
@@ -1821,34 +1823,70 @@ export function createAntiLeakModule(deps: {
       : []
     const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : defaultUrls
 
-    // 若同一账号同一内核的外置窗口当前仍在运行，直接复用其 CDP 端口同步非 Google Cookie 并打开目标页，同时置顶该窗口
+    const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
+
+    // 若同一账号同一内核的外置窗口当前仍在运行：
+    // - 代理路由一致（或原为 bridged 现切为直连——本地桥已支持直连透明转发）：直接复用并置顶；
+    // - 若原为「直连（未带 --proxy-server）」而现在已绑代理/开启熔断：严禁复用以防漏本机 IP，先安全关闭旧进程再带新代理桥重开！
     const liveSameProfile = (activeExternalInstances.get(sessionId) ?? []).find(
       (x) => x.profileDir === profileDir && x.child.exitCode === null && !x.child.killed
     )
     if (liveSameProfile) {
-      const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
-        port: liveSameProfile.cdpPort,
-        workbenchCookies: nonGoogleWorkbenchCookies,
-        urlsToOpen: urls,
-        closeInitialBlank: false
-      })
-      activateProcessWindowOnMac(liveSameProfile.child.pid)
-      if (pushed) {
-        let localProxyPort: number | undefined
-        if (proxy || killSwitchEnabled) {
-          localProxyPort = await deps.proxyBridge.ensureLocalPort(sessionId)
+      const proxyUpgradeRequired =
+        liveSameProfile.launchedProxyMode === 'direct' && wantProxyMode === 'bridged'
+      if (!proxyUpgradeRequired) {
+        const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
+          port: liveSameProfile.cdpPort,
+          workbenchCookies: nonGoogleWorkbenchCookies,
+          urlsToOpen: urls,
+          closeInitialBlank: false
+        })
+        activateProcessWindowOnMac(liveSameProfile.child.pid)
+        if (pushed) {
+          let localProxyPort: number | undefined
+          if (wantProxyMode === 'bridged') {
+            localProxyPort =
+              liveSameProfile.launchedProxyPort ?? (await deps.proxyBridge.ensureLocalPort(sessionId))
+          }
+          return {
+            ok: true,
+            pid: liveSameProfile.child.pid,
+            localProxyPort,
+            profileDir,
+            fingerprintSeedInt: env.fingerprintSeedInt,
+            engineName,
+            autoSyncOnExit: true,
+            pushedCookieCount: pushed.pushedCount,
+            reusedExisting: true
+          }
         }
-        return {
-          ok: true,
-          pid: liveSameProfile.child.pid,
-          localProxyPort,
-          profileDir,
-          fingerprintSeedInt: env.fingerprintSeedInt,
-          engineName,
-          autoSyncOnExit: true,
-          pushedCookieCount: pushed.pushedCount,
-          reusedExisting: true
-        }
+      } else {
+        // 安全结束旧的直连进程并等待退出释放 SingletonLock，确保新开窗口 100% 走代理桥
+        await new Promise<void>((resolve) => {
+          let done = false
+          const finish = (): void => {
+            if (done) return
+            done = true
+            clearTimeout(killTimer)
+            clearTimeout(giveUpTimer)
+            resolve()
+          }
+          liveSameProfile.child.once('exit', finish)
+          try {
+            liveSameProfile.child.kill('SIGTERM')
+          } catch {
+            finish()
+            return
+          }
+          const killTimer = setTimeout(() => {
+            try {
+              if (liveSameProfile.child.exitCode === null) liveSameProfile.child.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+          }, 1200)
+          const giveUpTimer = setTimeout(finish, 2000)
+        })
       }
     }
 
@@ -1916,6 +1954,8 @@ export function createAntiLeakModule(deps: {
         binaryPath,
         profileDir,
         cdpPort,
+        launchedProxyMode: wantProxyMode,
+        launchedProxyPort: localProxyPort,
         child,
         pollTimer: null,
         lastSnapshot: [],

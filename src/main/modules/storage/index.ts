@@ -445,6 +445,10 @@ function normalizeSettings(raw: Partial<CloudDockSettings> | undefined): CloudDo
     raw.defaultNewWindowProxyMode === 'unbound'
       ? raw.defaultNewWindowProxyMode
       : 'direct_bypass'
+  base.defaultNewWindowManualProxyOnly =
+    typeof raw.defaultNewWindowManualProxyOnly === 'boolean'
+      ? raw.defaultNewWindowManualProxyOnly
+      : false
   if (typeof raw.killSwitchEnabled === 'boolean') base.killSwitchEnabled = raw.killSwitchEnabled
   if (typeof raw.blockWebRtcLeak === 'boolean') base.blockWebRtcLeak = raw.blockWebRtcLeak
   if (typeof raw.autoGeoSync === 'boolean') base.autoGeoSync = raw.autoGeoSync

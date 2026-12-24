@@ -87,6 +87,9 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
     (settings.defaultStartupUrls ?? []).join('\n')
   )
   const [saveAsDefault, setSaveAsDefault] = useState(false)
+  const [manualProxyOnly, setManualProxyOnly] = useState(() =>
+    Boolean(settings.defaultNewWindowManualProxyOnly)
+  )
   const [pinned, setPinned] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
@@ -178,19 +181,25 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
         await updateAccountMeta({
           sessionId: newSessionId,
           allowDirectBypass: true,
+          manualProxyOnly,
           ...(pinned ? { pinned: true } : {})
         })
         proxySummary = '，已设为本窗口直连（免熔断）'
       }
 
-      if (pinned && proxyMode !== 'direct_bypass') {
-        await updateAccountMeta({ sessionId: newSessionId, pinned: true })
+      if (proxyMode !== 'direct_bypass' && (pinned || manualProxyOnly !== Boolean(settings.defaultNewWindowManualProxyOnly))) {
+        await updateAccountMeta({
+          sessionId: newSessionId,
+          ...(pinned ? { pinned: true } : {}),
+          manualProxyOnly
+        })
       }
 
       if (saveAsDefault) {
         await updateSettings({
           defaultStartupUrls: resolvedStartupUrls,
-          ...(proxyMode !== 'manual' ? { defaultNewWindowProxyMode: proxyMode } : {})
+          ...(proxyMode !== 'manual' ? { defaultNewWindowProxyMode: proxyMode } : {}),
+          defaultNewWindowManualProxyOnly: manualProxyOnly
         })
       }
 
@@ -512,7 +521,14 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           />
         </div>
 
-        <div className="cd-create-opts">
+        <div className="cd-create-opts" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <Checkbox
+            checked={manualProxyOnly}
+            onChange={(e) => setManualProxyOnly(e.target.checked)}
+            style={{ fontSize: 12 }}
+          >
+            🔒 仅手动指定 IP（不参与一键自动/随机分配）
+          </Checkbox>
           <Checkbox
             checked={saveAsDefault}
             onChange={(e) => setSaveAsDefault(e.target.checked)}

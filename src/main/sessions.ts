@@ -78,6 +78,8 @@ interface SessionIpcDeps {
   checkProxyExitIp(id: string, proxy: SessionProxyConfig): Promise<ProxyCheckResult>
   /** 主窗解析（行原生菜单 sender 白名单判据；macOS 关窗期间为 null → 请求拒绝） */
   getMainWindow: () => BrowserWindow | null
+  /** 查询某账号是否已锁定为「仅手动指定 IP（不参与自动分配）」 */
+  isManualProxyOnly?: (id: string) => boolean
 }
 
 /** id 自增序列（模块级，跨多次 create 递增） */
@@ -925,6 +927,17 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
           new MenuItem({
             label: t('sessions.sessionRow.menu.directConnect'),
             click: () => dispatch('directConnect')
+          })
+        )
+        const manualOnly = Boolean(deps.isManualProxyOnly?.(id))
+        menu.append(
+          new MenuItem({
+            label: t(
+              manualOnly
+                ? 'sessions.sessionRow.menu.unsetManualProxyOnly'
+                : 'sessions.sessionRow.menu.setManualProxyOnly'
+            ),
+            click: () => dispatch('toggleManualProxyOnly')
           })
         )
       }

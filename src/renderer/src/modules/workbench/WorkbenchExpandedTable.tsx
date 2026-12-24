@@ -106,6 +106,7 @@ export default function WorkbenchExpandedTable(
   const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
   const togglePin = useCloudDockStore((s) => s.togglePin)
+  const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const sleepSession = useCloudDockStore((s) => s.sleepSession)
@@ -312,14 +313,41 @@ export default function WorkbenchExpandedTable(
 
   const handleBatchAutoProxy = async (): Promise<void> => {
     if (validSelectedIds.length === 0) return
+    const eligibleIds = validSelectedIds.filter((id) => !accountMeta[id]?.manualProxyOnly)
+    const skippedManual = validSelectedIds.length - eligibleIds.length
+    if (eligibleIds.length === 0) {
+      message.info(`所选 ${skippedManual} 个账号均已锁定「🔒 仅手动指定 IP」，已跳过自动分配`)
+      return
+    }
     setBatchBusy(true)
     try {
       const res = await autoMatchProxies({
-        sessionIds: validSelectedIds,
+        sessionIds: eligibleIds,
         onlyUnboundOrOffline: true
       })
+      const skipTail =
+        skippedManual > 0 ? `，已跳过 ${skippedManual} 个「仅手动指定 IP」账号` : ''
       message.success(
-        `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}`
+        `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipTail}`
+      )
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const handleBatchSetManualProxyOnly = async (manualOnly: boolean): Promise<void> => {
+    if (validSelectedIds.length === 0) return
+    setBatchBusy(true)
+    try {
+      await Promise.all(
+        validSelectedIds.map((sessionId) =>
+          updateAccountMeta({ sessionId, manualProxyOnly: manualOnly })
+        )
+      )
+      message.success(
+        manualOnly
+          ? `已将 ${validSelectedIds.length} 个账号设为「🔒 仅手动指定 IP」，不参与随机/一键自动分配`
+          : `已为 ${validSelectedIds.length} 个账号恢复允许自动分配代理`
       )
     } finally {
       setBatchBusy(false)
@@ -554,6 +582,26 @@ export default function WorkbenchExpandedTable(
               className="cd-btn"
               style={{ height: 26 }}
               disabled={batchBusy}
+              title="将勾选账号锁定为「仅手动指定 IP」，不会参与一键/随机自动分配"
+              onClick={() => void handleBatchSetManualProxyOnly(true)}
+            >
+              🔒 仅手动IP
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 26 }}
+              disabled={batchBusy}
+              title="解除「仅手动指定 IP」锁定，恢复允许自动分配代理"
+              onClick={() => void handleBatchSetManualProxyOnly(false)}
+            >
+              🔓 允许自动IP
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 26 }}
+              disabled={batchBusy}
               onClick={() => void handleBatchSleep()}
             >
               批量休眠
@@ -774,12 +822,17 @@ export default function WorkbenchExpandedTable(
                               ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
                               : { cursor: 'pointer' }
                         }
-                        title="点击更换或绑定代理"
+                        title={
+                          meta?.manualProxyOnly
+                            ? '🔒 已锁定「仅手动指定 IP」（不参与自动分配），点击手动更换或绑定代理'
+                            : '点击更换或绑定代理'
+                        }
                         onClick={(e) => {
                           e.stopPropagation()
                           openProxyPicker(s.id)
                         }}
                       >
+                        {meta?.manualProxyOnly ? '🔒 ' : ''}
                         {!boundPx
                           ? meta?.allowDirectBypass
                             ? '直连·免熔断'

@@ -39,6 +39,7 @@ export interface UpdateProxyPayload {
   maxBindings?: number
   refreshApiUrl?: string
   enabled?: boolean
+  manualOnly?: boolean
 }
 
 export interface BindProxyPayload {
@@ -64,6 +65,8 @@ export interface AutoMatchProxiesPayload {
 export interface AutoMatchProxiesResult {
   assignedCount: number
   skippedCount: number
+  skippedManualOnlyCount?: number
+  skippedDirectBypassCount?: number
   insufficientCount: number
   assignments: Array<{ sessionId: string; proxyId: string; proxyName: string }>
 }

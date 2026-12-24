@@ -102,6 +102,8 @@ export interface CloudDockSettings {
   defaultStartupUrls?: string[]
   /** 新建窗口默认代理绑定策略：direct_bypass = 不默认绑定（本地直连），unbound = 不默认绑定（留空受熔断），auto = 自动匹配代理空位 */
   defaultNewWindowProxyMode?: NewWindowProxyMode
+  /** 新建窗口默认开启「仅手动指定 IP」（开启后新建账号绝不参与一键自动/随机分配代理） */
+  defaultNewWindowManualProxyOnly?: boolean
   killSwitchEnabled: boolean
   blockWebRtcLeak: boolean
   autoGeoSync: boolean
@@ -122,6 +124,7 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   autoOpenDualTabs: false,
   defaultStartupUrls: [],
   defaultNewWindowProxyMode: 'direct_bypass',
+  defaultNewWindowManualProxyOnly: false,
   killSwitchEnabled: true,
   blockWebRtcLeak: true,
   autoGeoSync: false,
@@ -144,6 +147,8 @@ export interface AccountMeta {
   proxyId: string | null
   /** 仅针对当前窗口放行本机直连（豁免全局断连硬熔断拦截；默认为 false） */
   allowDirectBypass?: boolean
+  /** 锁定为「仅手动指定 IP」：不参与任何一键自动/随机分配代理，只有手动绑定时才调用指定代理 */
+  manualProxyOnly?: boolean
   fingerprintSeed: string
   accountStatus: AccountHealthStatus
   createdAt: number
@@ -172,6 +177,8 @@ export interface ProxyRecord {
   lastCheckedAt: number | null
   lastError?: string
   enabled: boolean
+  /** 专用代理锁：开启后仅允许手动指派绑定，不参与任何自动/随机分配 */
+  manualOnly?: boolean
   createdAt: number
 }
 
@@ -244,6 +251,7 @@ export interface UpdateAccountMetaPayload {
   preferredCountry?: string
   pinned?: boolean
   allowDirectBypass?: boolean
+  manualProxyOnly?: boolean
   accountStatus?: AccountHealthStatus
 }
 

@@ -509,6 +509,7 @@ export function createProxyPoolModule(deps: {
         target.refreshApiUrl = payload.refreshApiUrl.trim().slice(0, 300)
       }
       if (typeof payload.enabled === 'boolean') target.enabled = payload.enabled
+      if (typeof payload.manualOnly === 'boolean') target.manualOnly = payload.manualOnly
 
       affectedSessionIds = Object.values(db.accountMeta)
         .filter((m) => m.proxyId === payload.id)
@@ -641,6 +642,8 @@ export function createProxyPoolModule(deps: {
 
     const assignments: Array<{ sessionId: string; proxyId: string; proxyName: string }> = []
     let skippedCount = 0
+    let skippedManualOnlyCount = 0
+    let skippedDirectBypassCount = 0
     let insufficientCount = 0
 
     await deps.storage.mutate((db) => {
@@ -672,10 +675,15 @@ export function createProxyPoolModule(deps: {
           db.accountMeta[sessionId] = meta
         }
 
-        // 批量一键自动匹配时，尊重用户显式标记为「本窗口直连（免熔断）」的窗口，不强行覆盖；
-        // 若用户在该窗口自己的代理选择器内点「自动匹配」，则明确传入 sessionIds，为其绑定代理并恢复熔断保护
+        // 批量一键自动匹配时，严格跳过两类账号：① 显式标记为「本窗口直连（免熔断）」；② 锁定为「仅手动指定 IP」
         if (!payload?.sessionIds && meta.allowDirectBypass) {
           skippedCount += 1
+          skippedDirectBypassCount += 1
+          continue
+        }
+        if (!payload?.sessionIds && meta.manualProxyOnly) {
+          skippedCount += 1
+          skippedManualOnlyCount += 1
           continue
         }
 
@@ -691,10 +699,10 @@ export function createProxyPoolModule(deps: {
           continue
         }
 
-        // 挑选候选代理：启用 + 非离线 + 未满上限
+        // 挑选候选代理：启用 + 非离线 + 非专用锁（manualOnly 代理仅允许手动绑定）+ 未满上限
         const candidates = db.proxies
           .filter((p) => {
-            if (!p.enabled || p.status === 'offline') return false
+            if (!p.enabled || p.status === 'offline' || p.manualOnly) return false
             if (p.id === meta.proxyId) return false
             return (counts.get(p.id) ?? 0) < p.maxBindings
           })
@@ -731,7 +739,14 @@ export function createProxyPoolModule(deps: {
     })
 
     if (assignments.length === 0) {
-      return { assignedCount: 0, skippedCount, insufficientCount, assignments }
+      return {
+        assignedCount: 0,
+        skippedCount,
+        skippedManualOnlyCount,
+        skippedDirectBypassCount,
+        insufficientCount,
+        assignments
+      }
     }
 
     const applied = await deps.getBridge()?.refreshSessions(assignments.map((a) => a.sessionId))
@@ -744,6 +759,8 @@ export function createProxyPoolModule(deps: {
     return {
       assignedCount: verified.length,
       skippedCount,
+      skippedManualOnlyCount,
+      skippedDirectBypassCount,
       insufficientCount,
       assignments: verified
     }
@@ -1175,7 +1192,7 @@ export function createProxyPoolModule(deps: {
 
     const candidates = db.proxies
       .filter((p) => {
-        if (!p.enabled || p.status === 'offline') return false
+        if (!p.enabled || p.status === 'offline' || p.manualOnly) return false
         if (currentProxy && p.id === currentProxy.id) return false
         return (boundCounts.get(p.id) ?? 0) < p.maxBindings
       })

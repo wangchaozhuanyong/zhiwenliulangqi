@@ -104,16 +104,24 @@ export function assessAccountLifecycle(params: {
   if (!hasHealthyProxy || !hasBankCard) {
     const setupReasons: string[] = []
     if (!hasHealthyProxy) {
-      setupReasons.push(meta?.allowDirectBypass ? '直连待绑代理' : '待绑代理')
+      setupReasons.push(
+        meta?.manualProxyOnly
+          ? '仅手动指定IP'
+          : meta?.allowDirectBypass
+            ? '直连待绑代理'
+            : '待绑代理'
+      )
     }
     if (!hasBankCard) {
       setupReasons.push('待填银行卡')
     }
     const actionHint =
       !hasHealthyProxy && !hasBankCard
-        ? '点击代理标签绑定独立代理，并右键补填银行卡'
+        ? '点击代理标签手动绑定独立代理，并右键补填银行卡'
         : !hasHealthyProxy
-          ? '点击代理标签或「一键自动匹配空位代理」绑定独立 IP'
+          ? meta?.manualProxyOnly
+            ? '已锁定「仅手动指定 IP」，点击代理标签手动挑选一条 IP 绑定'
+            : '点击代理标签或「一键自动匹配空位代理」绑定独立 IP'
           : '点击「+ 填卡」或右键编辑补全绑定银行卡'
     return {
       stage: 'setup',

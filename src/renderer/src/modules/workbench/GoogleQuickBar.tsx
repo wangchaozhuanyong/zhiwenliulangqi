@@ -570,7 +570,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
                   ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
                   : undefined
               }
-              title={`WebRTC 禁泄: ${envProfile.webrtcBlocked ? '开启' : '关闭'} | 语言: ${envProfile.locale} | 时区: ${envProfile.timezone} | 固定指纹种子: #${envProfile.fingerprintSeedInt}`}
+              title={`WebRTC 禁泄: ${envProfile.webrtcBlocked ? '开启' : '关闭'} | 语言: ${envProfile.locale} | 采集/C++内核时区: ${envProfile.timezone} | 固定指纹种子: #${envProfile.fingerprintSeedInt}`}
             >
               {envProfile.webrtcBlocked ? '🛡️ WebRTC禁泄' : 'WebRTC默认'} · {envProfile.locale}
             </span>
@@ -581,7 +581,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
               type="button"
               className={`cd-proxy-capsule cd-mono ${
                 !activeProxy
-                  ? activeDirectBypass
+                  ? activeDirectBypass || !settings.killSwitchEnabled
                     ? 'overbound'
                     : 'offline'
                   : isProxyOffline
@@ -591,16 +591,27 @@ export default function GoogleQuickBar(): React.JSX.Element {
                       : ''
               }`}
               title={
-                !activeProxy && activeDirectBypass
-                  ? '当前窗口已单独放行本机直连（豁免全局硬熔断，不影响其他账号）；点击可切换代理 IP 或收回直连豁免'
-                  : '点击切换当前账号代理 IP（支持自动匹配、手动选 IP 或仅本窗口直连免熔断）'
+                !activeProxy
+                  ? activeDirectBypass
+                    ? '当前窗口已单独放行本地直连（跟随电脑当前网络 IP，豁免全局硬熔断）；点击可切换代理 IP 或收回直连豁免'
+                    : !settings.killSwitchEnabled
+                      ? '当前窗口未绑代理（全局硬熔断已关闭，当前走本地网络直连）；点击可绑定代理 IP'
+                      : '当前窗口未绑代理且受全局硬熔断保护（已阻断直连）；点击绑定代理 IP'
+                  : [
+                      `代理：${activeProxy.name} (${activeProxy.protocol.toUpperCase()} ${activeProxy.host}:${activeProxy.port})`,
+                      activeProxy.exitIp ? `当前出口 IP：${activeProxy.exitIp}` : '当前出口 IP：待测活',
+                      activeMeta?.manualProxyOnly ? '🔒 仅手动指定 IP（不参与自动分配）' : '',
+                      '点击切换代理 / 一键换新 IP'
+                    ]
+                      .filter(Boolean)
+                      .join('\n')
               }
               onClick={() => openProxyPicker(activeSession.id)}
             >
               <span
                 className={`cd-dot ${
                   !activeProxy
-                    ? activeDirectBypass
+                    ? activeDirectBypass || !settings.killSwitchEnabled
                       ? 'cd-dot-amber'
                       : 'cd-dot-red'
                     : isProxyOffline
@@ -611,10 +622,13 @@ export default function GoogleQuickBar(): React.JSX.Element {
                 }`}
               />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {activeMeta?.manualProxyOnly ? '🔒 ' : ''}
                 {!activeProxy
                   ? activeDirectBypass
                     ? '直连（已免熔断） · 点击选 IP'
-                    : '未绑代理 · 点击选 IP'
+                    : !settings.killSwitchEnabled
+                      ? '未绑代理（已直连） · 点击选 IP'
+                      : '未绑代理 · 点击选 IP'
                   : isProxyOffline
                     ? `⚠ ${activeProxy.country} 离线 · 点击换绑`
                     : `${activeProxy.country} · ${activeProxy.host} · ${activeProxy.boundCount}/${activeProxy.maxBindings}${activeProxy.latencyMs ? ` · ${activeProxy.latencyMs}ms` : ''}`}

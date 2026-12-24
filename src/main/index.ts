@@ -949,6 +949,7 @@ app.whenReady().then(async () => {
       }
     },
     getMainWindow: () => mainWindow,
+    isManualProxyOnly: (id: string) => cloudDockRuntime?.isManualProxyOnly(id) ?? false,
     onActiveChanged: (id: string | null): void => {
       created.switchSession(id)
     },

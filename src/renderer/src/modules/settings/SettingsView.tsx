@@ -523,6 +523,26 @@ export default function SettingsView(): React.JSX.Element {
               </button>
             </div>
           </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>新建账号默认锁定「🔒 仅手动指定 IP」</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                开启后，新建/导入的账号默认不参与任何「一键自动匹配/随机分配」，仅在手动指定时才绑定代理
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(settings.defaultNewWindowManualProxyOnly)}
+              onChange={(checked) => {
+                void updateSettings({ defaultNewWindowManualProxyOnly: checked })
+                message.success(
+                  checked
+                    ? '已开启：新建账号默认仅手动指定 IP（不参与自动分配）'
+                    : '已关闭：新建账号默认允许参与自动分配'
+                )
+              }}
+            />
+          </div>
         </div>
 
         {/* 代理池配额与硬熔断（Phase 2 接入生效） */}

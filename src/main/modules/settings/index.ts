@@ -177,6 +177,9 @@ export function createCloudDockSettingsModule(deps: {
       ) {
         db.settings.defaultNewWindowProxyMode = patch.defaultNewWindowProxyMode
       }
+      if (typeof patch.defaultNewWindowManualProxyOnly === 'boolean') {
+        db.settings.defaultNewWindowManualProxyOnly = patch.defaultNewWindowManualProxyOnly
+      }
       if (typeof patch.killSwitchEnabled === 'boolean') {
         db.settings.killSwitchEnabled = patch.killSwitchEnabled
       }
@@ -816,6 +819,10 @@ export function createCloudDockSettingsModule(deps: {
                 incoming.settings.defaultNewWindowProxyMode === 'unbound'
                   ? incoming.settings.defaultNewWindowProxyMode
                   : DEFAULT_CLOUDDOCK_SETTINGS.defaultNewWindowProxyMode,
+              defaultNewWindowManualProxyOnly:
+                typeof incoming.settings.defaultNewWindowManualProxyOnly === 'boolean'
+                  ? incoming.settings.defaultNewWindowManualProxyOnly
+                  : false,
               quickLinks: normalizeQuickLinks(incoming.settings.quickLinks),
               externalKernelPath: samePlatform
                 ? incoming.settings.externalKernelPath || curKernelPath
@@ -837,6 +844,10 @@ export function createCloudDockSettingsModule(deps: {
               incoming.settings.defaultNewWindowProxyMode === 'unbound'
             ) {
               db.settings.defaultNewWindowProxyMode = incoming.settings.defaultNewWindowProxyMode
+            }
+            if (typeof incoming.settings.defaultNewWindowManualProxyOnly === 'boolean') {
+              db.settings.defaultNewWindowManualProxyOnly =
+                incoming.settings.defaultNewWindowManualProxyOnly
             }
             if (
               db.settings.appName === DEFAULT_CLOUDDOCK_SETTINGS.appName &&

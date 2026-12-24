@@ -25,6 +25,8 @@ export const sessions: Dictionary['sessions'] = {
       move: 'Move to workspace…',
       rotateIp: 'Rotate New IP (Refresh Exit)',
       directConnect: 'Switch to Local Direct (No Proxy)',
+      setManualProxyOnly: 'Lock to Manual IP Only (Skip Auto-Assign)',
+      unsetManualProxyOnly: '✓ Manual IP Only (Click to Allow Auto-Assign)',
       runVtApi: 'Run VT API',
       runVtSaJson: 'Generate Vertex Service Account JSON (1 project)',
       runVtSaAuto3: 'Auto-Generate 3 Vertex JSONs (Full Auto)',

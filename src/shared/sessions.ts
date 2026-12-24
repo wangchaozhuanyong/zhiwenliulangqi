@@ -438,6 +438,7 @@ export type RowMenuActionKey =
   | 'proxy'
   | 'rotateIp'
   | 'directConnect'
+  | 'toggleManualProxyOnly'
   | 'runVtApi'
   | 'runVtSaJson'
   | 'runVtSaAuto3'

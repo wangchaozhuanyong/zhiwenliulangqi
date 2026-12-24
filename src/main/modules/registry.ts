@@ -23,6 +23,7 @@ import { assertMainWindowSender } from './ipc-guard'
 
 export interface CloudDockMainRuntime {
   getAppDisplayName(): string
+  isManualProxyOnly(sessionId: string): boolean
   applyCustomProxy(sessionId: string): Promise<boolean>
   resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null>
   onSessionsDeleted(ids: string[]): void
@@ -246,6 +247,8 @@ export async function registerCloudDockModules(deps: {
 
   return {
     getAppDisplayName: () => storage.getCached().settings.appName,
+    isManualProxyOnly: (sessionId: string) =>
+      Boolean(storage.getCached().accountMeta[sessionId]?.manualProxyOnly),
     resolveManagedProxy: proxyBridge.resolveManagedProxy,
     applyCustomProxy: async (sessionId: string) => {
       // 激活或换绑代理时同步执行防泄漏（WebRTC + 代理归属地语言对齐）

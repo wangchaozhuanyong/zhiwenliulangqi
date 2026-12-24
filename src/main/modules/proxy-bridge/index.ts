@@ -675,15 +675,12 @@ export async function probeUpstreamProxy(
         ok: true,
         latencyMs: Math.max(1, Date.now() - started),
         exitIp: parsed.ip,
-        country: typeof parsed.country === 'string' && parsed.country ? parsed.country : 'US',
+        country: typeof parsed.country === 'string' ? parsed.country.trim().toUpperCase() : '',
         region:
           (typeof parsed.city === 'string' && parsed.city) ||
           (typeof parsed.region === 'string' && parsed.region) ||
           '',
-        timezone:
-          typeof parsed.timezone === 'string' && parsed.timezone
-            ? parsed.timezone
-            : 'America/Los_Angeles'
+        timezone: typeof parsed.timezone === 'string' ? parsed.timezone.trim() : ''
       }
     }
     lastError = 'ipinfo.io 响应非预期 JSON'
@@ -714,15 +711,12 @@ export async function probeUpstreamProxy(
         latencyMs: Math.max(1, Date.now() - t2),
         exitIp: parsed.ip,
         country:
-          typeof parsed.country_code === 'string' && parsed.country_code
-            ? parsed.country_code
-            : 'US',
+          typeof parsed.country_code === 'string' ? parsed.country_code.trim().toUpperCase() : '',
         region:
           (typeof parsed.city === 'string' && parsed.city) ||
           (typeof parsed.region === 'string' && parsed.region) ||
           '',
-        timezone:
-          tzObj && typeof tzObj.id === 'string' && tzObj.id ? tzObj.id : 'America/Los_Angeles'
+        timezone: tzObj && typeof tzObj.id === 'string' ? tzObj.id.trim() : ''
       }
     }
   } catch (err) {
@@ -746,13 +740,14 @@ export async function probeUpstreamProxy(
     const body = await httpGetViaTunnel(proxy, 'api.ipify.org', 443, '/?format=json', true)
     const parsed = parseJsonBody(body)
     if (parsed && typeof parsed.ip === 'string' && parsed.ip) {
+      // api.ipify.org 仅提供出口 IP 不含地理位置，国家与时区留空以保留该代理原有国家/时区，绝不误覆盖成 US
       return {
         ok: true,
         latencyMs: Math.max(1, Date.now() - t3),
         exitIp: parsed.ip,
-        country: 'US',
+        country: '',
         region: '',
-        timezone: 'America/Los_Angeles'
+        timezone: ''
       }
     }
   } catch (err) {
@@ -820,7 +815,8 @@ export function createProxyBridgeService(deps: {
   function createSessionServer(sessionId: string): Promise<{ server: http.Server; port: number }> {
     const server = http.createServer((req, res) => {
       const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
-      if (!proxy || !proxy.enabled || proxy.status === 'offline') {
+      const directAllowed = !proxy && !killSwitchEnabled
+      if (!directAllowed && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
         res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' })
         res.end(
           killSwitchEnabled
@@ -841,17 +837,56 @@ export function createProxyBridgeService(deps: {
       const targetHost = targetUrl.hostname
       const targetPort = Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80)
 
-      if (proxy.protocol === 'http') {
-        void resolveHostIps(proxy.host)
+      // 当窗口已切换为「本地直连（免熔断）」且旧外置 Chrome 仍挂在本地转发桥端口时，透明直连转发而非返回 502 断网
+      if (directAllowed) {
+        const headers: http.OutgoingHttpHeaders = {}
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (!v || k.toLowerCase().startsWith('proxy-')) continue
+          headers[k] = v
+        }
+        const upReq = http.request(
+          {
+            host: targetHost,
+            port: targetPort,
+            method: req.method,
+            path: `${targetUrl.pathname || '/'}${targetUrl.search || ''}`,
+            headers
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode || 502, upRes.headers)
+            upRes.pipe(res)
+          }
+        )
+        upReq.on('socket', (sock) => trackSocket(sessionId, sock))
+        upReq.on('error', () => {
+          if (!res.headersSent) res.writeHead(502)
+          res.end('Direct HTTP forward error')
+        })
+        req.on('aborted', () => upReq.destroy())
+        res.on('close', () => {
+          if (!res.writableEnded) upReq.destroy()
+        })
+        req.pipe(upReq)
+        return
+      }
+
+      if (proxy!.protocol === 'http') {
+        void resolveHostIps(proxy!.host)
           .then((ips) => {
+            const memKey = `${proxy!.host}:${proxy!.port}`
+            const remembered = fastIpMemory.get(memKey)
+            const chosenHost =
+              remembered && remembered.expiresAt > Date.now() && ips.includes(remembered.ip)
+                ? remembered.ip
+                : ips[0] || proxy!.host
             const headers: http.OutgoingHttpHeaders = { ...req.headers }
-            if (proxy.username || proxy.password) {
-              headers['proxy-authorization'] = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64')}`
+            if (proxy!.username || proxy!.password) {
+              headers['proxy-authorization'] = `Basic ${Buffer.from(`${proxy!.username}:${proxy!.password}`).toString('base64')}`
             }
             const upReq = http.request(
               {
-                host: ips[0] || proxy.host,
-                port: proxy.port,
+                host: chosenHost,
+                port: proxy!.port,
                 method: req.method,
                 path: req.url,
                 headers
@@ -861,6 +896,7 @@ export function createProxyBridgeService(deps: {
                 upRes.pipe(res)
               }
             )
+            upReq.on('socket', (sock) => trackSocket(sessionId, sock))
             upReq.on('error', () => {
               if (!res.headersSent) res.writeHead(502)
               res.end('Upstream HTTP proxy error')
@@ -878,7 +914,7 @@ export function createProxyBridgeService(deps: {
         return
       }
 
-      void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
+      void openUpstreamTunnel(proxy!, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
         .then(({ socket: tunnelSocket, trailing }) => {
           trackSocket(sessionId, tunnelSocket)
           if (!res.socket || res.socket.destroyed) {
@@ -913,7 +949,8 @@ export function createProxyBridgeService(deps: {
         clientSocket.setNoDelay(true)
       }
       const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
-      if (!proxy || !proxy.enabled || proxy.status === 'offline') {
+      const directAllowed = !proxy && !killSwitchEnabled
+      if (!directAllowed && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
         clientSocket.write(
           killSwitchEnabled
             ? 'HTTP/1.1 502 CloudDock Kill-Switch Blocked\r\nConnection: close\r\n\r\n'
@@ -931,7 +968,14 @@ export function createProxyBridgeService(deps: {
       )
       const targetPort = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443
 
-      void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
+      const openTarget = directAllowed
+        ? connectTcpFast(targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS).then((socket) => ({
+            socket,
+            trailing: Buffer.alloc(0)
+          }))
+        : openUpstreamTunnel(proxy!, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
+
+      void openTarget
         .then(({ socket: upstreamSocket, trailing }) => {
           trackSocket(sessionId, upstreamSocket)
           if (clientSocket.destroyed) {
@@ -1040,9 +1084,9 @@ export function createProxyBridgeService(deps: {
   }
 
   async function applyForSession(sessionId: string): Promise<boolean> {
+    // 统一由托管引擎收口全部路由态（绑定代理 / 硬熔断阻断 / 本地直连走 system 继承电脑网络），
+    // 彻底消除“刚切换走 system、重启或休眠唤醒后退回 direct”的行为分裂。
     deps.onSessionApplied?.(sessionId)
-    const { proxy, killSwitchEnabled } = deps.resolveUpstream(sessionId)
-    if (!proxy && !killSwitchEnabled) return false
     await deps.refreshManagedProxy(sessionId)
     return true
   }

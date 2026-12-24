@@ -1,11 +1,12 @@
 // Phase 2 智能代理池中心：支持千条级代理池流畅分页管理 + 单 IP 限绑 1~1000 + 文件/文本/API 批量导入 + 10 并发测活（可中途停止）+ 清理离线
 import { useMemo, useRef, useState } from 'react'
-import { App as AntdApp, Checkbox, Input, InputNumber, Modal, Popconfirm, Select } from 'antd'
+import { App as AntdApp, Checkbox, Input, InputNumber, Modal, Popconfirm, Select, Switch } from 'antd'
 import {
   MAJOR_COUNTRIES,
   computeProxyPoolStats,
   formatCountryDisplay,
   type ProxyKind,
+  type ProxyPoolItem,
   type ProxyPoolProtocol
 } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
@@ -96,16 +97,40 @@ export default function ProxyPoolView(): React.JSX.Element {
   const [importing, setImporting] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
+  // 单条代理完整编辑弹窗
+  const [editingProxy, setEditingProxy] = useState<ProxyPoolItem | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editType, setEditType] = useState<ProxyKind>('dynamic_residential')
+  const [editProto, setEditProto] = useState<ProxyPoolProtocol>('socks5')
+  const [editHost, setEditHost] = useState('')
+  const [editPort, setEditPort] = useState<number>(1080)
+  const [editUser, setEditUser] = useState('')
+  const [editPass, setEditPass] = useState('')
+  const [editCountry, setEditCountry] = useState('US')
+  const [editMax, setEditMax] = useState<number>(3)
+  const [editApiUrl, setEditApiUrl] = useState('')
+  const [editEnabled, setEditEnabled] = useState(true)
+  const [editManualOnly, setEditManualOnly] = useState(false)
+  const [savingEdit, setSavingEdit] = useState(false)
+
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
 
   const stats = useMemo(() => {
     const slotStats = computeProxyPoolStats(proxies)
     const proxyById = new Map(proxies.map((p) => [p.id, p]))
-    const unboundOrOfflineAccs = sessions.filter((s) => {
-      const pid = accountMeta[s.id]?.proxyId
-      const p = pid ? proxyById.get(pid) : undefined
-      return !p || !p.enabled || p.status === 'offline'
-    }).length
+    let unboundOrOfflineAccs = 0
+    let directBypassAccs = 0
+    let manualOnlyAccs = 0
+    for (const s of sessions) {
+      const m = accountMeta[s.id]
+      if (m?.manualProxyOnly) manualOnlyAccs += 1
+      if (m?.allowDirectBypass && !m?.proxyId) directBypassAccs += 1
+      if (m?.allowDirectBypass || m?.manualProxyOnly) continue
+      const p = m?.proxyId ? proxyById.get(m.proxyId) : undefined
+      if (!p || !p.enabled || p.status === 'offline') {
+        unboundOrOfflineAccs += 1
+      }
+    }
     return {
       ...slotStats,
       total: slotStats.totalProxies,
@@ -114,7 +139,9 @@ export default function ProxyPoolView(): React.JSX.Element {
       staticCnt: slotStats.staticCount,
       dynCnt: slotStats.dynamicCount,
       mobCnt: slotStats.mobileCount,
-      unboundOrOfflineAccs
+      unboundOrOfflineAccs,
+      directBypassAccs,
+      manualOnlyAccs
     }
   }, [proxies, sessions, accountMeta])
 
@@ -331,14 +358,67 @@ export default function ProxyPoolView(): React.JSX.Element {
 
   const handleAutoAssignAll = async (): Promise<void> => {
     const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
+    const skipDetails: string[] = []
+    if (res.skippedManualOnlyCount) skipDetails.push(`仅手动指定 ${res.skippedManualOnlyCount} 个`)
+    if (res.skippedDirectBypassCount) skipDetails.push(`直连免熔断 ${res.skippedDirectBypassCount} 个`)
+    const skipTail = skipDetails.length > 0 ? `（已自动跳过：${skipDetails.join('、')}）` : ''
     if (res.assignedCount === 0 && res.insufficientCount === 0) {
-      message.info('所有窗口均已绑定可用代理，无需补配')
+      message.info(`所有参与自动分配的窗口均已就绪，无需补配${skipTail}`)
     } else if (res.insufficientCount > 0) {
       message.warning(
-        `已自动分配 ${res.assignedCount} 个窗口，仍有 ${res.insufficientCount} 个窗口因代理池空位不足未分配`
+        `已自动分配 ${res.assignedCount} 个窗口，仍有 ${res.insufficientCount} 个窗口因可自动分配的代理空位不足未分配${skipTail}`
       )
     } else {
-      message.success(`自动匹配完成：已为 ${res.assignedCount} 个窗口均衡分配可用代理`)
+      message.success(`自动匹配完成：已为 ${res.assignedCount} 个窗口均衡分配可用代理${skipTail}`)
+    }
+  }
+
+  const openEditProxy = (p: ProxyPoolItem): void => {
+    setEditingProxy(p)
+    setEditName(p.name)
+    setEditType(p.type)
+    setEditProto(p.protocol)
+    setEditHost(p.host)
+    setEditPort(p.port)
+    setEditUser(p.username)
+    setEditPass('')
+    setEditCountry(p.country || 'US')
+    setEditMax(p.maxBindings)
+    setEditApiUrl(p.refreshApiUrl || '')
+    setEditEnabled(p.enabled)
+    setEditManualOnly(Boolean(p.manualOnly))
+  }
+
+  const handleSaveEditProxy = async (): Promise<void> => {
+    if (!editingProxy) return
+    const host = editHost.trim()
+    if (!host) {
+      message.warning('代理主机地址不能为空')
+      return
+    }
+    setSavingEdit(true)
+    try {
+      await updateProxy({
+        id: editingProxy.id,
+        name: editName.trim() || editingProxy.name,
+        type: editType,
+        protocol: editProto,
+        host,
+        port: Math.max(1, Math.min(65535, Math.round(editPort || 1080))),
+        username: editUser.trim(),
+        ...(editPass ? { password: editPass } : {}),
+        country: editCountry || 'US',
+        maxBindings: Math.max(1, Math.min(1000, Math.round(editMax || 3))),
+        refreshApiUrl: editApiUrl.trim(),
+        enabled: editEnabled,
+        manualOnly: editManualOnly
+      })
+      message.success(`代理「${editName.trim() || editingProxy.name}」配置已保存并热生效`)
+      setEditingProxy(null)
+    } catch (err) {
+      message.error(`保存代理失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSavingEdit(false)
     }
   }
 
@@ -622,11 +702,17 @@ export default function ProxyPoolView(): React.JSX.Element {
 
         <div className="cd-card">
           <div className="cd-kpi-label">
-            <span>待分配 / 离线熔断账号</span>
-            <span className="cd-badge cd-badge-amber">需关注</span>
+            <span>待自动分配 / 离线账号</span>
+            <span
+              className={`cd-badge ${stats.unboundOrOfflineAccs > 0 ? 'cd-badge-amber' : 'cd-badge-green'}`}
+            >
+              {stats.unboundOrOfflineAccs > 0 ? '需关注' : '全部就绪'}
+            </span>
           </div>
           <div className="cd-kpi-val cd-num">{stats.unboundOrOfflineAccs}</div>
-          <div className="cd-kpi-sub">点击右上角一键自动匹配即可补齐</div>
+          <div className="cd-kpi-sub">
+            直连免熔断 {stats.directBypassAccs} · 仅手动指定 {stats.manualOnlyAccs}（均不参与随机分配）
+          </div>
         </div>
       </div>
 
@@ -972,8 +1058,24 @@ export default function ProxyPoolView(): React.JSX.Element {
                             </>
                           )}
                         </div>
-                        <div style={{ marginTop: 4 }}>
+                        <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                           <span className={`cd-badge ${meta.cls}`}>{meta.label}</span>
+                          {p.manualOnly && (
+                            <span
+                              className="cd-badge cd-badge-purple"
+                              title="专用 IP：不参与自动/随机分配，仅允许手动指定绑定"
+                            >
+                              🔒 专用
+                            </span>
+                          )}
+                          {!p.enabled && (
+                            <span
+                              className="cd-badge"
+                              style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
+                            >
+                              已停用
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -1172,6 +1274,14 @@ export default function ProxyPoolView(): React.JSX.Element {
                           <button
                             type="button"
                             className="cd-btn"
+                            title="编辑类型、协议、主机端口、账密、提取链接、启停与专用锁"
+                            onClick={() => openEditProxy(p)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="cd-btn"
                             onClick={() =>
                               void simulateProxyStatus(p.id, p.status === 'offline' ? 'online' : 'offline')
                             }
@@ -1326,6 +1436,175 @@ export default function ProxyPoolView(): React.JSX.Element {
           <Checkbox checked={importAutoTest} onChange={(e) => setImportAutoTest(e.target.checked)}>
             导入后在后台自动并发测活并识别出口 IP 与国家时区（千条导入建议先不勾，导入后再按需测活）
           </Checkbox>
+        </div>
+      </Modal>
+
+      {/* 单条代理完整编辑弹窗 */}
+      <Modal
+        title={`编辑代理 IP${editingProxy ? ` · ${editingProxy.name}` : ''}`}
+        open={editingProxy !== null}
+        confirmLoading={savingEdit}
+        onOk={() => void handleSaveEditProxy()}
+        onCancel={() => {
+          if (!savingEdit) setEditingProxy(null)
+        }}
+        okText="保存并热生效"
+        cancelText="取消"
+        width={580}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>代理名称</div>
+              <Input value={editName} maxLength={60} onChange={(e) => setEditName(e.target.value)} />
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>国家 / 地区</div>
+              <Select
+                showSearch
+                style={{ width: '100%' }}
+                value={editCountry}
+                onChange={setEditCountry}
+                options={COUNTRY_SELECT_OPTIONS}
+                filterOption={(input, opt) =>
+                  (opt?.searchText ?? '').includes(input.trim().toLowerCase())
+                }
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>代理类型</div>
+              <Select
+                style={{ width: '100%' }}
+                value={editType}
+                onChange={setEditType}
+                options={[
+                  { value: 'dynamic_residential', label: '动态住宅' },
+                  { value: 'static_residential', label: '静态住宅' },
+                  { value: 'mobile', label: '移动代理' }
+                ]}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>协议</div>
+              <Select
+                style={{ width: '100%' }}
+                value={editProto}
+                onChange={setEditProto}
+                options={[
+                  { value: 'socks5', label: 'SOCKS5' },
+                  { value: 'http', label: 'HTTP' },
+                  { value: 'https', label: 'HTTPS' }
+                ]}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>单 IP 限绑窗口</div>
+              <InputNumber
+                min={1}
+                max={1000}
+                style={{ width: '100%' }}
+                value={editMax}
+                onChange={(v) => setEditMax(v || 3)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>主机 / 网关地址</div>
+              <Input
+                value={editHost}
+                onChange={(e) => setEditHost(e.target.value)}
+                style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 12 }}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>端口</div>
+              <InputNumber
+                min={1}
+                max={65535}
+                style={{ width: '100%' }}
+                value={editPort}
+                onChange={(v) => setEditPort(v || 1080)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>用户名（可选）</div>
+              <Input
+                value={editUser}
+                onChange={(e) => setEditUser(e.target.value)}
+                style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                密码（留空则保持原密码不变）
+              </div>
+              <Input.Password
+                value={editPass}
+                onChange={(e) => setEditPass(e.target.value)}
+                placeholder="留空不修改原密码"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+              代理商提取 / 刷新 API 链接（可选 · 右键「一键换新 IP」时自动调用）
+            </div>
+            <Input
+              value={editApiUrl}
+              onChange={(e) => setEditApiUrl(e.target.value)}
+              placeholder="https://api.example.com/getip?..."
+              style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+            />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'var(--cd-bg-subtle)',
+              border: '1px solid var(--cd-border)'
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>🔒 设为专用 IP（不参与自动/随机分配）</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                开启后，其他账号点击「一键自动分配」绝不会抢占此 IP，只有手动指定时才会绑定
+              </div>
+            </div>
+            <Switch checked={editManualOnly} onChange={setEditManualOnly} />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'var(--cd-bg-subtle)',
+              border: '1px solid var(--cd-border)'
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>启用该代理</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                停用后该代理不可被分配，已绑定的窗口在硬熔断开启时会自动拦截直连
+              </div>
+            </div>
+            <Switch checked={editEnabled} onChange={setEditEnabled} />
+          </div>
         </div>
       </Modal>
     </div>
