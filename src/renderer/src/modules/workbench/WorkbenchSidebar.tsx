@@ -1,5 +1,5 @@
 // 百号谷歌账号左侧管理侧栏：搜索 / 分组新增与改名 / CSV 批量导入 / 双击与按钮原地改名 / Pin 常驻 / LRU 运行态指示
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Input, Modal, Checkbox } from 'antd'
 import {
   WORKSPACE_VIEW_ALL,
@@ -88,6 +88,7 @@ export default function WorkbenchSidebar({
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const batchImportAccounts = useCloudDockStore((s) => s.batchImportAccounts)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
+  const rotateSessionIp = useCloudDockStore((s) => s.rotateSessionIp)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
   const sidebarExpanded = useCloudDockStore((s) => s.sidebarExpanded)
@@ -112,6 +113,7 @@ export default function WorkbenchSidebar({
   const [pageSize, setPageSize] = useState(50)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingName, setEditingName] = useState('')
+  const rotatingIpIdsRef = useRef<Set<string>>(new Set())
 
   // 新建单个账号窗口预设弹窗状态
   const [createOpen, setCreateOpen] = useState(false)
@@ -177,6 +179,49 @@ export default function WorkbenchSidebar({
         )
       } else if (payload.key === 'proxy') {
         openProxyPicker(target.id)
+      } else if (payload.key === 'rotateIp') {
+        if (rotatingIpIdsRef.current.has(target.id)) {
+          message.info(`「${target.name}」正在换新 IP，请稍候...`)
+          return
+        }
+        rotatingIpIdsRef.current.add(target.id)
+        const hideLoading = message.loading(`正在为「${target.name}」提取并测活新 IP...`, 0)
+        void rotateSessionIp(target.id)
+          .then((res) => {
+            if (!res.ok) {
+              message.warning(res.error || '换新 IP 失败，请重试')
+              return
+            }
+            const ipChange =
+              res.oldExitIp && res.newExitIp && res.oldExitIp !== res.newExitIp
+                ? `${res.oldExitIp} → ${res.newExitIp}`
+                : res.newExitIp || res.proxyName || '新出口'
+            const metaTail = [
+              res.country || '',
+              res.latencyMs ? `${res.latencyMs}ms` : '',
+              res.clonedForIsolation ? '已独立分叉不干扰其他号' : ''
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            const modePrefix =
+              res.mode === 'session_rotated'
+                ? '已刷新动态会话并切到新 IP'
+                : res.mode === 'api_extracted'
+                  ? '已从提取接口拉取新 IP'
+                  : res.mode === 'pool_switched'
+                    ? `已切换至代理「${res.proxyName || '新代理'}」`
+                    : '已刷新动态代理出口'
+            message.success(
+              `${modePrefix}：${ipChange}${metaTail ? `（${metaTail}）` : ''}，连接池已热重置`
+            )
+          })
+          .catch((err) => {
+            message.error(`换新 IP 异常：${err instanceof Error ? err.message : String(err)}`)
+          })
+          .finally(() => {
+            hideLoading()
+            rotatingIpIdsRef.current.delete(target.id)
+          })
       } else if (payload.key === 'runVtApi') {
         useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtApi(target.id).then((res) => {
@@ -213,6 +258,7 @@ export default function WorkbenchSidebar({
     moveSessionToWorkspace,
     openProxyPicker,
     removeSession,
+    rotateSessionIp,
     startVtApi,
     startVtSa,
     startVtSaAutoBatch

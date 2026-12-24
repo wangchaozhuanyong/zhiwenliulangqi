@@ -17,6 +17,7 @@ import {
   type ProxyPoolItem,
   type ProxyPoolProtocol,
   type ProxyProbeResult,
+  type RotateSessionIpResult,
   type UpdateProxyPayload
 } from '../../../shared/modules'
 import { loadSnapshot } from '../../store'
@@ -63,11 +64,58 @@ export function isProxyExtractApiUrl(raw: string): boolean {
 function extractHintsFromUsername(username: string): { country?: string; sessionTag?: string } {
   if (!username) return {}
   const countryMatch = /(?:^|[-_])(?:country|cc|geo|region)[-_]([a-z]{2})(?:[-_]|$)/i.exec(username)
-  const sessMatch = /(?:^|[-_])(?:session|sess|sid)[-_]([a-z0-9]{3,20})(?:[-_]|$)/i.exec(username)
+  const sessMatch = /(?:^|[-_])(?:session|sess|sid|sessid|sessionid)[-_]([a-z0-9]{3,24})(?:[-_]|$)/i.exec(
+    username
+  )
   return {
     country: countryMatch ? countryMatch[1].toUpperCase() : undefined,
     sessionTag: sessMatch ? sessMatch[1] : undefined
   }
+}
+
+/** 对粘性会话型代理用户名随机轮换 session ID（保持原风格：纯数字维持同位数字，混合字符维持字母数字） */
+function rotateStickySessionUsername(
+  username: string
+): { nextUsername: string; oldTag: string; newTag: string } | null {
+  if (!username) return null
+  const re = /(^|[-_])(session|sess|sid|sessid|sessionid)([-_])([a-z0-9]{3,24})(?=$|[-_])/i
+  const match = re.exec(username)
+  if (!match) return null
+  const oldTag = match[4]
+  const isDigitsOnly = /^\d+$/.test(oldTag)
+  const targetLen = Math.max(6, Math.min(12, oldTag.length))
+
+  const makeTag = (): string => {
+    if (isDigitsOnly) {
+      let out = ''
+      while (out.length < targetLen) {
+        const bytes = randomBytes(targetLen)
+        for (const b of bytes) {
+          if (out.length >= targetLen) break
+          const digit = out.length === 0 ? (b % 9) + 1 : b % 10
+          out += String(digit)
+        }
+      }
+      return out
+    }
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789'
+    let out = ''
+    const bytes = randomBytes(targetLen)
+    for (const b of bytes) {
+      out += alphabet[b % alphabet.length]
+    }
+    return out
+  }
+
+  let newTag = makeTag()
+  for (let i = 0; i < 6 && newTag.toLowerCase() === oldTag.toLowerCase(); i += 1) {
+    newTag = makeTag()
+  }
+
+  const start = match.index + match[1].length + match[2].length + match[3].length
+  const end = start + oldTag.length
+  const nextUsername = `${username.slice(0, start)}${newTag}${username.slice(end)}`
+  return { nextUsername, oldTag, newTag }
 }
 
 /** 兼容多种代理商导出格式：
@@ -209,6 +257,7 @@ export interface ProxyPoolModule {
   autoMatch(payload?: AutoMatchProxiesPayload): Promise<AutoMatchProxiesResult>
   testOne(proxyId: string): Promise<ProxyProbeResult>
   testAll(): Promise<ProxyProbeResult[]>
+  rotateSessionIp(sessionId: string): Promise<RotateSessionIpResult>
   simulateStatus(proxyId: string, status: ProxyHealthStatus): Promise<ProxyPoolItem>
   resolveSessionUpstream(sessionId: string): {
     proxy: UpstreamProxyCredentials | null
@@ -784,6 +833,421 @@ export function createProxyPoolModule(deps: {
     }
   }
 
+  async function probeWithFallback(creds: UpstreamProxyCredentials): Promise<{
+    outcome: Awaited<ReturnType<typeof probeUpstreamProxy>>
+    protocol: ProxyPoolProtocol
+  }> {
+    let finalProtocol = creds.protocol
+    let outcome = await probeUpstreamProxy(creds)
+
+    // 智能协议自纠偏：若 SOCKS5 返回非标准协议（实际是 HTTP 端口）或 HTTP 握手无状态行（实际是 SOCKS5），自动尝试切换协议
+    if (!outcome.ok && outcome.error) {
+      const shouldTryHttp =
+        creds.protocol === 'socks5' && outcome.error.includes('非标准 SOCKS5')
+      const shouldTrySocks5 =
+        creds.protocol === 'http' &&
+        (outcome.error.includes('无有效状态行') || outcome.error.includes('提前断开'))
+      if (shouldTryHttp || shouldTrySocks5) {
+        const altProtocol: ProxyPoolProtocol = shouldTryHttp ? 'http' : 'socks5'
+        const altOutcome = await probeUpstreamProxy({ ...creds, protocol: altProtocol })
+        if (altOutcome.ok) {
+          outcome = altOutcome
+          finalProtocol = altProtocol
+        }
+      }
+    }
+
+    return { outcome, protocol: finalProtocol }
+  }
+
+  async function rotateSessionIp(sessionId: string): Promise<RotateSessionIpResult> {
+    const validIds = await getValidSessionIds()
+    if (!validIds.has(sessionId)) {
+      return { ok: false, sessionId, error: '目标窗口不存在' }
+    }
+
+    const db = await deps.storage.load()
+    const meta = db.accountMeta[sessionId]
+    const currentProxy = meta?.proxyId ? db.proxies.find((p) => p.id === meta.proxyId) : undefined
+    const oldExitIp = currentProxy?.exitIp || ''
+
+    const countOtherBindings = (proxyId: string): number =>
+      Object.values(db.accountMeta).filter(
+        (m) => validIds.has(m.sessionId) && m.proxyId === proxyId && m.sessionId !== sessionId
+      ).length
+
+    const typeLabelOf = (kind: StoredProxyRecord['type']): string =>
+      kind === 'static_residential' ? '静态住宅' : kind === 'mobile' ? '移动代理' : '动态住宅'
+
+    // 策略 1：粘性会话型动态代理（如 ipdeep -session-XXXX）——先探活新 session，再原子提交（若多窗口共用则克隆独立条目不牵连其他号）
+    if (currentProxy && currentProxy.enabled && rotateStickySessionUsername(currentProxy.username)) {
+      const password = decryptSecret(currentProxy.passwordEnc)
+      let best: {
+        nextUsername: string
+        oldTag: string
+        newTag: string
+        protocol: ProxyPoolProtocol
+        outcome: Awaited<ReturnType<typeof probeUpstreamProxy>>
+      } | null = null
+      let lastError = ''
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const rotated = rotateStickySessionUsername(currentProxy.username)
+        if (!rotated) break
+        const { outcome, protocol } = await probeWithFallback({
+          id: currentProxy.id,
+          protocol: currentProxy.protocol,
+          host: currentProxy.host,
+          port: currentProxy.port,
+          username: rotated.nextUsername,
+          password,
+          enabled: true,
+          status: 'online'
+        })
+        if (outcome.ok) {
+          best = { ...rotated, protocol, outcome }
+          if (!oldExitIp || outcome.exitIp !== oldExitIp) break
+        } else {
+          lastError = outcome.error || '新会话探活失败'
+        }
+      }
+
+      if (!best) {
+        return {
+          ok: false,
+          sessionId,
+          oldExitIp,
+          error: `刷新动态会话失败（已保留原可用 IP）：${lastError || '网关响应超时'}`
+        }
+      }
+
+      const otherCount = countOtherBindings(currentProxy.id)
+      const now = Date.now()
+      let finalProxyId = currentProxy.id
+      let finalProxyName = currentProxy.name
+      const nextCountry = best.outcome.country || currentProxy.country || 'US'
+      const nextTz = best.outcome.timezone || getDefaultTimezoneForCountry(nextCountry)
+
+      await deps.storage.mutate((cur) => {
+        const liveProxy = cur.proxies.find((p) => p.id === currentProxy.id)
+        if (!liveProxy) return
+        if (otherCount === 0) {
+          liveProxy.username = best.nextUsername
+          liveProxy.protocol = best.protocol
+          liveProxy.status = 'online'
+          liveProxy.latencyMs = best.outcome.latencyMs
+          liveProxy.lastCheckedAt = now
+          liveProxy.lastError = ''
+          if (best.outcome.exitIp) liveProxy.exitIp = best.outcome.exitIp
+          liveProxy.country = nextCountry
+          if (best.outcome.region) liveProxy.region = best.outcome.region
+          liveProxy.timezone = nextTz
+          if (liveProxy.name.includes(`S${best.oldTag}`)) {
+            liveProxy.name = liveProxy.name.replace(`S${best.oldTag}`, `S${best.newTag}`)
+          }
+          finalProxyId = liveProxy.id
+          finalProxyName = liveProxy.name
+        } else {
+          const clonedId = `px-${now.toString(36)}-${randomBytes(3).toString('hex')}`
+          const clonedName = `${nextCountry}-${typeLabelOf(liveProxy.type)} · S${best.newTag}`
+          cur.proxies.push({
+            ...liveProxy,
+            id: clonedId,
+            name: clonedName,
+            protocol: best.protocol,
+            username: best.nextUsername,
+            country: nextCountry,
+            region: best.outcome.region || '',
+            timezone: nextTz,
+            status: 'online',
+            exitIp: best.outcome.exitIp || '',
+            latencyMs: best.outcome.latencyMs,
+            lastCheckedAt: now,
+            lastError: '',
+            createdAt: now
+          })
+          finalProxyId = clonedId
+          finalProxyName = clonedName
+        }
+
+        const targetMeta = cur.accountMeta[sessionId]
+        if (targetMeta) {
+          targetMeta.proxyId = finalProxyId
+          targetMeta.allowDirectBypass = false
+          targetMeta.updatedAt = now
+        } else {
+          cur.accountMeta[sessionId] = {
+            sessionId,
+            email: '',
+            preferredCountry: nextCountry,
+            pinned: false,
+            proxyId: finalProxyId,
+            allowDirectBypass: false,
+            fingerprintSeed: generateFingerprintSeed(),
+            accountStatus: 'active',
+            createdAt: now,
+            updatedAt: now
+          }
+        }
+      })
+
+      await deps.getBridge()?.refreshSessions([sessionId])
+      await broadcastPoolAndMeta()
+      return {
+        ok: true,
+        sessionId,
+        mode: 'session_rotated',
+        proxyId: finalProxyId,
+        proxyName: finalProxyName,
+        oldExitIp,
+        newExitIp: best.outcome.exitIp,
+        country: nextCountry,
+        latencyMs: best.outcome.latencyMs,
+        clonedForIsolation: otherCount > 0
+      }
+    }
+
+    // 策略 2：通过代理商提取 API 链接（refreshApiUrl）拉取全新 IP，探活成功后再原子落盘
+    if (currentProxy && currentProxy.refreshApiUrl && isProxyExtractApiUrl(currentProxy.refreshApiUrl)) {
+      try {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 15_000)
+        const resp = await fetch(currentProxy.refreshApiUrl, { signal: controller.signal })
+        clearTimeout(timer)
+        if (!resp.ok) {
+          return {
+            ok: false,
+            sessionId,
+            oldExitIp,
+            error: `提取新 IP 失败：代理商接口返回 HTTP ${resp.status}`
+          }
+        }
+        const extractedLines = extractProxyLinesFromApiBody(await resp.text())
+        const parsedList = extractedLines
+          .map((line) => parseProxyLine(line, currentProxy.protocol))
+          .filter((x): x is ParsedProxyLine => Boolean(x))
+
+        const currentKey =
+          `${currentProxy.protocol}://${currentProxy.username}@${currentProxy.host}:${currentProxy.port}`.toLowerCase()
+        const picked =
+          parsedList.find(
+            (p) => `${p.protocol}://${p.username}@${p.host}:${p.port}`.toLowerCase() !== currentKey
+          ) ?? parsedList[0]
+
+        if (!picked) {
+          return {
+            ok: false,
+            sessionId,
+            oldExitIp,
+            error: '提取接口未返回有效代理行，请检查代理商提取链接配额或白名单'
+          }
+        }
+
+        const { outcome, protocol } = await probeWithFallback({
+          id: currentProxy.id,
+          protocol: picked.protocol,
+          host: picked.host,
+          port: picked.port,
+          username: picked.username,
+          password: picked.password,
+          enabled: true,
+          status: 'online'
+        })
+        if (!outcome.ok) {
+          return {
+            ok: false,
+            sessionId,
+            oldExitIp,
+            error: `提取的新 IP 探活失败（已保留原代理）：${outcome.error || '无法连通'}`
+          }
+        }
+
+        const otherCount = countOtherBindings(currentProxy.id)
+        const now = Date.now()
+        const nextCountry = outcome.country || picked.country || currentProxy.country || 'US'
+        const nextTz = outcome.timezone || getDefaultTimezoneForCountry(nextCountry)
+        let finalProxyId = currentProxy.id
+        let finalProxyName = currentProxy.name
+
+        await deps.storage.mutate((cur) => {
+          const liveProxy = cur.proxies.find((p) => p.id === currentProxy.id)
+          if (!liveProxy) return
+          if (otherCount === 0) {
+            liveProxy.protocol = protocol
+            liveProxy.host = picked.host
+            liveProxy.port = picked.port
+            liveProxy.username = picked.username
+            liveProxy.passwordEnc = encryptSecret(picked.password)
+            liveProxy.hasPassword = picked.password.length > 0
+            liveProxy.country = nextCountry
+            if (outcome.region) liveProxy.region = outcome.region
+            liveProxy.timezone = nextTz
+            liveProxy.status = 'online'
+            liveProxy.exitIp = outcome.exitIp || ''
+            liveProxy.latencyMs = outcome.latencyMs
+            liveProxy.lastCheckedAt = now
+            liveProxy.lastError = ''
+            finalProxyId = liveProxy.id
+            finalProxyName = liveProxy.name
+          } else {
+            const newId = `px-${now.toString(36)}-${randomBytes(3).toString('hex')}`
+            const newName = picked.sessionTag
+              ? `${nextCountry}-${typeLabelOf(liveProxy.type)} · S${picked.sessionTag}`
+              : `${nextCountry}-${typeLabelOf(liveProxy.type)} · 新提取`
+            cur.proxies.push({
+              ...liveProxy,
+              id: newId,
+              name: newName,
+              protocol,
+              host: picked.host,
+              port: picked.port,
+              username: picked.username,
+              passwordEnc: encryptSecret(picked.password),
+              hasPassword: picked.password.length > 0,
+              country: nextCountry,
+              region: outcome.region || '',
+              timezone: nextTz,
+              status: 'online',
+              exitIp: outcome.exitIp || '',
+              latencyMs: outcome.latencyMs,
+              lastCheckedAt: now,
+              lastError: '',
+              createdAt: now
+            })
+            finalProxyId = newId
+            finalProxyName = newName
+          }
+
+          const targetMeta = cur.accountMeta[sessionId]
+          if (targetMeta) {
+            targetMeta.proxyId = finalProxyId
+            targetMeta.allowDirectBypass = false
+            targetMeta.updatedAt = now
+          } else {
+            cur.accountMeta[sessionId] = {
+              sessionId,
+              email: '',
+              preferredCountry: nextCountry,
+              pinned: false,
+              proxyId: finalProxyId,
+              allowDirectBypass: false,
+              fingerprintSeed: generateFingerprintSeed(),
+              accountStatus: 'active',
+              createdAt: now,
+              updatedAt: now
+            }
+          }
+        })
+
+        await deps.getBridge()?.refreshSessions([sessionId])
+        await broadcastPoolAndMeta()
+        return {
+          ok: true,
+          sessionId,
+          mode: 'api_extracted',
+          proxyId: finalProxyId,
+          proxyName: finalProxyName,
+          oldExitIp,
+          newExitIp: outcome.exitIp,
+          country: nextCountry,
+          latencyMs: outcome.latencyMs,
+          clonedForIsolation: otherCount > 0
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          sessionId,
+          oldExitIp,
+          error: `调用提取接口失败：${err instanceof Error ? err.message : String(err)}`
+        }
+      }
+    }
+
+    // 策略 3：从智能代理池切换到另一条健康空位代理（优先同国家、在线、最少占用、低延迟；切换前先探活前 3 候选防止切到死 IP）
+    const preferredCountry = (currentProxy?.country || meta?.preferredCountry || '').toUpperCase()
+    const boundCounts = new Map<string, number>()
+    for (const p of db.proxies) boundCounts.set(p.id, 0)
+    for (const m of Object.values(db.accountMeta)) {
+      if (validIds.has(m.sessionId) && m.proxyId && boundCounts.has(m.proxyId)) {
+        boundCounts.set(m.proxyId, (boundCounts.get(m.proxyId) ?? 0) + 1)
+      }
+    }
+
+    const candidates = db.proxies
+      .filter((p) => {
+        if (!p.enabled || p.status === 'offline') return false
+        if (currentProxy && p.id === currentProxy.id) return false
+        return (boundCounts.get(p.id) ?? 0) < p.maxBindings
+      })
+      .sort((a, b) => {
+        const aGeo = preferredCountry && a.country.toUpperCase() === preferredCountry ? 0 : 1
+        const bGeo = preferredCountry && b.country.toUpperCase() === preferredCountry ? 0 : 1
+        if (aGeo !== bGeo) return aGeo - bGeo
+        const aOnline = a.status === 'online' ? 0 : 1
+        const bOnline = b.status === 'online' ? 0 : 1
+        if (aOnline !== bOnline) return aOnline - bOnline
+        const aCnt = boundCounts.get(a.id) ?? 0
+        const bCnt = boundCounts.get(b.id) ?? 0
+        if (aCnt !== bCnt) return aCnt - bCnt
+        return (a.latencyMs || 9999) - (b.latencyMs || 9999)
+      })
+
+    for (const cand of candidates.slice(0, 3)) {
+      const probeRes = await testOne(cand.id)
+      if (probeRes.status !== 'online') continue
+      const bindRes = await bindSession({ sessionId, proxyId: cand.id })
+      if (!bindRes.ok) continue
+      return {
+        ok: true,
+        sessionId,
+        mode: 'pool_switched',
+        proxyId: cand.id,
+        proxyName: cand.name,
+        oldExitIp,
+        newExitIp: probeRes.exitIp,
+        country: probeRes.country || cand.country,
+        latencyMs: probeRes.latencyMs
+      }
+    }
+
+    // 策略 4：池内无其他空位但当前是动态住宅/移动轮换网关（无 session 参数）→ 强制刷新连接池并重新测活获取新出口 IP
+    if (
+      currentProxy &&
+      currentProxy.enabled &&
+      (currentProxy.type === 'dynamic_residential' || currentProxy.type === 'mobile')
+    ) {
+      await deps.getBridge()?.refreshSessions([sessionId])
+      const probeRes = await testOne(currentProxy.id)
+      if (probeRes.status === 'online') {
+        return {
+          ok: true,
+          sessionId,
+          mode: 'dynamic_reprobed',
+          proxyId: currentProxy.id,
+          proxyName: currentProxy.name,
+          oldExitIp,
+          newExitIp: probeRes.exitIp,
+          country: probeRes.country || currentProxy.country,
+          latencyMs: probeRes.latencyMs
+        }
+      }
+      return {
+        ok: false,
+        sessionId,
+        oldExitIp,
+        error: `刷新动态代理失败：${probeRes.error || '网关无法连通'}`
+      }
+    }
+
+    return {
+      ok: false,
+      sessionId,
+      oldExitIp,
+      error:
+        '当前代理不支持自动换 session，且代理池暂无其他可用在线空位；请先在「代理池」导入新 IP 或粘贴代理商提取链接。'
+    }
+  }
+
   async function testAll(): Promise<ProxyProbeResult[]> {
     const db = await deps.storage.load()
     const ids = db.proxies.map((p) => p.id)
@@ -861,6 +1325,10 @@ export function createProxyPoolModule(deps: {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return testAll()
     })
+    ipcMain.handle(PROXY_POOL_CHANNELS.rotateSessionIp, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return rotateSessionIp(sessionId)
+    })
     ipcMain.handle(
       PROXY_POOL_CHANNELS.simulateStatus,
       (e, payload: { proxyId: string; status: ProxyHealthStatus }) => {
@@ -881,6 +1349,7 @@ export function createProxyPoolModule(deps: {
     autoMatch,
     testOne,
     testAll,
+    rotateSessionIp,
     simulateStatus,
     resolveSessionUpstream,
     registerIpc

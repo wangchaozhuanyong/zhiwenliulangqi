@@ -79,6 +79,26 @@ export interface ProxyProbeResult {
   error?: string
 }
 
+export type RotateSessionIpMode =
+  | 'session_rotated'
+  | 'api_extracted'
+  | 'pool_switched'
+  | 'dynamic_reprobed'
+
+export interface RotateSessionIpResult {
+  ok: boolean
+  sessionId: string
+  mode?: RotateSessionIpMode
+  proxyId?: string
+  proxyName?: string
+  oldExitIp?: string
+  newExitIp?: string
+  country?: string
+  latencyMs?: number
+  clonedForIsolation?: boolean
+  error?: string
+}
+
 export interface ProxyBridgeSessionStatus {
   sessionId: string
   mode: 'bridged' | 'blocked_unbound' | 'blocked_offline' | 'direct'
@@ -179,6 +199,7 @@ export const PROXY_POOL_CHANNELS = {
   autoMatch: 'clouddock:proxy-pool:auto-match',
   testOne: 'clouddock:proxy-pool:test-one',
   testAll: 'clouddock:proxy-pool:test-all',
+  rotateSessionIp: 'clouddock:proxy-pool:rotate-session-ip',
   simulateStatus: 'clouddock:proxy-pool:simulate-status',
   changed: 'clouddock:proxy-pool:changed'
 } as const

@@ -789,6 +789,33 @@ export function createProxyBridgeService(deps: {
   onSessionReadyToConnect?: (sessionId: string) => void
 }): ProxyBridgeService {
   const servers = new Map<string, Promise<{ server: http.Server; port: number }>>()
+  const sessionSockets = new Map<string, Set<net.Socket>>()
+
+  function trackSocket(sessionId: string, sock: net.Socket): void {
+    let set = sessionSockets.get(sessionId)
+    if (!set) {
+      set = new Set()
+      sessionSockets.set(sessionId, set)
+    }
+    set.add(sock)
+    const cleanup = (): void => {
+      set?.delete(sock)
+      if (set && set.size === 0 && sessionSockets.get(sessionId) === set) {
+        sessionSockets.delete(sessionId)
+      }
+    }
+    sock.once('close', cleanup)
+  }
+
+  function flushSessionSockets(sessionId: string): void {
+    const set = sessionSockets.get(sessionId)
+    if (!set || set.size === 0) return
+    for (const sock of [...set]) {
+      if (!sock.destroyed) sock.destroy()
+    }
+    set.clear()
+    sessionSockets.delete(sessionId)
+  }
 
   function createSessionServer(sessionId: string): Promise<{ server: http.Server; port: number }> {
     const server = http.createServer((req, res) => {
@@ -853,6 +880,7 @@ export function createProxyBridgeService(deps: {
 
       void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
         .then(({ socket: tunnelSocket, trailing }) => {
+          trackSocket(sessionId, tunnelSocket)
           if (!res.socket || res.socket.destroyed) {
             tunnelSocket.destroy()
             return
@@ -905,6 +933,7 @@ export function createProxyBridgeService(deps: {
 
       void openUpstreamTunnel(proxy, targetHost, targetPort, CONNECT_TUNNEL_TIMEOUT_MS)
         .then(({ socket: upstreamSocket, trailing }) => {
+          trackSocket(sessionId, upstreamSocket)
           if (clientSocket.destroyed) {
             upstreamSocket.destroy()
             return
@@ -955,6 +984,10 @@ export function createProxyBridgeService(deps: {
             clientSocket.destroy()
           }
         })
+    })
+
+    server.on('connection', (sock) => {
+      trackSocket(sessionId, sock)
     })
 
     return new Promise((resolve, reject) => {
@@ -1018,6 +1051,7 @@ export function createProxyBridgeService(deps: {
     const applied = new Set<string>()
     for (const id of sessionIds) {
       try {
+        flushSessionSockets(id)
         deps.onSessionApplied?.(id)
         await deps.refreshManagedProxy(id)
         applied.add(id)
@@ -1033,6 +1067,7 @@ export function createProxyBridgeService(deps: {
   }
 
   function disposeSession(sessionId: string): void {
+    flushSessionSockets(sessionId)
     const pending = servers.get(sessionId)
     if (!pending) return
     servers.delete(sessionId)

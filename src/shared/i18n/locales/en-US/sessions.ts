@@ -23,6 +23,7 @@ export const sessions: Dictionary['sessions'] = {
       editNote: 'Edit note / Bank card',
       clone: 'Clone session',
       move: 'Move to workspace…',
+      rotateIp: 'Rotate New IP (Refresh Exit)',
       runVtApi: 'Run VT API',
       runVtSaJson: 'Generate Vertex Service Account JSON (1 project)',
       runVtSaAuto3: 'Auto-Generate 3 Vertex JSONs (Full Auto)',

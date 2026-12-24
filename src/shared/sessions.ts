@@ -436,6 +436,7 @@ export type RowMenuActionKey =
   | 'move'
   | 'importChrome'
   | 'proxy'
+  | 'rotateIp'
   | 'runVtApi'
   | 'runVtSaJson'
   | 'runVtSaAuto3'

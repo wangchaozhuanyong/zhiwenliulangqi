@@ -914,6 +914,14 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
           click: () => dispatch('proxy')
         })
       )
+      if (isWorkbenchContext) {
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.rotateIp'),
+            click: () => dispatch('rotateIp')
+          })
+        )
+      }
       menu.append(new MenuItem({ type: 'separator' }))
       menu.append(item('delete'))
       menu.popup({ window: win, x: cx, y: cy })

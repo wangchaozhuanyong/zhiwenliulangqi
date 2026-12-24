@@ -55,6 +55,7 @@ import {
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
   type RevealTwoFaSecretResult,
+  type RotateSessionIpResult,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
@@ -142,6 +143,7 @@ export interface CloudDockPreloadApi {
     autoMatch: (payload?: AutoMatchProxiesPayload) => Promise<AutoMatchProxiesResult>
     testOne: (proxyId: string) => Promise<ProxyProbeResult>
     testAll: () => Promise<ProxyProbeResult[]>
+    rotateSessionIp: (sessionId: string) => Promise<RotateSessionIpResult>
     simulateStatus: (proxyId: string, status: ProxyHealthStatus) => Promise<ProxyPoolItem>
     onChanged: (callback: (items: ProxyPoolItem[]) => void) => () => void
   }
@@ -315,6 +317,8 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       autoMatch: (payload) => ipcRenderer.invoke(PROXY_POOL_CHANNELS.autoMatch, payload),
       testOne: (proxyId) => ipcRenderer.invoke(PROXY_POOL_CHANNELS.testOne, proxyId),
       testAll: () => ipcRenderer.invoke(PROXY_POOL_CHANNELS.testAll),
+      rotateSessionIp: (sessionId) =>
+        ipcRenderer.invoke(PROXY_POOL_CHANNELS.rotateSessionIp, sessionId),
       simulateStatus: (proxyId, status) =>
         ipcRenderer.invoke(PROXY_POOL_CHANNELS.simulateStatus, { proxyId, status }),
       onChanged: (callback) => {

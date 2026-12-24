@@ -48,6 +48,7 @@ import {
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
   type RevealTwoFaSecretResult,
+  type RotateSessionIpResult,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
@@ -152,6 +153,7 @@ interface CloudDockState {
   autoMatchProxies: (payload?: AutoMatchProxiesPayload) => Promise<AutoMatchProxiesResult>
   testProxyOne: (proxyId: string) => Promise<ProxyProbeResult>
   testProxyAll: () => Promise<ProxyProbeResult[]>
+  rotateSessionIp: (sessionId: string) => Promise<RotateSessionIpResult>
   simulateProxyStatus: (proxyId: string, status: ProxyHealthStatus) => Promise<ProxyPoolItem>
   // Phase 3 Anti-Leak & External Chrome/Fingerprint Kernel Actions
   getSessionEnv: (sessionId: string) => Promise<SessionEnvProfile>
@@ -599,6 +601,10 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   testProxyAll: async () => {
     return window.api.cloudDock.proxyPool.testAll()
+  },
+
+  rotateSessionIp: async (sessionId) => {
+    return window.api.cloudDock.proxyPool.rotateSessionIp(sessionId)
   },
 
   simulateProxyStatus: async (proxyId, status) => {
