@@ -28,6 +28,12 @@ export default function SettingsView(): React.JSX.Element {
   const updateSettings = useCloudDockStore((s) => s.updateSettings)
   const inspectExternalKernel = useCloudDockStore((s) => s.inspectExternalKernel)
   const refreshBootstrap = useCloudDockStore((s) => s.refreshBootstrap)
+  const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
+  const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
+  const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
+  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
+  const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
+  const pruneMissingVtSa = useCloudDockStore((s) => s.pruneMissingVtSa)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
 
@@ -37,6 +43,7 @@ export default function SettingsView(): React.JSX.Element {
   const [storageDiag, setStorageDiag] = useState<StorageDiagnosticsSnapshot | null>(null)
   const [storageScanning, setStorageScanning] = useState(false)
   const [storageCleaning, setStorageCleaning] = useState(false)
+  const [pruningAllSa, setPruningAllSa] = useState(false)
 
   // 跨机加密备份包（.cdvault）导出/导入弹窗状态
   const [vaultExportOpen, setVaultExportOpen] = useState(false)
@@ -196,6 +203,26 @@ export default function SettingsView(): React.JSX.Element {
     }
   }
 
+  const handlePruneAllMissingSa = async (): Promise<void> => {
+    setPruningAllSa(true)
+    try {
+      const res = await pruneMissingVtSa()
+      if (!res.ok) {
+        message.warning(res.error || '扫描失效 JSON 记录失败')
+      } else if (res.removedCount > 0) {
+        message.success(`全库清理完成：已自动移除 ${res.removedCount} 条本地已删的失效 JSON 记录，剩余有效 ${res.remainingCount} 份`)
+      } else {
+        message.info(`全库共 ${res.remainingCount} 份已登记 JSON 均在磁盘上正常存在，无失效记录`)
+      }
+    } finally {
+      setPruningAllSa(false)
+    }
+  }
+
+  const totalSaRecordCount = Object.values(vtSaRecords).reduce((sum, list) => sum + list.length, 0)
+  const saAccountCount = Object.values(vtSaRecords).filter((list) => list.length > 0).length
+  const autoTranslateHosts = settings.autoTranslateHosts ?? []
+
   return (
     <div className="cd-page">
       <div className="cd-page-head">
@@ -259,6 +286,68 @@ export default function SettingsView(): React.JSX.Element {
                 onClick={() => void setMode('dark')}
               >
                 暗黑
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>左侧账号列表展示模式</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                收起模式仅展示「项目名称 + 备注」（一屏看 22~28 个），与工作台顶栏按钮双向同步
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`cd-btn ${sidebarDensity === 'card' ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  setSidebarDensity('card')
+                  message.success('左侧账号栏已切为详细模式')
+                }}
+              >
+                详细模式
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  setSidebarDensity('compact')
+                  message.success('左侧账号栏已切为收起模式（仅显示名称+备注）')
+                }}
+              >
+                收起模式
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>顶部历史 JSON / VT Key 凭证栏</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                推荐默认收起释放右侧浏览器视野，随时可从顶栏「📦 JSON」胶囊一键展开
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`cd-btn ${!vtCredBarOpen ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  setVtCredBarOpen(false)
+                  message.success('顶部历史凭证栏已设为默认收起')
+                }}
+              >
+                默认收起
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${vtCredBarOpen ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  setVtCredBarOpen(true)
+                  message.success('顶部历史凭证栏已设为默认展开')
+                }}
+              >
+                默认展开
               </button>
             </div>
           </div>
@@ -456,6 +545,72 @@ export default function SettingsView(): React.JSX.Element {
               </div>
             )}
           </div>
+
+          <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--cd-border)' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                marginBottom: 6
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 600 }}>
+                始终自动翻译网站白名单（{autoTranslateHosts.length} 个）
+              </div>
+              {autoTranslateHosts.length > 0 && (
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                  onClick={() => {
+                    void updateSettings({ autoTranslateHosts: [] })
+                    message.success('已清空始终自动翻译网站白名单')
+                  }}
+                >
+                  清空全部
+                </button>
+              )}
+            </div>
+            {autoTranslateHosts.length === 0 ? (
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                暂无固定域名（在右侧任意网页右键菜单勾选「始终翻译此网站」后会同步显示在此，可随时移除）。
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {autoTranslateHosts.map((host) => (
+                  <span
+                    key={host}
+                    className="cd-badge cd-mono"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11 }}
+                  >
+                    <span>{host}</span>
+                    <button
+                      type="button"
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--cd-text-muted)',
+                        cursor: 'pointer',
+                        padding: 0,
+                        fontSize: 12,
+                        lineHeight: 1
+                      }}
+                      title={`移除 ${host} 的自动翻译`}
+                      onClick={() => {
+                        const next = autoTranslateHosts.filter((h) => h !== host)
+                        void updateSettings({ autoTranslateHosts: next })
+                        message.success(`已移除 ${host} 的始终自动翻译`)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -502,7 +657,7 @@ export default function SettingsView(): React.JSX.Element {
         </div>
         <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.65 }}>
           由于本机代理密码、2FA 密钥、银行卡与 Telegram Bot Token 均由当前电脑的系统钥匙串（Mac Keychain / Windows DPAPI）加密，直接复制数据库文件换机无法解密。使用 <b>.cdvault</b> 加密备份包可无损迁移：
-          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址与工作台设置</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
+          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址、同号直达链接、自动翻译白名单与工作台展示设置（含收起模式与凭证栏偏好）</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
         </div>
         {lastVaultNotice && (
           <div
@@ -614,7 +769,7 @@ export default function SettingsView(): React.JSX.Element {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontWeight: 700 }}>磁盘空间与历史残留分区清理</span>
+            <span style={{ fontWeight: 700 }}>磁盘空间与历史数据清理</span>
             {storageDiag ? (
               storageDiag.orphanPartitions.length > 0 ? (
                 <span className="cd-badge cd-badge-amber cd-num">
@@ -712,6 +867,32 @@ export default function SettingsView(): React.JSX.Element {
             ))}
           </div>
         )}
+
+        <div
+          style={{
+            marginTop: 12,
+            paddingTop: 10,
+            borderTop: '1px solid var(--cd-border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10
+          }}
+        >
+          <div style={{ fontSize: 12, color: 'var(--cd-text-sec)' }}>
+            全库已登记服务账号 JSON 记录：共 <b className="cd-num">{totalSaRecordCount}</b> 份（分布于{' '}
+            <b className="cd-num">{saAccountCount}</b> 个账号）—— 如果你在 Finder 删过旧 JSON，可在此一键全库同步清理僵尸记录。
+          </div>
+          <button
+            type="button"
+            className="cd-btn"
+            disabled={pruningAllSa}
+            onClick={() => void handlePruneAllMissingSa()}
+          >
+            {pruningAllSa ? '扫描清理中…' : '🔄 全库扫描清理已删 JSON 记录'}
+          </button>
+        </div>
       </div>
 
       {/* Telegram 自动通知与群告警（采集汇总 + 谷歌云/AI Studio 独立欠费预警） */}

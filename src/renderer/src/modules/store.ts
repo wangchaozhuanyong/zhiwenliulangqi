@@ -312,7 +312,14 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     inited = true
     try {
       unsubSettings = window.api.cloudDock.settings.onChanged((settings) => {
-        set({ settings })
+        set((state) => ({
+          settings,
+          sidebarDensity: settings.sidebarDensity ?? state.sidebarDensity,
+          vtCredBarOpen:
+            typeof settings.vtCredBarDefaultOpen === 'boolean'
+              ? settings.vtCredBarDefaultOpen
+              : state.vtCredBarOpen
+        }))
       })
       unsubMeta = window.api.cloudDock.accounts.onMetaChanged((accountMeta) => {
         set({ accountMeta })
@@ -363,6 +370,11 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       set({
         initialized: true,
         settings: boot.settings,
+        sidebarDensity: boot.settings.sidebarDensity ?? readInitialSidebarDensity(),
+        vtCredBarOpen:
+          typeof boot.settings.vtCredBarDefaultOpen === 'boolean'
+            ? boot.settings.vtCredBarDefaultOpen
+            : readInitialVtCredBarOpen(),
         accountMeta: boot.accountMeta,
         proxies: boot.proxies,
         lru: boot.lru,
@@ -406,6 +418,11 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     set({
       initialized: true,
       settings: boot.settings,
+      sidebarDensity: boot.settings.sidebarDensity ?? readInitialSidebarDensity(),
+      vtCredBarOpen:
+        typeof boot.settings.vtCredBarDefaultOpen === 'boolean'
+          ? boot.settings.vtCredBarDefaultOpen
+          : readInitialVtCredBarOpen(),
       accountMeta: boot.accountMeta,
       proxies: boot.proxies,
       lru: boot.lru,
@@ -481,6 +498,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       // ignore storage errors
     }
     set({ sidebarDensity: density })
+    void window.api.cloudDock.settings.update({ sidebarDensity: density }).catch(() => undefined)
   },
 
   setQuickJumpOpen: (open) => set({ quickJumpOpen: open }),
@@ -494,6 +512,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       // ignore storage errors
     }
     set({ vtCredBarOpen: open })
+    void window.api.cloudDock.settings.update({ vtCredBarDefaultOpen: open }).catch(() => undefined)
   },
 
   toggleVtCredBarOpen: () =>
@@ -504,6 +523,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       } catch {
         // ignore storage errors
       }
+      void window.api.cloudDock.settings.update({ vtCredBarDefaultOpen: next }).catch(() => undefined)
       return { vtCredBarOpen: next }
     }),
 

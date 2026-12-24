@@ -462,6 +462,9 @@ function normalizeSettings(raw: Partial<CloudDockSettings> | undefined): CloudDo
     raw.quickLinks !== undefined
       ? normalizeQuickLinks(raw.quickLinks)
       : DEFAULT_QUICK_LINKS.map((item) => ({ ...item }))
+  base.sidebarDensity = raw.sidebarDensity === 'compact' ? 'compact' : 'card'
+  base.vtCredBarDefaultOpen =
+    typeof raw.vtCredBarDefaultOpen === 'boolean' ? raw.vtCredBarDefaultOpen : false
   return base
 }
 

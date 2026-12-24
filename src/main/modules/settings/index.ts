@@ -197,6 +197,12 @@ export function createCloudDockSettingsModule(deps: {
       if (Array.isArray(patch.quickLinks)) {
         db.settings.quickLinks = normalizeQuickLinks(patch.quickLinks)
       }
+      if (patch.sidebarDensity === 'card' || patch.sidebarDensity === 'compact') {
+        db.settings.sidebarDensity = patch.sidebarDensity
+      }
+      if (typeof patch.vtCredBarDefaultOpen === 'boolean') {
+        db.settings.vtCredBarDefaultOpen = patch.vtCredBarDefaultOpen
+      }
       return { ...db.settings }
     })
 
@@ -809,6 +815,15 @@ export function createCloudDockSettingsModule(deps: {
               }
             }
             db.settings.quickLinks = curLinks
+            if (Array.isArray(incoming.settings.autoTranslateHosts)) {
+              const mergedHosts = new Set([
+                ...(db.settings.autoTranslateHosts ?? []),
+                ...incoming.settings.autoTranslateHosts
+                  .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+                  .map((h) => h.trim().toLowerCase())
+              ])
+              db.settings.autoTranslateHosts = [...mergedHosts].slice(0, 200)
+            }
           }
         }
 

@@ -73,6 +73,10 @@ export interface CloudDockSettings {
   externalKernelPath: string
   autoTranslateHosts?: string[]
   quickLinks?: QuickLinkItem[]
+  /** 左侧账号列表展示模式：card = 详细卡片，compact = 收起模式（仅名称+备注） */
+  sidebarDensity?: 'card' | 'compact'
+  /** 顶部历史凭证栏（JSON / VT Key）默认展开状态（false = 默认收起释放浏览器高度） */
+  vtCredBarDefaultOpen?: boolean
 }
 
 export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
@@ -86,7 +90,9 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   browserLanguage: 'en-US',
   externalKernelPath: '/Applications/FingerprintChromium.app/Contents/MacOS/Chromium',
   autoTranslateHosts: [],
-  quickLinks: DEFAULT_QUICK_LINKS
+  quickLinks: DEFAULT_QUICK_LINKS,
+  sidebarDensity: 'card',
+  vtCredBarDefaultOpen: false
 }
 
 /** 1:1 映射上游 StoredSession.id 的谷歌账号扩展元数据 */
