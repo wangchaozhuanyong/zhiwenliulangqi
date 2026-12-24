@@ -127,6 +127,7 @@ export interface ProxyPoolSlotStats {
   /** 已启用且「待测活」代理的潜在剩余空位（点一键测活通过后即转为在线空位） */
   uncheckedFreeSlots: number
   staticCount: number
+  ispCount: number
   dynamicCount: number
   mobileCount: number
 }
@@ -143,6 +144,7 @@ export function computeProxyPoolStats(proxies: ProxyPoolItem[]): ProxyPoolSlotSt
   let onlineTotalSlots = 0
   let uncheckedFreeSlots = 0
   let staticCount = 0
+  let ispCount = 0
   let dynamicCount = 0
   let mobileCount = 0
 
@@ -155,6 +157,7 @@ export function computeProxyPoolStats(proxies: ProxyPoolItem[]): ProxyPoolSlotSt
     usedSlots += bound
 
     if (p.type === 'static_residential') staticCount += 1
+    else if (p.type === 'isp_residential') ispCount += 1
     else if (p.type === 'mobile') mobileCount += 1
     else dynamicCount += 1
 
@@ -187,6 +190,7 @@ export function computeProxyPoolStats(proxies: ProxyPoolItem[]): ProxyPoolSlotSt
     onlineTotalSlots,
     uncheckedFreeSlots,
     staticCount,
+    ispCount,
     dynamicCount,
     mobileCount
   }

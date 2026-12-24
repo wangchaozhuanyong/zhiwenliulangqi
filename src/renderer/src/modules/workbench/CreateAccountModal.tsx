@@ -28,6 +28,7 @@ const COUNTRY_OPTIONS = MAJOR_COUNTRIES.map((c) => ({
 
 const KIND_LABELS: Record<ProxyPoolItem['type'], string> = {
   static_residential: '静态住宅',
+  isp_residential: '机房住宅',
   dynamic_residential: '动态住宅',
   mobile: '移动代理'
 }

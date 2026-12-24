@@ -8,6 +8,7 @@ import { useCloudDockStore } from '../store'
 
 const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   static_residential: { label: '静态住宅', cls: 'cd-badge-blue' },
+  isp_residential: { label: '机房住宅', cls: 'cd-badge-green' },
   dynamic_residential: { label: '动态住宅', cls: 'cd-badge-ais' },
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
 }
@@ -456,6 +457,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
           options={[
             { value: 'all', label: '全部类型' },
             { value: 'static_residential', label: '静态住宅' },
+            { value: 'isp_residential', label: '机房住宅' },
             { value: 'dynamic_residential', label: '动态住宅' },
             { value: 'mobile', label: '移动代理' }
           ]}

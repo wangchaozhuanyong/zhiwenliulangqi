@@ -355,9 +355,11 @@ export function createProxyPoolModule(deps: {
     const typeLabel =
       payload.type === 'static_residential'
         ? '静态住宅'
-        : payload.type === 'mobile'
-          ? '移动代理'
-          : '动态住宅'
+        : payload.type === 'isp_residential'
+          ? '机房住宅'
+          : payload.type === 'mobile'
+            ? '移动代理'
+            : '动态住宅'
 
     const candidateEntries: Array<{ line: string; sourceApiUrl: string }> = []
     const apiErrors: string[] = []
@@ -894,7 +896,13 @@ export function createProxyPoolModule(deps: {
       ).length
 
     const typeLabelOf = (kind: StoredProxyRecord['type']): string =>
-      kind === 'static_residential' ? '静态住宅' : kind === 'mobile' ? '移动代理' : '动态住宅'
+      kind === 'static_residential'
+        ? '静态住宅'
+        : kind === 'isp_residential'
+          ? '机房住宅'
+          : kind === 'mobile'
+            ? '移动代理'
+            : '动态住宅'
 
     // 策略 1：粘性会话型动态代理（如 ipdeep -session-XXXX）——先探活新 session，再原子提交（若多窗口共用则克隆独立条目不牵连其他号）
     if (currentProxy && currentProxy.enabled && rotateStickySessionUsername(currentProxy.username)) {

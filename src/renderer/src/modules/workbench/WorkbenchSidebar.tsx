@@ -1030,9 +1030,11 @@ export default function WorkbenchSidebar({
             const shortType =
               boundPx?.type === 'static_residential'
                 ? '静'
-                : boundPx?.type === 'mobile'
-                  ? '移'
-                  : '动'
+                : boundPx?.type === 'isp_residential'
+                  ? '机住'
+                  : boundPx?.type === 'mobile'
+                    ? '移'
+                    : '动'
             const trimmedEmail = (meta?.email ?? '').trim()
             const distinctEmail =
               trimmedEmail && !s.name.toLowerCase().includes(trimmedEmail.toLowerCase())

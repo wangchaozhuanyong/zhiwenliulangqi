@@ -11,7 +11,7 @@ import type { TelegramDeliveryLogEntry, TelegramNotifyConfig } from './telegram.
 
 export type CloudDockViewId = 'workbench' | 'proxies' | 'billing' | 'scheduler' | 'settings'
 
-export type ProxyKind = 'static_residential' | 'dynamic_residential' | 'mobile'
+export type ProxyKind = 'static_residential' | 'isp_residential' | 'dynamic_residential' | 'mobile'
 export type ProxyPoolProtocol = 'socks5' | 'http' | 'https'
 export type ProxyHealthStatus = 'online' | 'offline' | 'unchecked'
 export type AccountHealthStatus = 'active' | 'need_login' | 'suspended' | 'disabled'

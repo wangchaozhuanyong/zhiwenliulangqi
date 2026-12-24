@@ -16,6 +16,7 @@ import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
 const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   static_residential: { label: '静态住宅', cls: 'cd-badge-blue' },
+  isp_residential: { label: '机房住宅', cls: 'cd-badge-green' },
   dynamic_residential: { label: '动态住宅', cls: 'cd-badge-ais' },
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
 }
@@ -137,6 +138,7 @@ export default function ProxyPoolView(): React.JSX.Element {
       onlineCnt: slotStats.onlineCount,
       offlineCnt: slotStats.offlineCount,
       staticCnt: slotStats.staticCount,
+      ispCnt: slotStats.ispCount,
       dynCnt: slotStats.dynamicCount,
       mobCnt: slotStats.mobileCount,
       unboundOrOfflineAccs,
@@ -665,7 +667,7 @@ export default function ProxyPoolView(): React.JSX.Element {
             </span>
           </div>
           <div className="cd-kpi-sub">
-            静态 {stats.staticCnt} · 动态 {stats.dynCnt} · 移动 {stats.mobCnt}
+            静态 {stats.staticCnt} · 机房住宅 {stats.ispCnt} · 动态 {stats.dynCnt} · 移动 {stats.mobCnt}
           </div>
         </div>
 
@@ -838,6 +840,7 @@ export default function ProxyPoolView(): React.JSX.Element {
             >
               <option value="all">全部代理类型</option>
               <option value="static_residential">静态住宅</option>
+              <option value="isp_residential">机房住宅 (ISP)</option>
               <option value="dynamic_residential">动态住宅</option>
               <option value="mobile">移动代理 (4G/5G)</option>
             </select>
@@ -1347,6 +1350,7 @@ export default function ProxyPoolView(): React.JSX.Element {
                 options={[
                   { value: 'dynamic_residential', label: '动态住宅' },
                   { value: 'static_residential', label: '静态住宅' },
+                  { value: 'isp_residential', label: '机房住宅 (ISP)' },
                   { value: 'mobile', label: '移动代理' }
                 ]}
               />
@@ -1483,6 +1487,7 @@ export default function ProxyPoolView(): React.JSX.Element {
                 options={[
                   { value: 'dynamic_residential', label: '动态住宅' },
                   { value: 'static_residential', label: '静态住宅' },
+                  { value: 'isp_residential', label: '机房住宅 (ISP)' },
                   { value: 'mobile', label: '移动代理' }
                 ]}
               />
