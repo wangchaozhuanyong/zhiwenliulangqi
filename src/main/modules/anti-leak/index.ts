@@ -238,6 +238,10 @@ interface ActiveExternalInstance {
   pollTimer: ReturnType<typeof setInterval> | null
   lastSnapshot: NormalizedTransferCookie[]
   lastSnapshotAt: number
+  hasSeenPageTarget: boolean
+  emptyPagePolls: number
+  closingAfterWindowClose: boolean
+  syncDispatched: boolean
 }
 
 /**
@@ -660,6 +664,54 @@ async function fetchCookiesViaBrowserCdp(
   } catch {
     return null
   }
+}
+
+/**
+ * 浏览器级 CDP 联合轮询：同一次 WebSocket 拿到当前全部明文 Cookie + 可见页面/窗口数量。
+ * - 用于 macOS 上用户直接点击左上角红叉关闭最后一个窗口（Chrome/Chromium 进程仍留在 Dock 后台、
+ *   可见 page 数量降为 0）时自动识别、抓拍最新 Cookie、优雅退出空壳进程并立即回传登录态到右侧工作台。
+ * - 绝不附加任何页面 Target 或 V8 Runtime，对网站 100% 隐形、0 网络请求。
+ */
+async function pollExternalBrowserStateViaCdp(
+  port: number,
+  timeoutMs = 2500
+): Promise<{ cookies: NormalizedTransferCookie[]; visiblePageCount: number } | null> {
+  return await withBrowserCdp(
+    port,
+    async (send) => {
+      const [cookieRes, targetRes] = await Promise.all([
+        send('Storage.getCookies', {}),
+        send('Target.getTargets', {})
+      ])
+      const rawCookies = Array.isArray(cookieRes.cookies)
+        ? (cookieRes.cookies as CdpRawCookie[])
+        : []
+      const targetInfos = Array.isArray(targetRes.targetInfos)
+        ? (targetRes.targetInfos as Array<{ type?: string }>)
+        : []
+      const visiblePageCount = targetInfos.filter(
+        (t) => t.type === 'page' || t.type === 'app'
+      ).length
+      return {
+        cookies: normalizeCdpCookies(rawCookies),
+        visiblePageCount
+      }
+    },
+    timeoutMs
+  )
+}
+
+/** 通过浏览器级 CDP 发送 Browser.close 优雅退出无窗口空壳进程（等同 ⌘Q，完整落盘不损坏 Profile） */
+async function closeExternalBrowserViaCdp(port: number, timeoutMs = 2500): Promise<boolean> {
+  const res = await withBrowserCdp(
+    port,
+    async (send) => {
+      await send('Browser.close', {})
+      return true
+    },
+    timeoutMs
+  )
+  return Boolean(res)
 }
 
 async function copyLightweightProfileForDecrypt(
@@ -1834,7 +1886,9 @@ export function createAntiLeakModule(deps: {
     if (liveSameProfile) {
       const proxyUpgradeRequired =
         liveSameProfile.launchedProxyMode === 'direct' && wantProxyMode === 'bridged'
-      if (!proxyUpgradeRequired) {
+      const mustWaitExit = proxyUpgradeRequired || liveSameProfile.closingAfterWindowClose
+      if (!mustWaitExit) {
+        liveSameProfile.emptyPagePolls = 0
         const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
           port: liveSameProfile.cdpPort,
           workbenchCookies: nonGoogleWorkbenchCookies,
@@ -1861,7 +1915,10 @@ export function createAntiLeakModule(deps: {
           }
         }
       } else {
-        // 安全结束旧的直连进程并等待退出释放 SingletonLock，确保新开窗口 100% 走代理桥
+        // 若因路由切换需重启，抑制旧实例退出时的无效同步提示；若因红叉关闭正在优雅退出，则等待其退出释放 SingletonLock
+        if (proxyUpgradeRequired) {
+          liveSameProfile.syncDispatched = true
+        }
         await new Promise<void>((resolve) => {
           let done = false
           const finish = (): void => {
@@ -1871,12 +1928,18 @@ export function createAntiLeakModule(deps: {
             clearTimeout(giveUpTimer)
             resolve()
           }
-          liveSameProfile.child.once('exit', finish)
-          try {
-            liveSameProfile.child.kill('SIGTERM')
-          } catch {
+          if (liveSameProfile.child.exitCode !== null) {
             finish()
             return
+          }
+          liveSameProfile.child.once('exit', finish)
+          if (proxyUpgradeRequired) {
+            try {
+              liveSameProfile.child.kill('SIGTERM')
+            } catch {
+              finish()
+              return
+            }
           }
           const killTimer = setTimeout(() => {
             try {
@@ -1884,8 +1947,8 @@ export function createAntiLeakModule(deps: {
             } catch {
               // ignore
             }
-          }, 1200)
-          const giveUpTimer = setTimeout(finish, 2000)
+          }, 1500)
+          const giveUpTimer = setTimeout(finish, 2400)
         })
       }
     }
@@ -1959,7 +2022,11 @@ export function createAntiLeakModule(deps: {
         child,
         pollTimer: null,
         lastSnapshot: [],
-        lastSnapshotAt: 0
+        lastSnapshotAt: 0,
+        hasSeenPageTarget: false,
+        emptyPagePolls: 0,
+        closingAfterWindowClose: false,
+        syncDispatched: false
       }
 
       let pushedCookieCount = 0
@@ -1972,31 +2039,95 @@ export function createAntiLeakModule(deps: {
         })
         if (pushed) {
           pushedCookieCount = pushed.pushedCount
+          if (pushed.openedUrls > 0) {
+            inst.hasSeenPageTarget = true
+          }
         }
         activateProcessWindowOnMac(child.pid)
       }
 
-      // 每 3.5 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS）
-      inst.pollTimer = setInterval(() => {
-        void fetchCookiesViaBrowserCdp(cdpPort, 2000).then((cookies) => {
-          if (cookies && cookies.length > 0) {
-            inst.lastSnapshot = cookies
-            inst.lastSnapshotAt = Date.now()
-            const prev = lastExternalCookieCache.get(sessionId)
-            if (
-              !prev ||
-              countGoogleAuthCookies(cookies) >= countGoogleAuthCookies(prev.cookies) ||
-              cookies.length >= prev.cookies.length
-            ) {
-              lastExternalCookieCache.set(sessionId, {
-                cookies,
-                capturedAt: inst.lastSnapshotAt,
-                engineName
-              })
+      const dispatchExitSyncOnce = (): void => {
+        if (inst.syncDispatched) return
+        inst.syncDispatched = true
+        setTimeout(() => {
+          void syncExternalCookies(sessionId).then((res) => {
+            const win = deps.getMainWindow?.()
+            if (win && !win.isDestroyed()) {
+              win.webContents.send(ANTI_LEAK_CHANNELS.cookiesSynced, res)
             }
-          }
-        })
-      }, 3500)
+          })
+        }, 350)
+      }
+
+      // 每 2 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS），
+      // 并在 macOS 点红叉关闭所有浏览器窗口（可见页面连续 2 次降为 0）后自动优雅退出空壳进程并立即回传登录态
+      let pollInFlight = false
+      inst.pollTimer = setInterval(() => {
+        if (pollInFlight || inst.closingAfterWindowClose || child.exitCode !== null || child.killed) {
+          return
+        }
+        pollInFlight = true
+        void pollExternalBrowserStateViaCdp(cdpPort, 2200)
+          .then((state) => {
+            if (!state || inst.closingAfterWindowClose) return
+            if (state.cookies.length > 0) {
+              inst.lastSnapshot = state.cookies
+              inst.lastSnapshotAt = Date.now()
+              const prev = lastExternalCookieCache.get(sessionId)
+              if (
+                !prev ||
+                countGoogleAuthCookies(state.cookies) >= countGoogleAuthCookies(prev.cookies) ||
+                state.cookies.length >= prev.cookies.length
+              ) {
+                lastExternalCookieCache.set(sessionId, {
+                  cookies: state.cookies,
+                  capturedAt: inst.lastSnapshotAt,
+                  engineName
+                })
+              }
+            }
+
+            if (state.visiblePageCount > 0) {
+              inst.hasSeenPageTarget = true
+              inst.emptyPagePolls = 0
+              return
+            }
+
+            // 曾观测到可见窗口，且现在连续 2 次（~2 秒）无任何页面/窗口：判定用户已点红叉关闭全部窗口
+            if (inst.hasSeenPageTarget) {
+              inst.emptyPagePolls += 1
+              if (inst.emptyPagePolls >= 2) {
+                inst.closingAfterWindowClose = true
+                if (inst.pollTimer) {
+                  clearInterval(inst.pollTimer)
+                  inst.pollTimer = null
+                }
+                void closeExternalBrowserViaCdp(cdpPort, 2500).finally(() => {
+                  // 若 Browser.close 后仍滞留空壳进程，兜底发送 SIGTERM -> SIGKILL 确保退出并触发回传
+                  const termTimer = setTimeout(() => {
+                    try {
+                      if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
+                    } catch {
+                      // ignore
+                    }
+                    const killTimer = setTimeout(() => {
+                      try {
+                        if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
+                      } catch {
+                        // ignore
+                      }
+                    }, 1200)
+                    killTimer.unref?.()
+                  }, 1600)
+                  termTimer.unref?.()
+                })
+              }
+            }
+          })
+          .finally(() => {
+            pollInFlight = false
+          })
+      }, 2000)
       inst.pollTimer.unref?.()
 
       const existingList = activeExternalInstances.get(sessionId) ?? []
@@ -2018,15 +2149,8 @@ export function createAntiLeakModule(deps: {
           return
         }
 
-        // 外置窗口关闭后自动将登录态同步回左侧对应隔离分区并通知界面刷新
-        setTimeout(() => {
-          void syncExternalCookies(sessionId).then((res) => {
-            const win = deps.getMainWindow?.()
-            if (win && !win.isDestroyed()) {
-              win.webContents.send(ANTI_LEAK_CHANNELS.cookiesSynced, res)
-            }
-          })
-        }, 450)
+        // 外置窗口关闭（无论点红叉还是 ⌘Q）后自动将最新登录态同步回左侧对应隔离分区并通知界面刷新
+        dispatchExitSyncOnce()
       })
 
       return {
