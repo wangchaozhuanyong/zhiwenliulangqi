@@ -262,8 +262,8 @@ export default function WorkbenchSidebar({
     const counts: AccountLifecycleCounts = {
       attention: 0,
       setup: 0,
-      need_cred: 0,
-      ready: 0
+      healthy: 0,
+      trial: 0
     }
     for (const s of workspaceScopedSessions) {
       const meta = accountMeta[s.id]
@@ -272,15 +272,14 @@ export default function WorkbenchSidebar({
         session: s,
         meta,
         billing: billing[s.id],
-        boundProxy: boundPx,
-        vtApiRecord: vtApiRecords[s.id],
-        vtSaRecords: vtSaRecords[s.id]
+        boundProxy: boundPx
       })
       map.set(s.id, info)
       counts[info.stage] += 1
+      if (info.hasTrialCredits) counts.trial += 1
     }
     return { lifecycleById: map, crmCounts: counts }
-  }, [workspaceScopedSessions, accountMeta, billing, proxyById, vtApiRecords, vtSaRecords])
+  }, [workspaceScopedSessions, accountMeta, billing, proxyById])
 
   const visibleSessions = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -299,11 +298,11 @@ export default function WorkbenchSidebar({
       if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
       if (statusFilter === 'crm_attention' && life?.stage !== 'attention') return false
       if (statusFilter === 'crm_setup' && life?.stage !== 'setup') return false
-      if (statusFilter === 'crm_need_cred' && life?.stage !== 'need_cred') return false
-      if (statusFilter === 'crm_ready' && life?.stage !== 'ready') return false
+      if (statusFilter === 'crm_healthy' && life?.stage !== 'healthy') return false
+      if (statusFilter === 'crm_trial' && !life?.hasTrialCredits) return false
       if (q) {
         const hay =
-          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''} ${life?.label ?? ''}`.toLowerCase()
+          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''} ${life?.label ?? ''} ${life?.reasons.join(' ') ?? ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -723,10 +722,16 @@ export default function WorkbenchSidebar({
             [
               ['all', '全部', '显示当前分组全部账号', false],
               [
-                'debt',
-                '欠款',
-                debtCount > 0 ? `有欠款账号（当前 ${debtCount} 个）` : '仅看有欠款账号',
-                debtCount > 0
+                'crm_attention',
+                `待处理${crmCounts.attention > 0 ? ` ${crmCounts.attention}` : ''}`,
+                `需处理异常（欠款/掉登录/停用/代理离线/赠金≤7天）：${crmCounts.attention} 个`,
+                crmCounts.attention > 0
+              ],
+              [
+                'crm_setup',
+                `待配${crmCounts.setup > 0 ? ` ${crmCounts.setup}` : ''}`,
+                `待补齐独立代理或银行卡：${crmCounts.setup} 个`,
+                false
               ],
               [
                 'live',
@@ -734,51 +739,7 @@ export default function WorkbenchSidebar({
                 `当前活跃运行中窗口（${lru.liveSessionIds.length} 个）`,
                 false
               ],
-              ['pinned', '置顶', '仅看已置顶常驻窗口', false],
-              ['proxied', '代理', '仅看已配代理窗口', false]
-            ] as const
-          ).map(([key, label, tooltip, showDot]) => (
-            <button
-              key={key}
-              type="button"
-              className={`cd-chip ${statusFilter === key ? 'active' : ''}`}
-              title={tooltip}
-              onClick={() => setStatusFilter(key)}
-            >
-              {showDot && <span className="cd-chip-dot" />}
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
-
-        {/* 生命周期待办快捷条（与展开大表 4 格看板完全同步） */}
-        <div className="cd-chips-crm">
-          {(
-            [
-              [
-                'crm_attention',
-                `待处理${crmCounts.attention > 0 ? ` ${crmCounts.attention}` : ''}`,
-                `高危待处理（欠款/掉登录/停用/代理离线/赠金≤7天）：${crmCounts.attention} 个`,
-                crmCounts.attention > 0
-              ],
-              [
-                'crm_setup',
-                `待配${crmCounts.setup > 0 ? ` ${crmCounts.setup}` : ''}`,
-                `待配环境（未绑独立代理或未填银行卡）：${crmCounts.setup} 个`,
-                false
-              ],
-              [
-                'crm_need_cred',
-                `待出证${crmCounts.need_cred > 0 ? ` ${crmCounts.need_cred}` : ''}`,
-                `环境就绪待出凭证（暂无 Key/JSON）：${crmCounts.need_cred} 个`,
-                false
-              ],
-              [
-                'crm_ready',
-                `已出证${crmCounts.ready > 0 ? ` ${crmCounts.ready}` : ''}`,
-                `已有 Vertex API Key 或服务账号 JSON：${crmCounts.ready} 个`,
-                false
-              ]
+              ['pinned', '置顶', '仅看已置顶常驻窗口', false]
             ] as const
           ).map(([key, label, tooltip, showDot]) => {
             const active = statusFilter === key
@@ -788,7 +749,7 @@ export default function WorkbenchSidebar({
                 type="button"
                 className={`cd-chip ${active ? 'active' : ''}`}
                 title={tooltip}
-                onClick={() => setStatusFilter(active ? 'all' : key)}
+                onClick={() => setStatusFilter(active && key !== 'all' ? 'all' : key)}
               >
                 {showDot && <span className="cd-chip-dot" />}
                 <span className="cd-num">{label}</span>
@@ -796,6 +757,53 @@ export default function WorkbenchSidebar({
             )
           })}
         </div>
+
+        {(statusFilter === 'debt' ||
+          statusFilter === 'proxied' ||
+          statusFilter === 'unbound' ||
+          statusFilter === 'crm_healthy' ||
+          statusFilter === 'crm_trial') && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '3px 8px',
+              borderRadius: 6,
+              background: 'var(--cd-brand-soft)',
+              color: 'var(--cd-brand)',
+              fontSize: 11
+            }}
+          >
+            <span>
+              已筛选：
+              {statusFilter === 'debt'
+                ? '有欠款'
+                : statusFilter === 'proxied'
+                  ? '已配代理'
+                  : statusFilter === 'unbound'
+                    ? '未绑代理'
+                    : statusFilter === 'crm_healthy'
+                      ? '健康就绪'
+                      : '含赠金可用'}
+            </span>
+            <button
+              type="button"
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                fontSize: 11,
+                fontWeight: 600,
+                padding: '0 2px'
+              }}
+              onClick={() => setStatusFilter('all')}
+            >
+              清除 ×
+            </button>
+          </div>
+        )}
 
         <button
           type="button"
@@ -832,6 +840,7 @@ export default function WorkbenchSidebar({
           pagedSessions.map((s) => {
             const meta = accountMeta[s.id]
             const b = billing[s.id]
+            const life = lifecycleById.get(s.id)
             const gCur = resolveGcpCurrency(b)
             const aCur = resolveAisCurrency(b)
             const trialUsd =
@@ -858,6 +867,7 @@ export default function WorkbenchSidebar({
               const aDebt = b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0
               const tipParts = [
                 s.name,
+                life?.stage === 'attention' ? life.detail : '',
                 s.note ? `备注: ${s.note}` : '',
                 meta?.email ? `邮箱: ${meta.email}` : '',
                 meta?.bankCard ? `银行卡: ${meta.bankCard}` : '',
@@ -921,6 +931,18 @@ export default function WorkbenchSidebar({
                         style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
                       >
                         AS欠{formatCurrencyAmount(Math.abs(b!.aisBalance!), aCur, { compact: true })}
+                      </span>
+                    ) : life?.stage === 'attention' && life.nonDebtAttentionReasons.length > 0 ? (
+                      <span
+                        className="cd-mini-tag"
+                        style={{
+                          background: 'var(--cd-red-soft)',
+                          color: 'var(--cd-red)',
+                          fontWeight: 600
+                        }}
+                        title={life.detail}
+                      >
+                        ⚠ {life.nonDebtAttentionReasons[0]}
                       </span>
                     ) : meta?.bankCard ? (
                       <span
@@ -1147,6 +1169,38 @@ export default function WorkbenchSidebar({
                 )}
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  {life?.stage === 'attention' &&
+                    life.nonDebtAttentionReasons.map((reason) => (
+                      <span
+                        key={reason}
+                        className="cd-mini-tag"
+                        style={{
+                          background: 'var(--cd-red-soft)',
+                          color: 'var(--cd-red)',
+                          fontWeight: 600
+                        }}
+                        title={life.detail}
+                      >
+                        ⚠ {reason}
+                      </span>
+                    ))}
+                  {statusFilter === 'crm_setup' && !meta?.bankCard && (
+                    <span
+                      className="cd-mini-tag"
+                      style={{
+                        background: 'var(--cd-amber-soft)',
+                        color: 'var(--cd-amber)',
+                        cursor: 'pointer'
+                      }}
+                      title="该账号尚未填写绑定银行卡，点击立即补充"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        openNoteEditModal(s)
+                      }}
+                    >
+                      + 待填银行卡
+                    </span>
+                  )}
                   {b?.gcpBalance !== null && b?.gcpBalance !== undefined && (
                     <span
                       className="cd-mini-tag cd-num"

@@ -31,8 +31,8 @@ export type ExpandedStatusFilter =
   | 'unbound'
   | 'crm_attention'
   | 'crm_setup'
-  | 'crm_need_cred'
-  | 'crm_ready'
+  | 'crm_healthy'
+  | 'crm_trial'
 type SortKey = 'default' | 'debt_desc' | 'balance_desc' | 'trial_asc' | 'name_asc'
 
 function normalizeCardKey(card: string | undefined): string {
@@ -140,8 +140,8 @@ export default function WorkbenchExpandedTable(
     const counts: AccountLifecycleCounts = {
       attention: 0,
       setup: 0,
-      need_cred: 0,
-      ready: 0
+      healthy: 0,
+      trial: 0
     }
     for (const s of workspaceScopedSessions) {
       const meta = accountMeta[s.id]
@@ -150,15 +150,14 @@ export default function WorkbenchExpandedTable(
         session: s,
         meta,
         billing: billing[s.id],
-        boundProxy: boundPx,
-        vtApiRecord: vtApiRecords[s.id],
-        vtSaRecords: vtSaRecords[s.id]
+        boundProxy: boundPx
       })
       map.set(s.id, info)
       counts[info.stage] += 1
+      if (info.hasTrialCredits) counts.trial += 1
     }
     return { lifecycleById: map, crmCounts: counts }
-  }, [workspaceScopedSessions, accountMeta, billing, proxyById, vtApiRecords, vtSaRecords])
+  }, [workspaceScopedSessions, accountMeta, billing, proxyById])
 
   const filteredAndSorted = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -177,8 +176,8 @@ export default function WorkbenchExpandedTable(
       if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
       if (statusFilter === 'crm_attention' && life?.stage !== 'attention') return false
       if (statusFilter === 'crm_setup' && life?.stage !== 'setup') return false
-      if (statusFilter === 'crm_need_cred' && life?.stage !== 'need_cred') return false
-      if (statusFilter === 'crm_ready' && life?.stage !== 'ready') return false
+      if (statusFilter === 'crm_healthy' && life?.stage !== 'healthy') return false
+      if (statusFilter === 'crm_trial' && !life?.hasTrialCredits) return false
       if (q) {
         const hay =
           `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''} ${life?.label ?? ''} ${life?.detail ?? ''}`.toLowerCase()
@@ -233,11 +232,11 @@ export default function WorkbenchExpandedTable(
       return bp - ap
     })
   }, [
-    sessions,
-    activeWorkspaceId,
+    workspaceScopedSessions,
     accountMeta,
     billing,
     proxyById,
+    lifecycleById,
     statusFilter,
     liveSet,
     search,
@@ -386,45 +385,45 @@ export default function WorkbenchExpandedTable(
           </div>
         </div>
 
-        {/* 账号全生命周期智能待办看板（点击卡片一键筛选当前分组对应阶段账号） */}
+        {/* 账号状态智能待办看板（点击卡片一键筛选当前分组对应账号） */}
         <div className="cd-crm-grid">
           {(
             [
               {
                 key: 'crm_attention' as const,
-                title: '高危待处理',
+                title: '需处理异常',
                 count: crmCounts.attention,
-                badge: crmCounts.attention > 0 ? '优先处理' : '安全',
+                badge: crmCounts.attention > 0 ? '优先处理' : '全部正常',
                 badgeCls: crmCounts.attention > 0 ? 'cd-badge-red' : 'cd-badge-green',
                 numColor: crmCounts.attention > 0 ? 'var(--cd-red)' : 'var(--cd-text)',
                 sub: '欠款 / 掉登录 / 停用 / 代理离线 / 赠金≤7天'
               },
               {
                 key: 'crm_setup' as const,
-                title: '待配环境',
+                title: '待配代理 / 卡',
                 count: crmCounts.setup,
-                badge: '补齐代理/卡',
+                badge: '补齐配置',
                 badgeCls: 'cd-badge-amber',
                 numColor: crmCounts.setup > 0 ? 'var(--cd-amber)' : 'var(--cd-text)',
                 sub: '未绑独立代理（含直连免熔断）或未填银行卡'
               },
               {
-                key: 'crm_need_cred' as const,
-                title: '待出凭证',
-                count: crmCounts.need_cred,
-                badge: '可一键出证',
-                badgeCls: 'cd-badge-blue',
-                numColor: crmCounts.need_cred > 0 ? 'var(--cd-brand)' : 'var(--cd-text)',
-                sub: '代理与银行卡已就绪，尚未生成 Key / JSON'
-              },
-              {
-                key: 'crm_ready' as const,
-                title: '已出凭证',
-                count: crmCounts.ready,
-                badge: '成品可用',
+                key: 'crm_healthy' as const,
+                title: '健康就绪',
+                count: crmCounts.healthy,
+                badge: '运行健康',
                 badgeCls: 'cd-badge-green',
                 numColor: 'var(--cd-green)',
-                sub: '已生成 Vertex API Key 或服务账号 JSON'
+                sub: '账号正常、独立代理与银行卡已配齐'
+              },
+              {
+                key: 'crm_trial' as const,
+                title: '含赠金可用',
+                count: crmCounts.trial,
+                badge: '剩余赠金',
+                badgeCls: 'cd-badge-blue',
+                numColor: crmCounts.trial > 0 ? 'var(--cd-brand)' : 'var(--cd-text)',
+                sub: '当前账号仍有剩余 GCP 赠金余额可消耗'
               }
             ]
           ).map((card) => {
