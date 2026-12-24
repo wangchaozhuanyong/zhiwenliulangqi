@@ -63,6 +63,11 @@ export default function ProxyPoolView(): React.JSX.Element {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
 
+  // 批量选择状态（支持本页全选、全选当前筛选与 Shift 范围连选）
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [batchDeleting, setBatchDeleting] = useState(false)
+  const lastClickedIdRef = useRef<string | null>(null)
+
   // 并发测活状态 + 中途停止控制
   const [testingAll, setTestingAll] = useState(false)
   const [testAllProgress, setTestAllProgress] = useState<{ done: number; total: number } | null>(
@@ -186,6 +191,87 @@ export default function ProxyPoolView(): React.JSX.Element {
     const start = (safePage - 1) * pageSize
     return filtered.slice(start, start + pageSize)
   }, [filtered, safePage, pageSize])
+
+  const proxyIdSet = useMemo(() => new Set(proxies.map((p) => p.id)), [proxies])
+  const validSelectedIds = useMemo(
+    () => selectedIds.filter((id) => proxyIdSet.has(id)),
+    [selectedIds, proxyIdSet]
+  )
+  const selectedIdSet = useMemo(() => new Set(validSelectedIds), [validSelectedIds])
+  const pagedSelectedCount = useMemo(
+    () => pagedRows.reduce((cnt, r) => cnt + (selectedIdSet.has(r.id) ? 1 : 0), 0),
+    [pagedRows, selectedIdSet]
+  )
+  const allPagedSelected = pagedRows.length > 0 && pagedSelectedCount === pagedRows.length
+  const somePagedSelected = pagedSelectedCount > 0 && pagedSelectedCount < pagedRows.length
+
+  const selectedBoundCount = useMemo(
+    () =>
+      proxies.reduce(
+        (cnt, p) => cnt + (selectedIdSet.has(p.id) && p.boundCount > 0 ? 1 : 0),
+        0
+      ),
+    [proxies, selectedIdSet]
+  )
+  const filteredBoundCount = useMemo(
+    () => filtered.reduce((cnt, p) => cnt + (p.boundCount > 0 ? 1 : 0), 0),
+    [filtered]
+  )
+  const totalBoundProxiesCount = useMemo(
+    () => proxies.reduce((cnt, p) => cnt + (p.boundCount > 0 ? 1 : 0), 0),
+    [proxies]
+  )
+
+  const toggleSelectRow = (id: string, checked: boolean, shiftKey: boolean): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev.filter((x) => proxyIdSet.has(x)))
+      if (shiftKey && lastClickedIdRef.current) {
+        const idxA = pagedRows.findIndex((r) => r.id === lastClickedIdRef.current)
+        const idxB = pagedRows.findIndex((r) => r.id === id)
+        if (idxA !== -1 && idxB !== -1) {
+          const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA]
+          for (let i = lo; i <= hi; i += 1) {
+            if (checked) next.add(pagedRows[i].id)
+            else next.delete(pagedRows[i].id)
+          }
+          lastClickedIdRef.current = id
+          return [...next]
+        }
+      }
+      if (checked) next.add(id)
+      else next.delete(id)
+      lastClickedIdRef.current = id
+      return [...next]
+    })
+  }
+
+  const toggleSelectAllPaged = (checked: boolean): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev.filter((x) => proxyIdSet.has(x)))
+      for (const row of pagedRows) {
+        if (checked) next.add(row.id)
+        else next.delete(row.id)
+      }
+      return [...next]
+    })
+  }
+
+  const handleSelectAllFiltered = (): void => {
+    setSelectedIds(filtered.map((p) => p.id))
+  }
+
+  const runBatchDelete = async (ids: string[], label: string): Promise<void> => {
+    if (ids.length === 0 || batchDeleting) return
+    setBatchDeleting(true)
+    try {
+      const removed = await batchDeleteProxies(ids)
+      const removedSet = new Set(ids)
+      setSelectedIds((prev) => prev.filter((id) => !removedSet.has(id)))
+      message.success(`${label}：已原子删除 ${removed} 条代理`)
+    } finally {
+      setBatchDeleting(false)
+    }
+  }
 
   const importLineCount = useMemo(
     () =>
@@ -429,6 +515,38 @@ export default function ProxyPoolView(): React.JSX.Element {
               </button>
             </Popconfirm>
           )}
+          {proxies.length > 0 && (
+            <Popconfirm
+              title={`确认一键清空全部 ${proxies.length} 条代理？`}
+              description={
+                totalBoundProxiesCount > 0
+                  ? `其中有 ${totalBoundProxiesCount} 条已绑定谷歌账号，删除后将自动解绑且不可恢复。`
+                  : '删除后不可恢复，请确认操作。'
+              }
+              okText="确认清空"
+              okButtonProps={{ danger: true }}
+              cancelText="取消"
+              onConfirm={() =>
+                void runBatchDelete(
+                  proxies.map((p) => p.id),
+                  '一键清空代理池'
+                )
+              }
+            >
+              <button
+                type="button"
+                className="cd-btn"
+                disabled={batchDeleting || testingAll}
+                style={{
+                  height: 30,
+                  color: 'var(--cd-red)',
+                  borderColor: 'rgba(239, 68, 68, 0.35)'
+                }}
+              >
+                🗑 一键清空 ({proxies.length})
+              </button>
+            </Popconfirm>
+          )}
           <button
             type="button"
             className="cd-btn cd-btn-soft"
@@ -558,14 +676,48 @@ export default function ProxyPoolView(): React.JSX.Element {
               )
             })}
             {!testingAll && filtered.length > 0 && filtered.length < proxies.length && (
-              <button
-                type="button"
-                className="cd-btn cd-btn-soft"
-                style={{ height: 26, padding: '0 10px', fontSize: 11.5, marginLeft: 'auto' }}
-                onClick={() => void handleTestFiltered()}
-              >
-                ⚡ 测活当前筛选 ({filtered.length})
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                  onClick={() => void handleTestFiltered()}
+                >
+                  ⚡ 测活当前筛选 ({filtered.length})
+                </button>
+                <Popconfirm
+                  title={`确认删除当前筛选的全部 ${filtered.length} 条代理？`}
+                  description={
+                    filteredBoundCount > 0
+                      ? `其中有 ${filteredBoundCount} 条已绑定账号，删除后会自动解除绑定。`
+                      : '将一次性原子删除当前筛选命中的所有代理。'
+                  }
+                  okText="确认删除"
+                  okButtonProps={{ danger: true }}
+                  cancelText="取消"
+                  onConfirm={() =>
+                    void runBatchDelete(
+                      filtered.map((p) => p.id),
+                      '批量删除当前筛选'
+                    )
+                  }
+                >
+                  <button
+                    type="button"
+                    className="cd-btn"
+                    disabled={batchDeleting}
+                    style={{
+                      height: 26,
+                      padding: '0 10px',
+                      fontSize: 11.5,
+                      color: 'var(--cd-red)',
+                      borderColor: 'rgba(239, 68, 68, 0.35)'
+                    }}
+                  >
+                    🗑 删除当前筛选 ({filtered.length})
+                  </button>
+                </Popconfirm>
+              </div>
             )}
           </div>
         )}
@@ -632,10 +784,108 @@ export default function ProxyPoolView(): React.JSX.Element {
           </div>
         </div>
 
+        {validSelectedIds.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '8px 14px',
+              borderBottom: '1px solid var(--cd-border)',
+              background: 'rgba(59, 130, 246, 0.08)'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
+              <span>
+                已选择 <strong className="cd-num">{validSelectedIds.length}</strong> 条代理
+                {selectedBoundCount > 0 && (
+                  <span style={{ color: 'var(--cd-amber)', marginLeft: 6 }}>
+                    （含 {selectedBoundCount} 条已绑账号）
+                  </span>
+                )}
+              </span>
+              {filtered.length > validSelectedIds.length && (
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 24, padding: '0 9px', fontSize: 11.5 }}
+                  onClick={handleSelectAllFiltered}
+                >
+                  全选当前筛选全部 {filtered.length} 条
+                </button>
+              )}
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, padding: '0 9px', fontSize: 11.5 }}
+                onClick={() => setSelectedIds([])}
+              >
+                取消选择
+              </button>
+              <span style={{ fontSize: 11, color: 'var(--cd-text-faint)' }}>
+                提示：按住 Shift 点击复选框可快速范围连选
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {!testingAll && (
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                  onClick={() => void runBatchProbe(validSelectedIds, '测活已选代理')}
+                >
+                  ⚡ 测活已选 ({validSelectedIds.length})
+                </button>
+              )}
+              <Popconfirm
+                title={`确认批量删除已勾选的 ${validSelectedIds.length} 条代理？`}
+                description={
+                  selectedBoundCount > 0
+                    ? `其中有 ${selectedBoundCount} 条已绑定谷歌账号，删除后会自动解绑且不可恢复。`
+                    : '将一次性原子删除所有已勾选代理，不可恢复。'
+                }
+                okText="确认删除"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                onConfirm={() => void runBatchDelete(validSelectedIds, '批量删除已选代理')}
+              >
+                <button
+                  type="button"
+                  className="cd-btn"
+                  disabled={batchDeleting}
+                  style={{
+                    height: 26,
+                    padding: '0 12px',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    background: 'var(--cd-red-soft)',
+                    borderColor: 'var(--cd-red)',
+                    color: 'var(--cd-red)'
+                  }}
+                >
+                  🗑 删除已选 ({validSelectedIds.length})
+                </button>
+              </Popconfirm>
+            </div>
+          </div>
+        )}
+
         <div className="cd-table-wrap">
           <table className="cd-table">
             <thead>
               <tr>
+                <th style={{ width: 38, textAlign: 'center', paddingLeft: 10, paddingRight: 4 }}>
+                  <Checkbox
+                    checked={allPagedSelected}
+                    indeterminate={somePagedSelected}
+                    disabled={pagedRows.length === 0}
+                    title="全选 / 取消全选本页代理"
+                    onChange={(e) => toggleSelectAllPaged(e.target.checked)}
+                  />
+                </th>
                 <th>代理名称 / 类型</th>
                 <th>协议与入口地址</th>
                 <th>地区 / 出口 IP</th>
@@ -648,7 +898,7 @@ export default function ProxyPoolView(): React.JSX.Element {
             <tbody>
               {pagedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--cd-text-faint)' }}>
+                  <td colSpan={8} style={{ textAlign: 'center', padding: 32, color: 'var(--cd-text-faint)' }}>
                     {proxies.length === 0
                       ? '代理池暂无记录，点击右上角「+ 批量导入代理 IP」开始录入（支持一次导入 1000+ 条）'
                       : '没有匹配的代理 IP'}
@@ -665,9 +915,22 @@ export default function ProxyPoolView(): React.JSX.Element {
                     : isFull
                       ? 'var(--cd-red)'
                       : 'var(--cd-green)'
+                  const isSelected = selectedIdSet.has(p.id)
 
                   return (
-                    <tr key={p.id}>
+                    <tr
+                      key={p.id}
+                      style={isSelected ? { background: 'rgba(59, 130, 246, 0.08)' } : undefined}
+                    >
+                      <td style={{ textAlign: 'center', paddingLeft: 10, paddingRight: 4 }}>
+                        <Checkbox
+                          checked={isSelected}
+                          onChange={(e) => {
+                            const nativeEv = e.nativeEvent as MouseEvent | undefined
+                            toggleSelectRow(p.id, e.target.checked, Boolean(nativeEv?.shiftKey))
+                          }}
+                        />
+                      </td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                           {renamingId === p.id ? (
