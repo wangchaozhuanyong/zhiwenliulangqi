@@ -204,6 +204,8 @@ export async function registerCloudDockModules(deps: {
   address.registerIpc()
   telegram.registerIpc()
   await collector.initScheduler()
+  // 启动时自动清理本地已被用户在 Finder/资源管理器删掉的失效 JSON 记录，杜绝僵尸项堆积
+  await vtSa.pruneMissingFiles().catch(() => undefined)
 
   ipcMain.handle(CLOUDDOCK_CHANNELS.bootstrap, async (event): Promise<CloudDockBootstrapSnapshot> => {
     assertMainWindowSender(event.sender, deps.getMainWindow)

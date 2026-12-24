@@ -655,18 +655,18 @@ export default function WorkbenchSidebar({
           />
           <button
             type="button"
-            className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-soft' : ''}`}
-            style={{ height: 28, width: 28, padding: 0, flexShrink: 0, fontSize: 13 }}
+            className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-primary' : ''}`}
+            style={{ height: 28, padding: '0 7px', flexShrink: 0, fontSize: 11 }}
             title={
               sidebarDensity === 'compact'
-                ? '当前：极简单行模式（点击切回详细卡片）'
-                : '切换为极简单行模式（一屏可看 22~26 个账号）'
+                ? '当前为收起模式（仅显示项目名称+备注，一屏看 22~28 个）；点击切回详细模式'
+                : '切换为收起模式：仅显示项目名称与备注，隐藏余额/代理/银行卡，一屏展示更多项目'
             }
             onClick={() =>
               setSidebarDensity(sidebarDensity === 'compact' ? 'card' : 'compact')
             }
           >
-            {sidebarDensity === 'compact' ? '▤' : '≡'}
+            {sidebarDensity === 'compact' ? '详细模式' : '收起模式'}
           </button>
           <button
             type="button"
@@ -807,23 +807,25 @@ export default function WorkbenchSidebar({
           </div>
         )}
 
-        <button
-          type="button"
-          className="cd-btn cd-btn-soft"
-          style={{ width: '100%' }}
-          onClick={async () => {
-            const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
-            if (res.assignedCount === 0 && res.insufficientCount === 0) {
-              message.info('当前全部窗口均已绑定在线代理')
-            } else {
-              message.success(
-                `自动匹配完成：已绑定 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}`
-              )
-            }
-          }}
-        >
-          ⚡ 一键自动匹配空位代理
-        </button>
+        {sidebarDensity !== 'compact' && (
+          <button
+            type="button"
+            className="cd-btn cd-btn-soft"
+            style={{ width: '100%' }}
+            onClick={async () => {
+              const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
+              if (res.assignedCount === 0 && res.insufficientCount === 0) {
+                message.info('当前全部窗口均已绑定在线代理')
+              } else {
+                message.success(
+                  `自动匹配完成：已绑定 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}`
+                )
+              }
+            }}
+          >
+            ⚡ 一键自动匹配空位代理
+          </button>
+        )}
       </div>
 
       <div className="cd-acc-list">
@@ -863,18 +865,28 @@ export default function WorkbenchSidebar({
                 : boundPx?.type === 'mobile'
                   ? '移'
                   : '动'
+            const trimmedEmail = (meta?.email ?? '').trim()
+            const distinctEmail =
+              trimmedEmail && !s.name.toLowerCase().includes(trimmedEmail.toLowerCase())
+                ? trimmedEmail
+                : ''
 
             if (sidebarDensity === 'compact') {
-              const gDebt = b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0
-              const aDebt = b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0
               const tipParts = [
                 s.name,
-                life?.stage === 'attention' ? life.detail : '',
                 s.note ? `备注: ${s.note}` : '',
-                meta?.email ? `邮箱: ${meta.email}` : '',
+                trimmedEmail ? `邮箱: ${trimmedEmail}` : '',
                 meta?.bankCard ? `银行卡: ${meta.bankCard}` : '',
-                wsLabel ? `分组: ${wsLabel}` : ''
+                b?.gcpBalance !== null && b?.gcpBalance !== undefined
+                  ? `GCP: ${b.gcpBalance < 0 ? '欠' : '余'}${formatCurrencyAmount(Math.abs(b.gcpBalance), gCur, { compact: true })}`
+                  : '',
+                b?.aisBalance !== null && b?.aisBalance !== undefined
+                  ? `AIS: ${b.aisBalance < 0 ? '欠' : '余'}${formatCurrencyAmount(Math.abs(b.aisBalance), aCur, { compact: true })}`
+                  : '',
+                wsLabel ? `分组: ${wsLabel}` : '',
+                life?.stage === 'attention' ? life.detail : ''
               ].filter(Boolean)
+              const hasAttention = life?.stage === 'attention'
               return (
                 <div
                   key={s.id}
@@ -899,12 +911,21 @@ export default function WorkbenchSidebar({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-                    <span className={`cd-dot ${isLive ? 'cd-dot-green' : 'cd-dot-gray'}`} />
-                    {isPinned && <span style={{ fontSize: 10 }}>📌</span>}
+                    <span
+                      className={`cd-dot ${hasAttention ? 'cd-dot-red' : isLive ? 'cd-dot-green' : 'cd-dot-gray'}`}
+                      title={
+                        hasAttention
+                          ? life.detail
+                          : isLive
+                            ? 'LRU 运行中'
+                            : '已休眠'
+                      }
+                    />
+                    {isPinned && <span style={{ fontSize: 10, flexShrink: 0 }}>📌</span>}
                     {isEditing ? (
                       <input
                         className="cd-input"
-                        style={{ height: 22, padding: '0 6px', fontSize: 11.5 }}
+                        style={{ height: 22, padding: '0 6px', fontSize: 11.5, flex: 1 }}
                         value={editingName}
                         autoFocus
                         onClick={(e) => e.stopPropagation()}
@@ -916,73 +937,10 @@ export default function WorkbenchSidebar({
                         }}
                       />
                     ) : (
-                      <span className="cd-acc-name">{s.name}</span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                    {gDebt ? (
-                      <span
-                        className="cd-mini-tag cd-num"
-                        style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
-                      >
-                        欠{formatCurrencyAmount(Math.abs(b!.gcpBalance!), gCur, { compact: true })}
-                      </span>
-                    ) : aDebt ? (
-                      <span
-                        className="cd-mini-tag cd-num"
-                        style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
-                      >
-                        AS欠{formatCurrencyAmount(Math.abs(b!.aisBalance!), aCur, { compact: true })}
-                      </span>
-                    ) : life?.stage === 'attention' && life.nonDebtAttentionReasons.length > 0 ? (
-                      <span
-                        className="cd-mini-tag"
-                        style={{
-                          background: 'var(--cd-red-soft)',
-                          color: 'var(--cd-red)',
-                          fontWeight: 600
-                        }}
-                        title={life.detail}
-                      >
-                        ⚠ {life.nonDebtAttentionReasons[0]}
-                      </span>
-                    ) : meta?.bankCard ? (
-                      <span
-                        className="cd-mini-tag card cd-mono"
-                        style={{ maxWidth: 88 }}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          openNoteEditModal(s)
-                        }}
-                      >
-                        💳{meta.bankCard}
-                      </span>
-                    ) : b?.gcpBalance !== null && b?.gcpBalance !== undefined ? (
-                      <span
-                        className="cd-mini-tag cd-num"
-                        style={{ background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }}
-                      >
-                        {formatCurrencyAmount(b.gcpBalance, gCur, { compact: true })}
-                      </span>
-                    ) : (
-                      <span
-                        className={`cd-mini-tag ${boundPx && !pxOffline ? 'proxy' : ''}`}
-                        style={
-                          pxOffline
-                            ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
-                            : !boundPx
-                              ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
-                              : undefined
-                        }
-                      >
-                        {!boundPx
-                          ? meta?.allowDirectBypass
-                            ? '直连'
-                            : '未绑'
-                          : pxOffline
-                            ? '离线'
-                            : boundPx.country}
-                      </span>
+                      <>
+                        <span className="cd-acc-name">{s.name}</span>
+                        {s.note && <span className="cd-acc-compact-note">· {s.note}</span>}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1048,12 +1006,17 @@ export default function WorkbenchSidebar({
                         >
                           {s.name}
                         </span>
-                        {isWide && (s.note || meta?.email || s.pageTitle) && (
+                        {isWide && (distinctEmail || s.note || s.pageTitle) && (
                           <span
                             className="cd-acc-inline-note cd-mono"
-                            title={[s.note, meta?.email].filter(Boolean).join(' · ') || s.pageTitle || undefined}
+                            title={[distinctEmail ? `邮箱: ${distinctEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ') || s.pageTitle || undefined}
                           >
-                            · {s.note || meta?.email || s.pageTitle}
+                            {distinctEmail && (
+                              <span style={{ color: 'var(--cd-brand)', marginRight: s.note ? 6 : 0 }}>
+                                ✉ {distinctEmail}
+                              </span>
+                            )}
+                            {s.note ? `· ${s.note}` : !distinctEmail && s.pageTitle ? `· ${s.pageTitle}` : ''}
                           </span>
                         )}
                       </>
@@ -1133,14 +1096,35 @@ export default function WorkbenchSidebar({
                   </div>
                 </div>
 
+                {!isWide && distinctEmail && (
+                  <div
+                    className="cd-mono"
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--cd-brand)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer'
+                    }}
+                    title={`关联谷歌邮箱：${distinctEmail}（点击修改备注/邮箱/银行卡）`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      openNoteEditModal(s)
+                    }}
+                  >
+                    ✉ {distinctEmail}
+                  </div>
+                )}
+
                 {!isWide && (
                   <div className="cd-acc-sub">
                     <span
                       className="cd-mono"
                       style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      title={[s.note, meta?.email].filter(Boolean).join(' · ') || s.pageTitle || undefined}
+                      title={[distinctEmail ? `邮箱: ${distinctEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ') || s.pageTitle || undefined}
                     >
-                      {s.note || meta?.email || s.pageTitle || '点击打开右侧真浏览器'}
+                      {s.note || (!distinctEmail ? s.pageTitle : '') || '点击打开右侧真浏览器'}
                     </span>
                     <span
                       className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}

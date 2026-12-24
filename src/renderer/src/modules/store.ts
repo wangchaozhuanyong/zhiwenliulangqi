@@ -70,9 +70,12 @@ import {
   type VtApiRecordManualTestPayload,
   type VtApiTaskState,
   type VtSaActionResult,
+  type VtSaClearRecordsPayload,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
+  type VtSaPruneMissingResult,
+  type VtSaRemoveRecordPayload,
   type VtSaRevealFilePayload,
   type VtSaStartAutoBatchPayload,
   type VtSaTaskState,
@@ -178,6 +181,7 @@ interface CloudDockState {
   dismissVtApi: () => Promise<VtApiActionResult>
   openVtApiKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
   recordVtApiManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
+  removeVtApiRecord: (sessionId: string) => Promise<VtApiActionResult>
   // Phase 6b Vertex Service Account JSON Automation Actions
   startVtSa: (sessionId: string) => Promise<VtSaActionResult>
   startVtSaAutoBatch: (payload: VtSaStartAutoBatchPayload) => Promise<VtSaActionResult>
@@ -189,6 +193,9 @@ interface CloudDockState {
   openVtSaOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
   openVtSaKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
   testVtSaCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+  removeVtSaRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
+  clearVtSaRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
+  pruneMissingVtSa: (sessionId?: string) => Promise<VtSaPruneMissingResult>
   // Phase 7 Built-in 2FA Authenticator Actions
   refreshTwoFa: () => Promise<TwoFaLiveItem[]>
   previewTwoFa: (payload: PreviewTwoFaPayload) => Promise<PreviewTwoFaResult>
@@ -694,6 +701,10 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     return res
   },
 
+  removeVtApiRecord: async (sessionId) => {
+    return window.api.cloudDock.vtApi.removeRecord(sessionId)
+  },
+
   startVtSa: async (sessionId) => {
     const res = await window.api.cloudDock.vtSa.start(sessionId)
     if (res.state !== undefined) set({ vtSaState: res.state })
@@ -746,6 +757,18 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     const res = await window.api.cloudDock.vtSa.testCall(payload)
     if (res.state !== undefined) set({ vtSaState: res.state })
     return res
+  },
+
+  removeVtSaRecord: async (payload) => {
+    return window.api.cloudDock.vtSa.removeRecord(payload)
+  },
+
+  clearVtSaRecords: async (payload) => {
+    return window.api.cloudDock.vtSa.clearRecords(payload)
+  },
+
+  pruneMissingVtSa: async (sessionId) => {
+    return window.api.cloudDock.vtSa.pruneMissing(sessionId)
   },
 
   refreshTwoFa: async () => {

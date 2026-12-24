@@ -20,11 +20,14 @@ import {
   VT_SA_DEFAULT_ROLE,
   type VtApiPauseReason,
   type VtSaActionResult,
+  type VtSaClearRecordsPayload,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
   type VtSaPauseReason,
   type VtSaPickerChoice,
+  type VtSaPruneMissingResult,
+  type VtSaRemoveRecordPayload,
   type VtSaRevealFilePayload,
   type VtSaStartAutoBatchPayload,
   type VtSaStepId,
@@ -131,6 +134,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 export interface VtSaModule {
   getState(): VtSaTaskState | null
   listRecords(): Promise<Record<string, VtSaCredentialRecord[]>>
+  pruneMissingFiles(sessionId?: string): Promise<VtSaPruneMissingResult>
   isSessionLocked(sessionId: string): boolean
   hasActiveTask(): boolean
   onSessionsDeleted(sessionIds: string[]): void
@@ -2451,6 +2455,100 @@ export function createVtSaModule(deps: {
     }
   }
 
+  /** 自动扫描本地 JSON 文件是否仍在磁盘上；凡已被用户在 Finder/资源管理器删掉的自动移出历史列表 */
+  async function pruneMissingFiles(sessionId?: string): Promise<VtSaPruneMissingResult> {
+    if (sessionId !== undefined && !SESSION_ID_RE.test(sessionId)) {
+      return { ok: false, removedCount: 0, remainingCount: 0, error: '目标会话 ID 格式非法' }
+    }
+    const db = await deps.storage.load()
+    const targetSessionIds = sessionId ? [sessionId] : Object.keys(db.vtSaRecords)
+    const missingBySession = new Map<string, Set<string>>()
+    let remainingCount = 0
+
+    for (const sid of targetSessionIds) {
+      const list = db.vtSaRecords[sid]
+      if (!Array.isArray(list) || list.length === 0) continue
+      for (const rec of list) {
+        try {
+          await access(rec.filePath, constants.F_OK)
+          remainingCount += 1
+        } catch {
+          let set = missingBySession.get(sid)
+          if (!set) {
+            set = new Set<string>()
+            missingBySession.set(sid, set)
+          }
+          set.add(rec.filePath)
+        }
+      }
+    }
+
+    if (missingBySession.size === 0) {
+      return { ok: true, removedCount: 0, remainingCount }
+    }
+
+    let removedCount = 0
+    await deps.storage.mutate((draft) => {
+      for (const [sid, missingPaths] of missingBySession.entries()) {
+        const list = draft.vtSaRecords[sid]
+        if (!Array.isArray(list)) continue
+        const kept = list.filter((r) => !missingPaths.has(r.filePath))
+        removedCount += list.length - kept.length
+        if (kept.length === 0) {
+          delete draft.vtSaRecords[sid]
+        } else {
+          draft.vtSaRecords[sid] = kept
+        }
+      }
+    })
+    if (removedCount > 0) {
+      broadcastRecords()
+    }
+    return { ok: true, removedCount, remainingCount }
+  }
+
+  async function removeRecord(payload: VtSaRemoveRecordPayload): Promise<VtSaActionResult> {
+    if (!payload || !SESSION_ID_RE.test(payload.sessionId) || typeof payload.filePath !== 'string') {
+      return { ok: false, error: '移除参数非法' }
+    }
+    const db = await deps.storage.load()
+    const list = db.vtSaRecords[payload.sessionId] ?? []
+    const matched = list.find((r) => r.filePath === payload.filePath)
+    if (!matched) {
+      return { ok: false, error: '未找到对应的服务账号 JSON 记录' }
+    }
+    if (payload.trashLocalFile) {
+      try {
+        await access(matched.filePath, constants.F_OK)
+        await shell.trashItem(matched.filePath)
+      } catch {
+        // 文件已不存在时仍继续清理记录
+      }
+    }
+    await deps.storage.mutate((draft) => {
+      const cur = draft.vtSaRecords[payload.sessionId]
+      if (!Array.isArray(cur)) return
+      const next = cur.filter((r) => r.filePath !== matched.filePath)
+      if (next.length === 0) delete draft.vtSaRecords[payload.sessionId]
+      else draft.vtSaRecords[payload.sessionId] = next
+    })
+    broadcastRecords()
+    return { ok: true }
+  }
+
+  async function clearRecords(payload: VtSaClearRecordsPayload): Promise<VtSaActionResult> {
+    if (!payload || !SESSION_ID_RE.test(payload.sessionId)) {
+      return { ok: false, error: '目标会话 ID 格式非法' }
+    }
+    const changed = await deps.storage.mutate((draft) => {
+      if (!draft.vtSaRecords[payload.sessionId]) return false
+      delete draft.vtSaRecords[payload.sessionId]
+      return true
+    })
+    if (changed) broadcastRecords()
+    return { ok: true }
+  }
+
   return {
     getState: () => cloneState(currentTask),
     listRecords: async () => {
@@ -2461,6 +2559,7 @@ export function createVtSaModule(deps: {
       }
       return copy
     },
+    pruneMissingFiles,
     isSessionLocked: (sessionId: string) =>
       Boolean(
         currentTask &&
@@ -2553,6 +2652,21 @@ export function createVtSaModule(deps: {
       ipcMain.handle(VT_SA_CHANNELS.testCall, async (event, payload: VtSaTestCallPayload) => {
         assertMainWindowSender(event.sender, deps.getMainWindow)
         return runTestCall(payload)
+      })
+      ipcMain.handle(VT_SA_CHANNELS.removeRecord, async (event, payload: VtSaRemoveRecordPayload) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return removeRecord(payload)
+      })
+      ipcMain.handle(VT_SA_CHANNELS.clearRecords, async (event, payload: VtSaClearRecordsPayload) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return clearRecords(payload)
+      })
+      ipcMain.handle(VT_SA_CHANNELS.pruneMissing, async (event, sessionId?: unknown) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        if (sessionId !== undefined && typeof sessionId !== 'string') {
+          return { ok: false, removedCount: 0, remainingCount: 0, error: '目标会话 ID 格式非法' }
+        }
+        return pruneMissingFiles(sessionId)
       })
     },
     dispose: () => {

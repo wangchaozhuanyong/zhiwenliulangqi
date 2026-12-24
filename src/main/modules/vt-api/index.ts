@@ -2874,6 +2874,19 @@ export function createVtApiModule(deps: {
         return recordManualTest(payload)
       }
     )
+    ipcMain.handle(VT_API_CHANNELS.removeRecord, async (event, sessionId: unknown): Promise<VtApiActionResult> => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
+        return { ok: false, error: '目标会话 ID 格式非法' }
+      }
+      const changed = await deps.storage.mutate((draft) => {
+        if (!draft.vtApiRecords[sessionId]) return false
+        delete draft.vtApiRecords[sessionId]
+        return true
+      })
+      if (changed) broadcastRecords()
+      return { ok: true }
+    })
   }
 
   function dispose(): void {

@@ -245,6 +245,7 @@ export const VT_API_CHANNELS = {
   dismiss: 'clouddock:vt-api:dismiss',
   openKeyDetails: 'clouddock:vt-api:open-key-details',
   recordManualTest: 'clouddock:vt-api:record-manual-test',
+  removeRecord: 'clouddock:vt-api:remove-record',
   stateChanged: 'clouddock:vt-api:state-changed',
   recordsChanged: 'clouddock:vt-api:records-changed'
 } as const

@@ -618,13 +618,13 @@
   color: var(--cd-amber);
 }
 
-/* 左侧极简单行模式（一屏展示 22~26 个账号） */
+/* 左侧收起模式（仅显示项目名称 + 备注，一屏展示 22~28 个账号） */
 .cd-acc-row-compact {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 32px;
+  height: 29px;
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -644,10 +644,21 @@
 .cd-acc-row-compact .cd-acc-name {
   font-size: 12px;
   font-weight: 500;
+  flex-shrink: 0;
+  max-width: 62%;
 }
 .cd-acc-row-compact.selected .cd-acc-name {
   font-weight: 600;
   color: var(--cd-brand);
+}
+.cd-acc-compact-note {
+  font-size: 11px;
+  color: var(--cd-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
 }
 
 /* 展开全宽账号大表 */
@@ -1044,6 +1055,83 @@
 }
 .cd-table tbody tr:hover {
   background: var(--cd-bg-subtle);
+}
+
+/* 统一资产与余额数据表：严格单行（35px），绝不折两行 */
+.cd-table.cd-table-singleline th {
+  padding: 7px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.cd-table.cd-table-singleline th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.cd-table.cd-table-singleline th.sortable:hover {
+  color: var(--cd-text);
+  background: var(--cd-bg-hover);
+}
+.cd-table.cd-table-singleline th.sorted {
+  color: var(--cd-brand);
+}
+.cd-table.cd-table-singleline td {
+  padding: 0 10px;
+  height: 35px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.cd-table.cd-table-singleline tfoot td {
+  padding: 7px 10px;
+  height: 34px;
+  background: var(--cd-bg-subtle);
+  border-top: 1px solid var(--cd-border);
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.cd-inline-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+.cd-inline-edit-trigger {
+  cursor: text;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.cd-inline-edit-trigger:hover {
+  border-color: var(--cd-border-strong);
+  background: var(--cd-bg-surface);
+}
+.cd-copy-mini {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--cd-text-faint);
+  font-size: 10.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.cd-copy-mini:hover {
+  opacity: 1;
+  background: var(--cd-bg-hover);
+  color: var(--cd-brand);
 }
 
 .cd-mini-bar {

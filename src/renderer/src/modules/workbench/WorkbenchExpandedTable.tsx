@@ -696,20 +696,31 @@ export default function WorkbenchExpandedTable(
                           >
                             {s.name}
                           </strong>
-                          {(s.note || meta?.email) && (
-                            <span
-                              className="cd-mono"
-                              style={{
-                                fontSize: 11,
-                                color: 'var(--cd-text-muted)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis'
-                              }}
-                              title={[s.note, meta?.email].filter(Boolean).join(' · ')}
-                            >
-                              {s.note || meta?.email}
-                            </span>
-                          )}
+                          {(() => {
+                            const email = (meta?.email ?? '').trim()
+                            const showEmail =
+                              email && !s.name.toLowerCase().includes(email.toLowerCase()) ? email : ''
+                            if (!showEmail && !s.note) return null
+                            return (
+                              <span
+                                className="cd-mono"
+                                style={{
+                                  fontSize: 11,
+                                  color: 'var(--cd-text-muted)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis'
+                                }}
+                                title={[showEmail ? `邮箱: ${showEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ')}
+                              >
+                                {showEmail && (
+                                  <span style={{ color: 'var(--cd-brand)', marginRight: s.note ? 6 : 0 }}>
+                                    ✉ {showEmail}
+                                  </span>
+                                )}
+                                {s.note}
+                              </span>
+                            )
+                          })()}
                         </div>
                       )}
                     </td>

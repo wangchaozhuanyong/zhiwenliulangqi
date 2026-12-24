@@ -42,6 +42,7 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
   const dismissVtApi = useCloudDockStore((s) => s.dismissVtApi)
   const openVtApiKeyDetails = useCloudDockStore((s) => s.openVtApiKeyDetails)
   const recordVtApiManualTest = useCloudDockStore((s) => s.recordVtApiManualTest)
+  const removeVtApiRecord = useCloudDockStore((s) => s.removeVtApiRecord)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
@@ -213,10 +214,24 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
               type="button"
               className="cd-btn"
               style={{ height: 22, fontSize: 11, padding: '0 8px' }}
-              title="收起本栏释放右侧浏览器高度（可随时点顶栏「本号凭证」或左侧 VT 徽标重新展开）"
+              title="收起本栏释放右侧浏览器高度（可随时点顶栏「📦 凭证」或左侧 VT 徽标重新展开）"
               onClick={() => setVtCredBarOpen(false)}
             >
               ▴ 收起
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, fontSize: 11, padding: '0 6px', color: 'var(--cd-text-muted)' }}
+              title="清除本条 VT Key 历史显示记录（不会删除 Google 控制台上的实际密钥）"
+              onClick={() =>
+                void removeVtApiRecord(savedRecordForActive.sessionId).then((res) => {
+                  if (res.ok) message.success('已清除本条 VT Key 历史记录')
+                  else if (res.error) message.warning(res.error)
+                })
+              }
+            >
+              ×
             </button>
           </div>
         </div>

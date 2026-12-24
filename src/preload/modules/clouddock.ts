@@ -82,9 +82,12 @@ import {
   type VtApiRecordManualTestPayload,
   type VtApiTaskState,
   type VtSaActionResult,
+  type VtSaClearRecordsPayload,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
+  type VtSaPruneMissingResult,
+  type VtSaRemoveRecordPayload,
   type VtSaRevealFilePayload,
   type VtSaStartAutoBatchPayload,
   type VtSaTaskState,
@@ -182,6 +185,7 @@ export interface CloudDockPreloadApi {
     dismiss: () => Promise<VtApiActionResult>
     openKeyDetails: (sessionId: string) => Promise<VtApiActionResult>
     recordManualTest: (payload: VtApiRecordManualTestPayload) => Promise<VtApiActionResult>
+    removeRecord: (sessionId: string) => Promise<VtApiActionResult>
     onStateChanged: (callback: (state: VtApiTaskState | null) => void) => () => void
     onRecordsChanged: (
       callback: (records: Record<string, VtApiCredentialRecord>) => void
@@ -200,6 +204,9 @@ export interface CloudDockPreloadApi {
     openOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
     openKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
     testCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+    removeRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
+    clearRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
+    pruneMissing: (sessionId?: string) => Promise<VtSaPruneMissingResult>
     onStateChanged: (callback: (state: VtSaTaskState | null) => void) => () => void
     onRecordsChanged: (
       callback: (records: Record<string, VtSaCredentialRecord[]>) => void
@@ -395,6 +402,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       dismiss: () => ipcRenderer.invoke(VT_API_CHANNELS.dismiss),
       openKeyDetails: (sessionId) => ipcRenderer.invoke(VT_API_CHANNELS.openKeyDetails, sessionId),
       recordManualTest: (payload) => ipcRenderer.invoke(VT_API_CHANNELS.recordManualTest, payload),
+      removeRecord: (sessionId) => ipcRenderer.invoke(VT_API_CHANNELS.removeRecord, sessionId),
       onStateChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, state: VtApiTaskState | null): void => {
           callback(state)
@@ -426,6 +434,9 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       openOutputDir: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openOutputDir, payload),
       openKeysConsole: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openKeysConsole, payload),
       testCall: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.testCall, payload),
+      removeRecord: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.removeRecord, payload),
+      clearRecords: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.clearRecords, payload),
+      pruneMissing: (sessionId) => ipcRenderer.invoke(VT_SA_CHANNELS.pruneMissing, sessionId),
       onStateChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, state: VtSaTaskState | null): void => {
           callback(state)

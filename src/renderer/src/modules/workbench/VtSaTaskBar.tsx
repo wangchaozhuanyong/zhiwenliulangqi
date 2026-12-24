@@ -44,6 +44,9 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const openVtSaOutputDir = useCloudDockStore((s) => s.openVtSaOutputDir)
   const openVtSaKeysConsole = useCloudDockStore((s) => s.openVtSaKeysConsole)
   const testVtSaCall = useCloudDockStore((s) => s.testVtSaCall)
+  const removeVtSaRecord = useCloudDockStore((s) => s.removeVtSaRecord)
+  const clearVtSaRecords = useCloudDockStore((s) => s.clearVtSaRecords)
+  const pruneMissingVtSa = useCloudDockStore((s) => s.pruneMissingVtSa)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
@@ -53,7 +56,8 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const [regionInput, setRegionInput] = useState(VT_SA_DEFAULT_CALL_REGION)
   const [modelInput, setModelInput] = useState(VT_SA_DEFAULT_CALL_MODEL)
   const [runningTest, setRunningTest] = useState(false)
-  const [expandedList, setExpandedList] = useState(false)
+  const [pruning, setPruning] = useState(false)
+  const [confirmClearSessionId, setConfirmClearSessionId] = useState<string | null>(null)
 
   // 组件卸载时兜底释放弹窗占用，防止右侧浏览器视图永久停在收起态
   useEffect(() => {
@@ -61,6 +65,15 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
       setOverlayModalOpen(false, 'vt-sa')
     }
   }, [setOverlayModalOpen])
+
+  // 每次展开历史 JSON 栏时，自动检测磁盘上被删掉的本地文件并移除对应僵尸记录
+  const activeSessionId = activeSession?.id ?? null
+  useEffect(() => {
+    if (!vtCredBarOpen || vtSaState || !activeSessionId) return
+    const existing = useCloudDockStore.getState().vtSaRecords[activeSessionId]
+    if (!existing || existing.length === 0) return
+    void pruneMissingVtSa(activeSessionId)
+  }, [vtCredBarOpen, vtSaState, activeSessionId, pruneMissingVtSa])
 
   const openCallTestModal = (rec: VtSaCredentialRecord): void => {
     setTestTarget(rec)
@@ -101,12 +114,64 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
 
   const handleReveal = async (rec: VtSaCredentialRecord): Promise<void> => {
     const res = await revealVtSaInFinder({ sessionId: rec.sessionId, filePath: rec.filePath })
-    if (!res.ok && res.error) message.warning(res.error)
+    if (!res.ok && res.error) {
+      message.warning(res.error)
+      if (res.error.includes('本地文件不存在')) {
+        void pruneMissingVtSa(rec.sessionId)
+      }
+    }
   }
 
   const handleOpenDir = async (sessionId: string, dirPath: string): Promise<void> => {
     const res = await openVtSaOutputDir({ sessionId, dirPath })
     if (!res.ok && res.error) message.warning(res.error)
+  }
+
+  const handlePruneNow = async (sessionId: string): Promise<void> => {
+    setPruning(true)
+    try {
+      const res = await pruneMissingVtSa(sessionId)
+      if (!res.ok) {
+        message.warning(res.error || '同步本地 JSON 状态失败')
+      } else if (res.removedCount > 0) {
+        message.success(`已自动清理 ${res.removedCount} 条本地已删的失效 JSON 记录`)
+      } else {
+        message.info(`当前 ${res.remainingCount} 份 JSON 文件均在磁盘上正常存在`)
+      }
+    } finally {
+      setPruning(false)
+    }
+  }
+
+  const handleRemoveOne = async (rec: VtSaCredentialRecord, trashLocalFile: boolean): Promise<void> => {
+    const res = await removeVtSaRecord({
+      sessionId: rec.sessionId,
+      filePath: rec.filePath,
+      trashLocalFile
+    })
+    if (res.ok) {
+      message.success(
+        trashLocalFile
+          ? `已将 ${rec.fileName} 移入废纸篓并移除记录`
+          : `已移出记录：${rec.fileName}（本地文件保留）`
+      )
+    } else if (res.error) {
+      message.warning(res.error)
+    }
+  }
+
+  const handleClearSessionRecords = async (sessionId: string): Promise<void> => {
+    if (confirmClearSessionId !== sessionId) {
+      setConfirmClearSessionId(sessionId)
+      return
+    }
+    setConfirmClearSessionId(null)
+    const res = await clearVtSaRecords({ sessionId })
+    if (res.ok) {
+      message.success('已清空本号历史 JSON 列表记录（本地文件不受影响）')
+    } else if (res.error) {
+      message.warning(res.error)
+    }
   }
 
   const savedRecordsForActive =
@@ -128,10 +193,10 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
     )
   }
 
-  // 场景 A：当前无在途任务，但该账号已有已校验交付的服务账号 JSON（支持一键收起释放右侧浏览高度）
-  if (!vtSaState && savedRecordsForActive.length > 0) {
-    const visibleList = expandedList ? savedRecordsForActive : savedRecordsForActive.slice(0, 3)
+  // 场景 A：当前无在途任务，但该账号已有已校验交付的服务账号 JSON（支持限高滚动、同步已删文件、单条移除与一键收起）
+  if (!vtSaState && savedRecordsForActive.length > 0 && activeSession) {
     const verifiedCount = savedRecordsForActive.filter((r) => r.deliveryStatus === 'verified_call').length
+    const isConfirmingClear = confirmClearSessionId === activeSession.id
     return (
       <>
         <div
@@ -167,25 +232,49 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                   {verifiedCount} 份已测通
                 </span>
               )}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              {savedRecordsForActive.length > 3 && (
-                <button
-                  type="button"
-                  className="cd-btn"
-                  style={{ height: 21, fontSize: 10.5, padding: '0 8px' }}
-                  onClick={() => setExpandedList((v) => !v)}
-                >
-                  {expandedList
-                    ? '仅看前 3 份'
-                    : `展开全部 ${savedRecordsForActive.length} 份`}
-                </button>
+              {savedRecordsForActive.length > 4 && (
+                <span style={{ fontSize: 10.5, color: 'var(--cd-text-faint)' }}>
+                  （列表可滚动查看全部）
+                </span>
               )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 21, fontSize: 10.5, padding: '0 7px' }}
+                disabled={pruning}
+                title="扫描硬盘：自动清除你已在 Finder / 文件夹中删除的 JSON 记录"
+                onClick={() => void handlePruneNow(activeSession.id)}
+              >
+                {pruning ? '同步中…' : '🔄 同步已删文件'}
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{
+                  height: 21,
+                  fontSize: 10.5,
+                  padding: '0 7px',
+                  ...(isConfirmingClear
+                    ? {
+                        background: 'var(--cd-red-soft)',
+                        borderColor: 'var(--cd-red)',
+                        color: 'var(--cd-red)'
+                      }
+                    : {})
+                }}
+                title="清空本号界面上的历史 JSON 记录（不会删除磁盘上的本地文件）"
+                onBlur={() => setConfirmClearSessionId(null)}
+                onClick={() => void handleClearSessionRecords(activeSession.id)}
+              >
+                {isConfirmingClear ? '再点确认清空' : '清空记录'}
+              </button>
               <button
                 type="button"
                 className="cd-btn"
                 style={{ height: 21, fontSize: 11, padding: '0 8px' }}
-                title="收起本栏释放右侧浏览器高度（可随时点顶栏「本号凭证」或左侧 JSON 徽标重新展开）"
+                title="收起本栏释放右侧浏览器高度（可随时点顶栏「📦 JSON」或左侧 JSON 徽标重新展开）"
                 onClick={() => setVtCredBarOpen(false)}
               >
                 ▴ 收起
@@ -193,107 +282,127 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
             </div>
           </div>
 
-          {visibleList.map((rec) => {
-            const verified = rec.deliveryStatus === 'verified_call'
-            return (
-              <div
-                key={rec.filePath}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  flexWrap: 'wrap'
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                  <span
-                    className="cd-mini-tag"
-                    style={
-                      verified
-                        ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                        : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }
-                    }
-                  >
-                    {verified ? t('vtSa.status.verified_call') : t('vtSa.status.downloaded')}
-                  </span>
-                  <span
-                    className="cd-mini-tag cd-mono"
-                    style={{ background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' }}
-                  >
-                    service_account
-                  </span>
-                  <span className="cd-mono" style={{ fontWeight: 600 }}>
-                    {rec.projectId}
-                  </span>
-                  <span
-                    className="cd-mono"
-                    style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}
-                    title={rec.serviceAccountEmail}
-                  >
-                    {rec.serviceAccountEmail}
-                  </span>
-                  <span
-                    className="cd-mono"
-                    style={{ fontSize: 11, color: 'var(--cd-text-sec)' }}
-                    title={rec.filePath}
-                  >
-                    📄 {rec.fileName}
-                  </span>
-                  <span className="cd-mono" style={{ fontSize: 10.5, color: 'var(--cd-text-faint)' }}>
-                    {fmtTime(rec.createdAt)}
-                  </span>
-                  {rec.callTest && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+              maxHeight: 148,
+              overflowY: 'auto',
+              paddingRight: savedRecordsForActive.length > 4 ? 4 : 0
+            }}
+          >
+            {savedRecordsForActive.map((rec) => {
+              const verified = rec.deliveryStatus === 'verified_call'
+              return (
+                <div
+                  key={rec.filePath}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
                     <span
-                      style={{
-                        fontSize: 11,
-                        color: rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
-                      }}
-                      title={rec.callTest.summary}
+                      className="cd-mini-tag"
+                      style={
+                        verified
+                          ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+                          : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }
+                      }
                     >
-                      · {rec.callTest.region}/{rec.callTest.model} ({rec.callTest.httpStatus || 'ERR'},{' '}
-                      {rec.callTest.latencyMs}ms)
+                      {verified ? t('vtSa.status.verified_call') : t('vtSa.status.downloaded')}
                     </span>
-                  )}
-                </div>
+                    <span
+                      className="cd-mini-tag cd-mono"
+                      style={{ background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' }}
+                    >
+                      service_account
+                    </span>
+                    <span className="cd-mono" style={{ fontWeight: 600 }}>
+                      {rec.projectId}
+                    </span>
+                    <span
+                      className="cd-mono"
+                      style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}
+                      title={rec.serviceAccountEmail}
+                    >
+                      {rec.serviceAccountEmail}
+                    </span>
+                    <span
+                      className="cd-mono"
+                      style={{ fontSize: 11, color: 'var(--cd-text-sec)' }}
+                      title={rec.filePath}
+                    >
+                      📄 {rec.fileName}
+                    </span>
+                    <span className="cd-mono" style={{ fontSize: 10.5, color: 'var(--cd-text-faint)' }}>
+                      {fmtTime(rec.createdAt)}
+                    </span>
+                    {rec.callTest && (
+                      <span
+                        style={{
+                          fontSize: 11,
+                          color: rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
+                        }}
+                        title={rec.callTest.summary}
+                      >
+                        · {rec.callTest.region}/{rec.callTest.model} ({rec.callTest.httpStatus || 'ERR'},{' '}
+                        {rec.callTest.latencyMs}ms)
+                      </span>
+                    )}
+                  </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="cd-btn cd-btn-soft"
-                    style={{ height: 22, fontSize: 11, padding: '0 8px' }}
-                    title={rec.filePath}
-                    onClick={() => void handleReveal(rec)}
-                  >
-                    📂 {t('vtSa.actions.revealInFinder')}
-                  </button>
-                  <button
-                    type="button"
-                    className="cd-btn"
-                    style={{ height: 22, fontSize: 11, padding: '0 8px' }}
-                    onClick={() => openCallTestModal(rec)}
-                  >
-                    🧪 {t('vtSa.actions.testCall')}
-                  </button>
-                  <button
-                    type="button"
-                    className="cd-btn"
-                    style={{ height: 22, fontSize: 11, padding: '0 7px' }}
-                    title={t('vtSa.actions.openKeysConsole')}
-                    onClick={() =>
-                      void openVtSaKeysConsole({
-                        sessionId: rec.sessionId,
-                        projectId: rec.projectId,
-                        serviceAccountEmail: rec.serviceAccountEmail
-                      })
-                    }
-                  >
-                    🔑
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="cd-btn cd-btn-soft"
+                      style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                      title={rec.filePath}
+                      onClick={() => void handleReveal(rec)}
+                    >
+                      📂 {t('vtSa.actions.revealInFinder')}
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-btn"
+                      style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                      onClick={() => openCallTestModal(rec)}
+                    >
+                      🧪 {t('vtSa.actions.testCall')}
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-btn"
+                      style={{ height: 22, fontSize: 11, padding: '0 7px' }}
+                      title={t('vtSa.actions.openKeysConsole')}
+                      onClick={() =>
+                        void openVtSaKeysConsole({
+                          sessionId: rec.sessionId,
+                          projectId: rec.projectId,
+                          serviceAccountEmail: rec.serviceAccountEmail
+                        })
+                      }
+                    >
+                      🔑
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-btn"
+                      style={{ height: 22, fontSize: 11, padding: '0 6px', color: 'var(--cd-text-muted)' }}
+                      title="移出记录（仅清理界面记录，保留本地文件；按住 Shift 点击可连同本地文件移入废纸篓）"
+                      onClick={(e) => void handleRemoveOne(rec, e.shiftKey)}
+                    >
+                      ×
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )
-          })}
+              )
+            })}
+          </div>
         </div>
 
         <CallTestModal

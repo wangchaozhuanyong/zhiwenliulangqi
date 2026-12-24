@@ -1,4 +1,4 @@
-// Phase 4 双平台多币种财务对账大盘：支持全球 24 币种（含马币 RM/MYR）原币忠实记录 + 实时/自定义汇率折算统一 USD 汇总、分页检索、手工校准与双轨 CSV 导出
+// Phase 4 统一资产与余额数据表（严格单行一行一条数据 · 原地编辑邮箱/银行卡 · 表头排序 · 1卡1号防撞体检 · 筛选动态小计 · 批量补录与防科学计数法 CSV 导出）
 import { useMemo, useState } from 'react'
 import { App as AntdApp, Input, InputNumber, Modal, Select } from 'antd'
 import {
@@ -17,11 +17,37 @@ import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
 import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 
+type TableSortKey = 'default' | 'name' | 'gcp' | 'ais' | 'trial' | 'net' | 'updated'
+type TableSortDir = 'asc' | 'desc'
+
+interface ParsedBatchBackfillRow {
+  lineNo: number
+  key: string
+  email: string
+  bankCard: string
+  matchedSession: StoredSession | null
+  matchReason: string
+}
+
+const EMAIL_EXTRACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
+
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '未采集'
   const d = new Date(ts)
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function normalizeCardKey(card: string | undefined): string {
+  return (card ?? '').replace(/[\s-]+/g, '').toLowerCase()
+}
+
+function resolveRowEmail(sessionName: string, metaEmail?: string): { email: string; inferred: boolean } {
+  const explicit = (metaEmail ?? '').trim()
+  if (explicit) return { email: explicit, inferred: false }
+  const m = sessionName.match(EMAIL_EXTRACT_RE)
+  if (m) return { email: m[0], inferred: true }
+  return { email: '', inferred: false }
 }
 
 export default function BillingDashboardView(): React.JSX.Element {
@@ -51,6 +77,8 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [groupFilter, setGroupFilter] = useState<string>('all')
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [currencyFilter, setCurrencyFilter] = useState<string>('all')
+  const [sortKey, setSortKey] = useState<TableSortKey>('default')
+  const [sortDir, setSortDir] = useState<TableSortDir>('desc')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [exporting, setExporting] = useState(false)
@@ -58,8 +86,17 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [dismissedFinishTs, setDismissedFinishTs] = useState<number | null>(null)
   const [readingIds, setReadingIds] = useState<Record<string, boolean>>({})
 
-  // 手工校准弹窗（支持 GCP 与 AI Studio 独立选币种）
+  // 智能功能 1：单元格原地秒改邮箱 / 银行卡
+  const [inlineEdit, setInlineEdit] = useState<{
+    sessionId: string
+    field: 'email' | 'bankCard'
+    value: string
+  } | null>(null)
+  const [savingInline, setSavingInline] = useState(false)
+
+  // 手工校准弹窗（支持邮箱、银行卡、GCP 与 AI Studio 独立选币种）
   const [editTarget, setEditTarget] = useState<StoredSession | null>(null)
+  const [emailInput, setEmailInput] = useState('')
   const [gcpCurrencyInput, setGcpCurrencyInput] = useState('USD')
   const [aisCurrencyInput, setAisCurrencyInput] = useState('USD')
   const [gcpRawInput, setGcpRawInput] = useState<number | null>(null)
@@ -68,6 +105,11 @@ export default function BillingDashboardView(): React.JSX.Element {
   const [aisRawInput, setAisRawInput] = useState<number | null>(null)
   const [bankCardInput, setBankCardInput] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
+
+  // 智能功能 5：批量粘贴补录邮箱 / 银行卡弹窗
+  const [backfillOpen, setBackfillOpen] = useState(false)
+  const [backfillText, setBackfillText] = useState('')
+  const [backfillSaving, setBackfillSaving] = useState(false)
 
   // 汇率管理弹窗
   const [ratesModalOpen, setRatesModalOpen] = useState(false)
@@ -84,7 +126,20 @@ export default function BillingDashboardView(): React.JSX.Element {
     []
   )
 
-  // 顶部 4 项总计 KPI：全部先按各自币种实时汇率折算为 USD 再汇总，杜绝多币种 1:1 裸加虚高
+  // 全库卡号占用统计（1 卡 1 号严格防撞检测）
+  const cardUsageMap = useMemo(() => {
+    const map = new Map<string, StoredSession[]>()
+    for (const s of sessions) {
+      const key = normalizeCardKey(accountMeta[s.id]?.bankCard)
+      if (!key) continue
+      const list = map.get(key)
+      if (list) list.push(s)
+      else map.set(key, [s])
+    }
+    return map
+  }, [sessions, accountMeta])
+
+  // 顶部 4 项总计 KPI：全部先按各自币种实时汇率折算为 USD 再汇总
   const stats = useMemo(() => {
     let totalCreditUsd = 0
     let totalDebtUsd = 0
@@ -140,15 +195,53 @@ export default function BillingDashboardView(): React.JSX.Element {
     }
   }, [sessions, billing, accountMeta, proxyById, rates])
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    return sessions.filter((s) => {
-      if (groupFilter !== 'all') {
-        if (groupFilter === 'ungrouped' && s.workspaceId !== null) return false
-        if (groupFilter !== 'ungrouped' && s.workspaceId !== groupFilter) return false
-      }
+  // 按当前分组计算的智能体检计数（缺邮箱 / 缺卡 / 撞卡 / 欠款 / 异常）
+  const groupScopedSessions = useMemo(
+    () =>
+      sessions.filter((s) => {
+        if (groupFilter === 'all') return true
+        if (groupFilter === 'ungrouped') return s.workspaceId === null
+        return s.workspaceId === groupFilter
+      }),
+    [sessions, groupFilter]
+  )
+
+  const healthCounts = useMemo(() => {
+    let debt = 0
+    let issue = 0
+    let missingEmail = 0
+    let missingCard = 0
+    let dupCard = 0
+    for (const s of groupScopedSessions) {
       const b = billing[s.id]
       const meta = accountMeta[s.id]
+      const px = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
+      const gBal = b?.gcpBalance ?? null
+      const aBal = b?.aisBalance ?? null
+      if ((gBal !== null && gBal < 0) || (aBal !== null && aBal < 0)) debt += 1
+      if (
+        meta?.accountStatus === 'need_login' ||
+        meta?.accountStatus === 'suspended' ||
+        Boolean(b?.lastError) ||
+        Boolean(px && (!px.enabled || px.status === 'offline'))
+      ) {
+        issue += 1
+      }
+      const { email } = resolveRowEmail(s.name, meta?.email)
+      if (!email) missingEmail += 1
+      const cKey = normalizeCardKey(meta?.bankCard)
+      if (!cKey) missingCard += 1
+      else if ((cardUsageMap.get(cKey)?.length ?? 0) > 1) dupCard += 1
+    }
+    return { debt, issue, missingEmail, missingCard, dupCard }
+  }, [groupScopedSessions, billing, accountMeta, proxyById, cardUsageMap])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const base = groupScopedSessions.filter((s) => {
+      const b = billing[s.id]
+      const meta = accountMeta[s.id]
+      const px = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
       const gCur = resolveGcpCurrency(b)
       const aCur = resolveAisCurrency(b)
 
@@ -171,25 +264,133 @@ export default function BillingDashboardView(): React.JSX.Element {
       const hasIssue =
         meta?.accountStatus === 'need_login' ||
         meta?.accountStatus === 'suspended' ||
-        Boolean(b?.lastError)
+        Boolean(b?.lastError) ||
+        Boolean(px && (!px.enabled || px.status === 'offline'))
+      const { email } = resolveRowEmail(s.name, meta?.email)
+      const cKey = normalizeCardKey(meta?.bankCard)
+      const isDupCard = Boolean(cKey && (cardUsageMap.get(cKey)?.length ?? 0) > 1)
 
       if (statusFilter === 'debt' && !hasDebt) return false
       if (statusFilter === 'low' && !(hasAnyData && totalAvailUsd < 50)) return false
       if (statusFilter === 'issue' && !hasIssue) return false
       if (statusFilter === 'uncollected' && hasAnyData) return false
+      if (statusFilter === 'missing_email' && Boolean(email)) return false
+      if (statusFilter === 'missing_card' && Boolean(cKey)) return false
+      if (statusFilter === 'duplicate_card' && !isDupCard) return false
 
       if (q) {
-        const hay = `${s.name} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${s.note} ${gCur} ${aCur} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
+        const hay =
+          `${s.name} ${email} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${s.note} ${gCur} ${aCur} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [sessions, groupFilter, statusFilter, currencyFilter, billing, accountMeta, search, wsNameMap, rates])
+
+    if (sortKey === 'default') return base
+
+    const getVal = (s: StoredSession): number | null => {
+      const b = billing[s.id]
+      const gCur = resolveGcpCurrency(b)
+      const aCur = resolveAisCurrency(b)
+      if (sortKey === 'gcp') {
+        return b?.gcpBalance !== null && b?.gcpBalance !== undefined
+          ? convertToUsd(b.gcpBalance, gCur, rates)
+          : null
+      }
+      if (sortKey === 'ais') {
+        return b?.aisBalance !== null && b?.aisBalance !== undefined
+          ? convertToUsd(b.aisBalance, aCur, rates)
+          : null
+      }
+      if (sortKey === 'trial') {
+        return b?.gcpTrialRemaining !== null && b?.gcpTrialRemaining !== undefined
+          ? convertToUsd(b.gcpTrialRemaining, gCur, rates)
+          : null
+      }
+      if (sortKey === 'net') {
+        const hasG = b?.gcpBalance !== null && b?.gcpBalance !== undefined
+        const hasA = b?.aisBalance !== null && b?.aisBalance !== undefined
+        if (!hasG && !hasA) return null
+        return (
+          (hasG ? convertToUsd(b!.gcpBalance!, gCur, rates) : 0) +
+          (hasA ? convertToUsd(b!.aisBalance!, aCur, rates) : 0)
+        )
+      }
+      if (sortKey === 'updated') {
+        const ts = Math.max(b?.gcpCollectedAt ?? 0, b?.aisCollectedAt ?? 0)
+        return ts > 0 ? ts : null
+      }
+      return null
+    }
+
+    const dir = sortDir === 'asc' ? 1 : -1
+    return [...base].sort((a, b) => {
+      if (sortKey === 'name') {
+        return a.name.localeCompare(b.name) * dir
+      }
+      const va = getVal(a)
+      const vb = getVal(b)
+      if (va === null && vb === null) return 0
+      if (va === null) return 1
+      if (vb === null) return -1
+      return (va - vb) * dir
+    })
+  }, [
+    groupScopedSessions,
+    statusFilter,
+    currencyFilter,
+    billing,
+    accountMeta,
+    proxyById,
+    cardUsageMap,
+    search,
+    wsNameMap,
+    rates,
+    sortKey,
+    sortDir
+  ])
+
+  // 智能功能 4：当前筛选命中的实时汇总底栏（全筛选集折算 USD 合计）
+  const filteredTotals = useMemo(() => {
+    let gcpUsd = 0
+    let aisUsd = 0
+    let trialUsd = 0
+    let hasAnyGcp = false
+    let hasAnyAis = false
+    let hasAnyTrial = false
+    for (const s of filtered) {
+      const b = billing[s.id]
+      if (!b) continue
+      const gCur = resolveGcpCurrency(b)
+      const aCur = resolveAisCurrency(b)
+      if (b.gcpBalance !== null && b.gcpBalance !== undefined) {
+        gcpUsd += convertToUsd(b.gcpBalance, gCur, rates)
+        hasAnyGcp = true
+      }
+      if (b.aisBalance !== null && b.aisBalance !== undefined) {
+        aisUsd += convertToUsd(b.aisBalance, aCur, rates)
+        hasAnyAis = true
+      }
+      if (b.gcpTrialRemaining !== null && b.gcpTrialRemaining !== undefined && b.gcpTrialRemaining > 0) {
+        trialUsd += convertToUsd(b.gcpTrialRemaining, gCur, rates)
+        hasAnyTrial = true
+      }
+    }
+    return {
+      gcpUsd,
+      aisUsd,
+      trialUsd,
+      netUsd: gcpUsd + aisUsd,
+      hasAnyGcp,
+      hasAnyAis,
+      hasAnyTrial
+    }
+  }, [filtered, billing, rates])
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, totalPages)
 
-  const filterResetKey = `${search}\0${groupFilter}\0${statusFilter}\0${currencyFilter}\0${pageSize}`
+  const filterResetKey = `${search}\0${groupFilter}\0${statusFilter}\0${currencyFilter}\0${sortKey}\0${sortDir}\0${pageSize}`
   const [prevFilterKey, setPrevFilterKey] = useState(filterResetKey)
   if (prevFilterKey !== filterResetKey) {
     setPrevFilterKey(filterResetKey)
@@ -201,10 +402,154 @@ export default function BillingDashboardView(): React.JSX.Element {
     return filtered.slice(start, start + pageSize)
   }, [filtered, safePage, pageSize])
 
+  const toggleSort = (key: TableSortKey): void => {
+    if (sortKey !== key) {
+      setSortKey(key)
+      setSortDir(key === 'name' ? 'asc' : 'desc')
+    } else if (sortDir === 'desc') {
+      setSortDir('asc')
+    } else {
+      setSortKey('default')
+      setSortDir('desc')
+    }
+  }
+
+  const sortArrow = (key: TableSortKey): string => {
+    if (sortKey !== key) return '↕'
+    return sortDir === 'asc' ? '↑' : '↓'
+  }
+
+  const copyText = (text: string, label: string): void => {
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => message.success(`已复制${label}：${text}`))
+      .catch(() => message.warning(`复制${label}失败`))
+  }
+
+  const startInlineEdit = (sessionId: string, field: 'email' | 'bankCard', initialValue: string): void => {
+    setInlineEdit({ sessionId, field, value: initialValue })
+  }
+
+  const commitInlineEdit = async (): Promise<void> => {
+    if (!inlineEdit || savingInline) return
+    const { sessionId, field, value } = inlineEdit
+    const trimmed = value.trim()
+    const currentMeta = accountMeta[sessionId]
+    const prevVal = field === 'email' ? (currentMeta?.email ?? '') : (currentMeta?.bankCard ?? '')
+    setInlineEdit(null)
+    if (trimmed === prevVal) return
+
+    setSavingInline(true)
+    try {
+      await updateAccountMeta(
+        field === 'email'
+          ? { sessionId, email: trimmed }
+          : { sessionId, bankCard: trimmed }
+      )
+      if (field === 'bankCard' && trimmed) {
+        const key = normalizeCardKey(trimmed)
+        const others = (cardUsageMap.get(key) ?? []).filter((x) => x.id !== sessionId)
+        if (others.length > 0) {
+          message.warning(
+            `已保存银行卡，但检测到同卡冲突：与「${others.map((o) => o.name).join('、')}」卡号重复！`,
+            5
+          )
+          return
+        }
+      }
+      message.success(field === 'email' ? '已原地更新邮箱' : '已原地更新绑定银行卡')
+    } finally {
+      setSavingInline(false)
+    }
+  }
+
+  // 智能功能 5：解析批量补录邮箱/银行卡文本（支持 窗口名,邮箱,银行卡）
+  const parsedBackfillRows = useMemo<ParsedBatchBackfillRow[]>(() => {
+    if (!backfillText.trim()) return []
+    const byExactName = new Map<string, StoredSession>()
+    const byEmail = new Map<string, StoredSession>()
+    for (const s of sessions) {
+      byExactName.set(s.name.trim().toLowerCase(), s)
+      const em = resolveRowEmail(s.name, accountMeta[s.id]?.email).email.toLowerCase()
+      if (em) byEmail.set(em, s)
+    }
+
+    const rows: ParsedBatchBackfillRow[] = []
+    const lines = backfillText.split(/\r?\n/)
+    lines.forEach((raw, idx) => {
+      const line = raw.trim()
+      if (!line || line.startsWith('#')) return
+      const parts = line.split(/[,\t|]/).map((p) => p.trim())
+      const key = parts[0] || ''
+      const email = parts[1] || ''
+      const bankCard = parts[2] || ''
+      if (!key) return
+      const keyLower = key.toLowerCase()
+      let matched: StoredSession | null = byExactName.get(keyLower) ?? null
+      let matchReason = matched ? '精确匹配窗口名' : ''
+      if (!matched && byEmail.has(keyLower)) {
+        matched = byEmail.get(keyLower) ?? null
+        matchReason = '匹配邮箱'
+      }
+      if (!matched && email && byEmail.has(email.toLowerCase())) {
+        matched = byEmail.get(email.toLowerCase()) ?? null
+        matchReason = '匹配第 2 列邮箱'
+      }
+      if (!matched) {
+        const fuzzy = sessions.filter((s) => s.name.toLowerCase().includes(keyLower))
+        if (fuzzy.length === 1) {
+          matched = fuzzy[0]
+          matchReason = '唯一包含匹配'
+        }
+      }
+      rows.push({
+        lineNo: idx + 1,
+        key,
+        email,
+        bankCard,
+        matchedSession: matched,
+        matchReason: matched ? matchReason : '未找到对应窗口'
+      })
+    })
+    return rows
+  }, [backfillText, sessions, accountMeta])
+
+  const handleApplyBatchBackfill = async (): Promise<void> => {
+    const valid = parsedBackfillRows.filter(
+      (r) => r.matchedSession && (r.email.length > 0 || r.bankCard.length > 0)
+    )
+    if (valid.length === 0) {
+      message.warning('没有可写入的匹配记录（请确认窗口名正确，且至少填了邮箱或银行卡）')
+      return
+    }
+    setBackfillSaving(true)
+    try {
+      let updated = 0
+      for (const row of valid) {
+        const patch: { sessionId: string; email?: string; bankCard?: string } = {
+          sessionId: row.matchedSession!.id
+        }
+        if (row.email) patch.email = row.email
+        if (row.bankCard) patch.bankCard = row.bankCard
+        await updateAccountMeta(patch)
+        updated += 1
+      }
+      const unmatched = parsedBackfillRows.length - valid.length
+      message.success(
+        `批量补录完成：已更新 ${updated} 个账号${unmatched > 0 ? `，跳过 ${unmatched} 条未匹配/空改动行` : ''}`
+      )
+      setBackfillOpen(false)
+      setBackfillText('')
+    } finally {
+      setBackfillSaving(false)
+    }
+  }
+
   const openEditModal = (s: StoredSession): void => {
     const b = billing[s.id]
     const meta = accountMeta[s.id]
     setEditTarget(s)
+    setEmailInput(meta?.email ?? '')
     setGcpCurrencyInput(resolveGcpCurrency(b))
     setAisCurrencyInput(resolveAisCurrency(b))
     setGcpRawInput(b?.gcpRawAmount ?? null)
@@ -227,11 +572,17 @@ export default function BillingDashboardView(): React.JSX.Element {
         gcpTrialDaysLeft: gcpTrialDaysInput,
         aisRawAmount: aisRawInput
       })
-      const currentCard = accountMeta[editTarget.id]?.bankCard ?? ''
-      if (bankCardInput.trim() !== currentCard) {
-        await updateAccountMeta({ sessionId: editTarget.id, bankCard: bankCardInput.trim() })
+      const currentMeta = accountMeta[editTarget.id]
+      const nextEmail = emailInput.trim()
+      const nextCard = bankCardInput.trim()
+      if (nextEmail !== (currentMeta?.email ?? '') || nextCard !== (currentMeta?.bankCard ?? '')) {
+        await updateAccountMeta({
+          sessionId: editTarget.id,
+          email: nextEmail,
+          bankCard: nextCard
+        })
       }
-      message.success(`已更新「${editTarget.name}」账单与绑定银行卡并自动折算 USD`)
+      message.success(`已更新「${editTarget.name}」邮箱、银行卡与账单余额`)
       setEditTarget(null)
     } finally {
       setSavingEdit(false)
@@ -264,7 +615,7 @@ export default function BillingDashboardView(): React.JSX.Element {
     setSavingRates(true)
     try {
       await updateExchangeRates(ratesDraft)
-      message.success('自定义汇率已保存，大盘总计与低余额预警已实时重算')
+      message.success('自定义汇率已保存，数据表总计与折算余额已实时重算')
       setRatesModalOpen(false)
     } finally {
       setSavingRates(false)
@@ -277,7 +628,7 @@ export default function BillingDashboardView(): React.JSX.Element {
       const res = await exportBillingCsv()
       if (res.canceled) return
       if (res.ok) {
-        message.success(`已导出 ${res.rowCount} 条多币种对账单至 ${res.filePath}`)
+        message.success(`已导出 ${res.rowCount} 条单行资产对账表（银行卡已做防科学计数法保护）至 ${res.filePath}`)
       } else {
         message.error(res.error || '导出 CSV 失败')
       }
@@ -419,19 +770,31 @@ export default function BillingDashboardView(): React.JSX.Element {
       : null
 
   const myrRate = rates.MYR ?? 4.45
+  const matchedBackfillCount = parsedBackfillRows.filter(
+    (r) => r.matchedSession && (r.email.length > 0 || r.bankCard.length > 0)
+  ).length
 
   return (
     <div className="cd-page">
       <div className="cd-page-head">
         <h2>
-          <span>双平台财务对账大盘</span>
-          <span className="cd-badge cd-badge-green">24 币种双轨 · 统一折算 USD</span>
+          <span>统一资产与余额数据表</span>
+          <span className="cd-badge cd-badge-green">单行明细 · 采集实时刷新 · 24 币种折算 USD</span>
           <PageHeaderInfoButton
-            title="财务对账大盘说明"
-            description="明细忠实保留原币种（含马币 RM/MYR、新币、港币、日元等），顶部总计、净额与预警按汇率统一折算为美元 (USD)"
+            title="统一资产与余额数据表说明"
+            description="① 点击单元格里的「邮箱」或「银行卡」可直接原地编辑回车保存；② 点击表头可按余额/净额/更新时间排序；③ 1 卡 1 号防撞自动红标提醒；④ 采集（单采/批量/定时）时自动实时刷新本表余额，鼠标悬停金额可查看原平台原始显示与折算美元。"
           />
         </h2>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="cd-btn"
+            style={{ height: 30 }}
+            onClick={() => setBackfillOpen(true)}
+            title="批量粘贴「窗口名,邮箱,银行卡」一键补齐历史账号的邮箱与对应银行卡"
+          >
+            📥 批量补录邮箱/卡
+          </button>
           <button
             type="button"
             className="cd-btn"
@@ -439,7 +802,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             onClick={openRatesModal}
             title="查看、在线刷新或手动微调各币种兑换美元汇率"
           >
-            💱 汇率设置 ($1 ≈ RM {myrRate.toFixed(2)})
+            💱 汇率 ($1≈RM{myrRate.toFixed(2)})
           </button>
           <button
             type="button"
@@ -448,7 +811,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             disabled={exporting}
             onClick={() => void handleExportCsv()}
           >
-            {exporting ? '导出中...' : '导出 CSV 对账单'}
+            {exporting ? '导出中...' : '导出 CSV'}
           </button>
           <button
             type="button"
@@ -503,10 +866,10 @@ export default function BillingDashboardView(): React.JSX.Element {
               disabled={startingCollect || defaultCollectTargets.length === 0}
               title={
                 isFilteredSubset
-                  ? '停留在当前财务大盘直接采集当前筛选命中的账号'
+                  ? '停留在当前数据表直接采集当前筛选命中的账号'
                   : configuredWorkspaceIds.length > 0
-                    ? `已按「定时策略」锁定仅采指定分组的 ${defaultCollectTargets.length}/${sessions.length} 个账号（若要采集其他分组，可在下方筛选分组后点此按钮）`
-                    : '停留在当前财务大盘直接执行批量采集，实时看着每一行余额与顶部总额刷新'
+                    ? `已按「定时策略」锁定仅采指定分组的 ${defaultCollectTargets.length}/${sessions.length} 个账号`
+                    : '停留在当前数据表直接执行批量采集，实时看着每一行余额刷新'
               }
               onClick={() => void handleStartCollectInPlace()}
             >
@@ -522,28 +885,6 @@ export default function BillingDashboardView(): React.JSX.Element {
         </div>
       </div>
 
-      {/* 财务口径与多币种说明 */}
-      <div
-        className="cd-card"
-        style={{
-          padding: '10px 14px',
-          background: 'var(--cd-brand-soft)',
-          borderColor: 'rgba(26, 115, 232, 0.24)',
-          fontSize: 12
-        }}
-      >
-        <strong>双平台多币种换算规则：</strong>
-        谷歌云（GCP / VT）原值 <span className="cd-badge cd-badge-green">负数 = 余款</span> /{' '}
-        <span className="cd-badge" style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}>
-          正数 = 欠款
-        </span>
-        ；AI Studio 原值 <span className="cd-badge cd-badge-green">正数 = 余款</span> /{' '}
-        <span className="cd-badge" style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}>
-          负数 = 欠款
-        </span>
-        。GCP 与 AI Studio 独立记录币种（例如同号内 GCP 用马币 RM、AI Studio 用美金 $），大盘汇总自动按汇率折算为 USD。
-      </div>
-
       {/* 4 KPI Cards (Unified USD) */}
       <div className="cd-kpi-grid">
         <div className="cd-card">
@@ -554,9 +895,7 @@ export default function BillingDashboardView(): React.JSX.Element {
           <div className="cd-kpi-val cd-mono" style={{ color: 'var(--cd-green)' }}>
             {formatCurrencyAmount(stats.totalCreditUsd, 'USD')}
           </div>
-          <div className="cd-kpi-sub">
-            跨 {Math.max(1, stats.currencyCount)} 种币种实时折算美元汇总
-          </div>
+          <div className="cd-kpi-sub">跨 {Math.max(1, stats.currencyCount)} 种币种实时折算汇总</div>
         </div>
 
         <div className="cd-card">
@@ -572,7 +911,7 @@ export default function BillingDashboardView(): React.JSX.Element {
           <div className="cd-kpi-val cd-mono" style={{ color: 'var(--cd-red)' }}>
             -{formatCurrencyAmount(stats.totalDebtUsd, 'USD')}
           </div>
-          <div className="cd-kpi-sub">合并多币种 GCP 正数欠款 + AI Studio 负数欠款</div>
+          <div className="cd-kpi-sub">合并多币种 GCP 欠款 + AI Studio 欠款</div>
         </div>
 
         <div className="cd-card">
@@ -583,7 +922,7 @@ export default function BillingDashboardView(): React.JSX.Element {
           <div className="cd-kpi-val cd-mono" style={{ color: 'var(--cd-brand)' }}>
             {formatCurrencyAmount(stats.totalTrialUsd, 'USD')}
           </div>
-          <div className="cd-kpi-sub">跨 {stats.trialAccounts} 个含赠金账号（含 RM 1,300 等非美元赠金）</div>
+          <div className="cd-kpi-sub">跨 {stats.trialAccounts} 个含赠金账号</div>
         </div>
 
         <div className="cd-card">
@@ -601,19 +940,19 @@ export default function BillingDashboardView(): React.JSX.Element {
         </div>
       </div>
 
-      {/* 本页实时采集进度条（点击一键采集后直接停留在当前大盘盯着看） */}
+      {/* 本页实时采集进度条 */}
       {showCollectBanner && (
         <div
           className="cd-card"
           style={{
-            padding: '10px 14px',
+            padding: '8px 14px',
             borderColor: collectorState.running
               ? 'rgba(26, 115, 232, 0.45)'
               : 'rgba(16, 185, 129, 0.35)',
             background: collectorState.running ? 'var(--cd-brand-soft)' : 'var(--cd-green-soft)',
             display: 'flex',
             flexDirection: 'column',
-            gap: 8
+            gap: 6
           }}
         >
           <div
@@ -699,7 +1038,7 @@ export default function BillingDashboardView(): React.JSX.Element {
 
           <div
             style={{
-              height: 5,
+              height: 4,
               borderRadius: 999,
               background: 'rgba(128, 128, 128, 0.22)',
               overflow: 'hidden'
@@ -720,7 +1059,7 @@ export default function BillingDashboardView(): React.JSX.Element {
             <div
               className="cd-mono"
               style={{
-                fontSize: 11.5,
+                fontSize: 11,
                 color: 'var(--cd-text-sec)',
                 whiteSpace: 'nowrap',
                 overflow: 'hidden',
@@ -734,88 +1073,183 @@ export default function BillingDashboardView(): React.JSX.Element {
         </div>
       )}
 
-      {/* Billing Table with Pagination */}
+      {/* 严格单行资产与余额数据表 */}
       <div className="cd-table-card">
-        <div className="cd-table-toolbar">
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <input
-              className="cd-input"
-              style={{ width: 220 }}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索账号名、邮箱、银行卡、币种或分组..."
-            />
-            <select
-              className="cd-select"
-              style={{ width: 130 }}
-              value={groupFilter}
-              onChange={(e) => setGroupFilter(e.target.value)}
-            >
-              <option value="all">全部分组</option>
-              <option value="ungrouped">未分组</option>
-              {workspaces.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
-            </select>
-            <select
-              className="cd-select"
-              style={{ width: 145 }}
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-            >
-              <option value="all">全部财务状态</option>
-              <option value="debt">仅看欠款账号</option>
-              <option value="low">折算可用低于 $50</option>
-              <option value="issue">异常 / 需人工处理</option>
-              <option value="uncollected">尚未采集</option>
-            </select>
-            <select
-              className="cd-select"
-              style={{ width: 130 }}
-              value={currencyFilter}
-              onChange={(e) => setCurrencyFilter(e.target.value)}
-            >
-              <option value="all">全部币种</option>
-              {SUPPORTED_CURRENCIES.slice(0, 15).map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.code} ({c.symbol.trim()})
-                </option>
-              ))}
-            </select>
+        <div className="cd-table-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                className="cd-input"
+                style={{ width: 230 }}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索项目名、邮箱、银行卡、备注或币种..."
+              />
+              <select
+                className="cd-select"
+                style={{ width: 130 }}
+                value={groupFilter}
+                onChange={(e) => setGroupFilter(e.target.value)}
+              >
+                <option value="all">全部分组</option>
+                <option value="ungrouped">未分组</option>
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="cd-select"
+                style={{ width: 150 }}
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+              >
+                <option value="all">全部状态</option>
+                <option value="debt">仅看欠款 ({healthCounts.debt})</option>
+                <option value="issue">异常 / 掉登录 ({healthCounts.issue})</option>
+                <option value="missing_email">缺邮箱 ({healthCounts.missingEmail})</option>
+                <option value="missing_card">缺银行卡 ({healthCounts.missingCard})</option>
+                <option value="duplicate_card">⚠ 同卡冲突 ({healthCounts.dupCard})</option>
+                <option value="low">折算可用低于 $50</option>
+                <option value="uncollected">尚未采集</option>
+              </select>
+              <select
+                className="cd-select"
+                style={{ width: 120 }}
+                value={currencyFilter}
+                onChange={(e) => setCurrencyFilter(e.target.value)}
+              >
+                <option value="all">全部币种</option>
+                {SUPPORTED_CURRENCIES.slice(0, 15).map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.code} ({c.symbol.trim()})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--cd-text-muted)' }}>
+              <span>提示：点击邮箱或银行卡可原地修改，点击表头排序</span>
+              <span className="cd-badge cd-badge-blue cd-num">
+                命中 {filtered.length} / {sessions.length}
+              </span>
+            </div>
           </div>
-          <span style={{ fontSize: 11.5, color: 'var(--cd-text-muted)' }}>
-            筛选命中 {filtered.length} / {sessions.length} 个账号
-          </span>
+
+          {/* 智能体检快捷筛选条（1 卡 1 号防撞 + 缺邮箱/缺卡/欠款一键筛） */}
+          <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+            {(
+              [
+                ['all', `全部 (${groupScopedSessions.length})`, false],
+                ['debt', `有欠款 ${healthCounts.debt}`, healthCounts.debt > 0],
+                ['issue', `异常/掉登录 ${healthCounts.issue}`, healthCounts.issue > 0],
+                ['missing_email', `缺邮箱 ${healthCounts.missingEmail}`, false],
+                ['missing_card', `缺银行卡 ${healthCounts.missingCard}`, false],
+                ['duplicate_card', `⚠ 同卡冲突 ${healthCounts.dupCard}`, healthCounts.dupCard > 0]
+              ] as const
+            ).map(([key, label, isAlert]) => {
+              const active = statusFilter === key
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={`cd-btn cd-num ${active ? 'cd-btn-primary' : ''}`}
+                  style={{
+                    height: 24,
+                    fontSize: 11,
+                    padding: '0 8px',
+                    ...(!active && isAlert
+                      ? {
+                          background: 'var(--cd-red-soft)',
+                          borderColor: 'rgba(239,68,68,0.4)',
+                          color: 'var(--cd-red)'
+                        }
+                      : {})
+                  }}
+                  onClick={() => setStatusFilter(active && key !== 'all' ? 'all' : key)}
+                >
+                  {label}
+                </button>
+              )
+            })}
+            {sortKey !== 'default' && (
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, fontSize: 11, padding: '0 8px', marginLeft: 'auto' }}
+                onClick={() => setSortKey('default')}
+              >
+                重置排序 ×
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="cd-table-wrap">
-          <table className="cd-table">
+          <table className="cd-table cd-table-singleline">
             <thead>
               <tr>
-                <th>谷歌账号 / 分组</th>
-                <th>绑定银行卡</th>
-                <th>GCP 原始显示</th>
-                <th>GCP 原币余额 (≈USD)</th>
-                <th>赠金剩余 (原币)</th>
-                <th>AI Studio 原始显示</th>
-                <th>AI Studio 余额 (≈USD)</th>
-                <th>综合净额 (USD)</th>
-                <th>更新时间 / 操作</th>
+                <th style={{ width: 38 }}>#</th>
+                <th
+                  className={`sortable ${sortKey === 'name' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('name')}
+                  title="点击按项目名称排序"
+                >
+                  项目名 / 分组 {sortArrow('name')}
+                </th>
+                <th style={{ minWidth: 185 }}>谷歌邮箱（点击原地改）</th>
+                <th style={{ minWidth: 175 }}>绑定银行卡（点击原地改）</th>
+                <th
+                  className={`sortable ${sortKey === 'gcp' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('gcp')}
+                  title="点击按 GCP 折算美元余额排序"
+                >
+                  GCP 余额 {sortArrow('gcp')}
+                </th>
+                <th
+                  className={`sortable ${sortKey === 'ais' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('ais')}
+                  title="点击按 AI Studio 折算美元余额排序"
+                >
+                  AI Studio 余额 {sortArrow('ais')}
+                </th>
+                <th
+                  className={`sortable ${sortKey === 'trial' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('trial')}
+                  title="点击按赠金折算美元排序"
+                >
+                  赠金剩余 {sortArrow('trial')}
+                </th>
+                <th
+                  className={`sortable ${sortKey === 'net' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('net')}
+                  title="点击按双平台综合净额 (USD) 排序"
+                >
+                  综合净额 (USD) {sortArrow('net')}
+                </th>
+                <th
+                  className={`sortable ${sortKey === 'updated' ? 'sorted' : ''}`}
+                  onClick={() => toggleSort('updated')}
+                  title="点击按最近采集更新时间排序"
+                >
+                  状态 / 更新 {sortArrow('updated')}
+                </th>
+                <th style={{ width: 142 }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {pagedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ textAlign: 'center', padding: 32, color: 'var(--cd-text-faint)' }}>
-                    没有匹配的账号账单记录
+                  <td colSpan={10} style={{ textAlign: 'center', height: 80, color: 'var(--cd-text-faint)' }}>
+                    当前筛选条件下暂无匹配的账号数据
                   </td>
                 </tr>
               ) : (
-                pagedRows.map((s) => {
+                pagedRows.map((s, idx) => {
+                  const rowNo = (safePage - 1) * pageSize + idx + 1
                   const meta = accountMeta[s.id]
                   const b = billing[s.id]
+                  const px = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
                   const gCur = resolveGcpCurrency(b)
                   const aCur = resolveAisCurrency(b)
                   const gBal = b?.gcpBalance ?? null
@@ -836,6 +1270,32 @@ export default function BillingDashboardView(): React.JSX.Element {
                       : activeAccountNameSet.has(s.name))
                   const isRowReading = Boolean(readingIds[s.id]) || isBatchActive
                   const flaggedItem = flaggedBySessionId.get(s.id)
+                  const wsLabel = s.workspaceId ? (wsNameMap.get(s.workspaceId) ?? '') : ''
+
+                  const resolvedEmail = resolveRowEmail(s.name, meta?.email)
+                  const cardStr = (meta?.bankCard ?? '').trim()
+                  const cardKey = normalizeCardKey(cardStr)
+                  const sameCardSessions = cardKey ? (cardUsageMap.get(cardKey) ?? []) : []
+                  const dupCardCount = sameCardSessions.length
+
+                  const isEditingEmail =
+                    inlineEdit?.sessionId === s.id && inlineEdit.field === 'email'
+                  const isEditingCard =
+                    inlineEdit?.sessionId === s.id && inlineEdit.field === 'bankCard'
+
+                  const pxOffline = Boolean(px && (!px.enabled || px.status === 'offline'))
+                  const statusBadge =
+                    meta?.accountStatus === 'need_login'
+                      ? { text: '⚠ 掉登录', cls: 'red', tip: b?.lastError || '检测到登录页，请先登录 Google 再采集' }
+                      : meta?.accountStatus === 'suspended'
+                        ? { text: '⚠ 结算停用', cls: 'red', tip: b?.lastError || '结算账号已停用' }
+                        : pxOffline
+                          ? { text: '⚠ 代理离线', cls: 'red', tip: `绑定代理 ${px?.host ?? ''} 已离线` }
+                          : b?.lastError
+                            ? { text: '⚠ 采集异常', cls: 'amber', tip: b.lastError }
+                            : flaggedItem && flaggedItem.ts >= latestTs
+                              ? { text: '⚠ 需关注', cls: 'amber', tip: flaggedItem.detail }
+                              : null
 
                   return (
                     <tr
@@ -849,176 +1309,243 @@ export default function BillingDashboardView(): React.JSX.Element {
                           : undefined
                       }
                     >
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span style={{ fontWeight: 600 }}>{s.name}</span>
+                      <td className="cd-num" style={{ color: 'var(--cd-text-faint)', fontSize: 11 }}>
+                        {rowNo}
+                      </td>
+
+                      <td style={{ maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap'
+                            }}
+                            title={[s.name, s.note ? `备注: ${s.note}` : '', wsLabel ? `分组: ${wsLabel}` : ''].filter(Boolean).join('\n')}
+                          >
+                            {s.name}
+                          </span>
+                          {wsLabel && (
+                            <span className="cd-mini-tag" style={{ flexShrink: 0, fontSize: 10 }}>
+                              {wsLabel}
+                            </span>
+                          )}
                           {isRowReading && (
                             <span
                               className="cd-badge cd-badge-blue"
-                              style={{ fontSize: 10, padding: '1px 6px' }}
+                              style={{ fontSize: 10, padding: '0 5px', flexShrink: 0 }}
                             >
-                              ● 采集中…
+                              ● 采集中
                             </span>
                           )}
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }} className="cd-mono">
-                          {s.note || meta?.email || '未填备注/邮箱'} ·{' '}
-                          {s.workspaceId ? (wsNameMap.get(s.workspaceId) ?? '未分组') : '未分组'}
-                        </div>
-                        {b?.lastError ? (
-                          <div style={{ fontSize: 10.5, color: 'var(--cd-amber)', marginTop: 2 }}>
-                            ⚠ {b.lastError}
-                          </div>
-                        ) : flaggedItem && flaggedItem.ts >= latestTs ? (
-                          <div
-                            style={{
-                              fontSize: 10.5,
-                              color:
-                                flaggedItem.reason === 'proxy_offline' || flaggedItem.reason === 'suspended'
-                                  ? 'var(--cd-red)'
-                                  : 'var(--cd-amber)',
-                              marginTop: 2
+                      </td>
+
+                      {/* 谷歌邮箱列：原地点击秒改 + 一键复制 */}
+                      <td style={{ maxWidth: 235 }} className="cd-mono">
+                        {isEditingEmail ? (
+                          <input
+                            className="cd-input cd-mono"
+                            style={{ height: 24, fontSize: 11.5, padding: '0 6px', width: '100%' }}
+                            value={inlineEdit.value}
+                            placeholder="输入谷歌邮箱，回车保存..."
+                            autoFocus
+                            onChange={(e) =>
+                              setInlineEdit((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                            }
+                            onBlur={() => void commitInlineEdit()}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void commitInlineEdit()
+                              if (e.key === 'Escape') setInlineEdit(null)
                             }}
-                          >
-                            ⚠ {flaggedItem.detail}
-                          </div>
-                        ) : null}
-                      </td>
-
-                      <td className="cd-mono">
-                        {meta?.bankCard ? (
-                          <span
-                            className="cd-mini-tag card cd-mono"
-                            style={{ fontSize: 11, padding: '2px 7px', maxWidth: 180 }}
-                            title={`绑定银行卡：${meta.bankCard}（点击修改）`}
-                            onClick={() => openEditModal(s)}
-                          >
-                            💳 {meta.bankCard}
-                          </span>
+                          />
                         ) : (
-                          <button
-                            type="button"
-                            className="cd-btn"
-                            style={{ height: 22, fontSize: 10.5, padding: '0 7px', color: 'var(--cd-text-faint)' }}
-                            onClick={() => openEditModal(s)}
-                          >
-                            + 填卡号
-                          </button>
-                        )}
-                      </td>
-
-                      <td className="cd-mono" style={{ color: 'var(--cd-text-sec)' }}>
-                        <div>{b?.gcpRawText ?? '—'}</div>
-                        {b?.gcpRawText && gCur !== 'USD' && (
-                          <div style={{ fontSize: 10.5, color: 'var(--cd-text-faint)', marginTop: 2 }}>
-                            {gCur}
+                          <div className="cd-inline-cell" style={{ width: '100%' }}>
+                            <span
+                              className="cd-inline-edit-trigger"
+                              style={{
+                                flex: 1,
+                                fontSize: 11.5,
+                                color: !resolvedEmail.email
+                                  ? 'var(--cd-text-faint)'
+                                  : resolvedEmail.inferred
+                                    ? 'var(--cd-text-muted)'
+                                    : 'var(--cd-text)'
+                              }}
+                              title={
+                                resolvedEmail.email
+                                  ? resolvedEmail.inferred
+                                    ? `${resolvedEmail.email}（自动识别自窗口名，点击可独立保存或修改）`
+                                    : `${resolvedEmail.email}（点击原地修改）`
+                                  : '点击原地填写谷歌邮箱'
+                              }
+                              onClick={() => startInlineEdit(s.id, 'email', meta?.email || resolvedEmail.email)}
+                            >
+                              {resolvedEmail.email || '+ 填邮箱'}
+                            </span>
+                            {resolvedEmail.email && (
+                              <button
+                                type="button"
+                                className="cd-copy-mini"
+                                title="一键复制邮箱"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  copyText(resolvedEmail.email, '邮箱')
+                                }}
+                              >
+                                📋
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
 
+                      {/* 绑定银行卡列：原地点击秒改 + 一键复制 + 1 卡 1 号撞卡红标 */}
+                      <td style={{ maxWidth: 235 }} className="cd-mono">
+                        {isEditingCard ? (
+                          <input
+                            className="cd-input cd-mono"
+                            style={{ height: 24, fontSize: 11.5, padding: '0 6px', width: '100%' }}
+                            value={inlineEdit.value}
+                            placeholder="卡号/尾号，回车保存..."
+                            autoFocus
+                            onChange={(e) =>
+                              setInlineEdit((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                            }
+                            onBlur={() => void commitInlineEdit()}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void commitInlineEdit()
+                              if (e.key === 'Escape') setInlineEdit(null)
+                            }}
+                          />
+                        ) : (
+                          <div className="cd-inline-cell" style={{ width: '100%' }}>
+                            <span
+                              className={`cd-inline-edit-trigger ${cardStr ? 'cd-mini-tag card' : ''}`}
+                              style={{
+                                maxWidth: dupCardCount > 1 ? 145 : 195,
+                                fontSize: 11.5,
+                                color: cardStr ? undefined : 'var(--cd-text-faint)'
+                              }}
+                              title={
+                                cardStr
+                                  ? dupCardCount > 1
+                                    ? `绑定银行卡：${cardStr}\n⚠ 同卡冲突！共同绑定于：${sameCardSessions.map((x) => x.name).join('、')}\n点击原地修改`
+                                    : `绑定银行卡：${cardStr}（点击原地修改）`
+                                  : '点击原地填写绑定银行卡'
+                              }
+                              onClick={() => startInlineEdit(s.id, 'bankCard', cardStr)}
+                            >
+                              {cardStr ? `💳 ${cardStr}` : '+ 填银行卡'}
+                            </span>
+                            {dupCardCount > 1 && (
+                              <span
+                                className="cd-mini-tag cd-num"
+                                style={{
+                                  background: 'var(--cd-red-soft)',
+                                  color: 'var(--cd-red)',
+                                  fontWeight: 600,
+                                  flexShrink: 0
+                                }}
+                                title={`1 卡 1 号防撞预警：以下 ${dupCardCount} 个账号共用同一张卡：\n${sameCardSessions.map((x) => x.name).join('\n')}`}
+                              >
+                                撞卡×{dupCardCount}
+                              </span>
+                            )}
+                            {cardStr && (
+                              <button
+                                type="button"
+                                className="cd-copy-mini"
+                                title="一键复制银行卡"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  copyText(cardStr, '银行卡')
+                                }}
+                              >
+                                📋
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* GCP 余额（单行胶囊，悬停看原始显示与折算美元） */}
                       <td className="cd-mono">
                         {gBal === null ? (
                           <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
                         ) : (
-                          <div>
-                            {gBal < 0 ? (
-                              <span
-                                className="cd-badge"
-                                style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
-                              >
-                                欠 {formatCurrencyAmount(Math.abs(gBal), gCur)}
-                              </span>
-                            ) : (
-                              <span className="cd-badge cd-badge-green">
-                                余 {formatCurrencyAmount(gBal, gCur)}
-                              </span>
-                            )}
-                            {gCur !== 'USD' && gUsd !== null && (
-                              <div style={{ fontSize: 10.5, color: 'var(--cd-text-muted)', marginTop: 3 }}>
-                                ≈ {formatCurrencyAmount(gUsd, 'USD', { signed: true })}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="cd-mono">
-                        {b?.gcpTrialRemaining !== null && b?.gcpTrialRemaining !== undefined ? (
-                          <div>
-                            <span
-                              className={`cd-badge ${(trialUsd ?? 0) < 30 ? 'cd-badge-amber' : 'cd-badge-blue'}`}
-                            >
-                              {formatCurrencyAmount(b.gcpTrialRemaining, gCur)}
-                              {b.gcpTrialDaysLeft !== null ? ` (${b.gcpTrialDaysLeft}天)` : ''}
-                            </span>
-                            {gCur !== 'USD' && trialUsd !== null && (
-                              <div style={{ fontSize: 10.5, color: 'var(--cd-text-muted)', marginTop: 3 }}>
-                                ≈ {formatCurrencyAmount(trialUsd, 'USD')}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
-                        )}
-                      </td>
-
-                      <td className="cd-mono">
-                        {meta?.bankCard ? (
                           <span
-                            className="cd-mini-tag card cd-mono"
-                            style={{ fontSize: 11, padding: '2px 7px', maxWidth: 180 }}
-                            title={`绑定银行卡：${meta.bankCard}（点击修改）`}
-                            onClick={() => openEditModal(s)}
+                            className={`cd-badge ${gBal < 0 ? '' : 'cd-badge-green'}`}
+                            style={
+                              gBal < 0
+                                ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                                : undefined
+                            }
+                            title={[
+                              `GCP 原始显示 (${gCur}): ${b?.gcpRawText ?? '—'}`,
+                              gCur !== 'USD' && gUsd !== null
+                                ? `按当前汇率折算 ≈ ${formatCurrencyAmount(gUsd, 'USD', { signed: true })}`
+                                : ''
+                            ]
+                              .filter(Boolean)
+                              .join('\n')}
                           >
-                            💳 {meta.bankCard}
+                            {gBal < 0
+                              ? `欠 ${formatCurrencyAmount(Math.abs(gBal), gCur, { compact: true })}`
+                              : `余 ${formatCurrencyAmount(gBal, gCur, { compact: true })}`}
                           </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="cd-btn"
-                            style={{ height: 22, fontSize: 10.5, padding: '0 7px', color: 'var(--cd-text-faint)' }}
-                            onClick={() => openEditModal(s)}
-                          >
-                            + 填卡号
-                          </button>
                         )}
                       </td>
 
-                      <td className="cd-mono" style={{ color: 'var(--cd-text-sec)' }}>
-                        <div>{b?.aisRawText ?? '—'}</div>
-                        {b?.aisRawText && aCur !== 'USD' && (
-                          <div style={{ fontSize: 10.5, color: 'var(--cd-text-faint)', marginTop: 2 }}>
-                            {aCur}
-                          </div>
-                        )}
-                      </td>
-
+                      {/* AI Studio 余额（单行胶囊，悬停看原始显示与折算美元） */}
                       <td className="cd-mono">
                         {aBal === null ? (
                           <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
                         ) : (
-                          <div>
-                            {aBal < 0 ? (
-                              <span
-                                className="cd-badge"
-                                style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
-                              >
-                                欠 {formatCurrencyAmount(Math.abs(aBal), aCur)}
-                              </span>
-                            ) : (
-                              <span className="cd-badge cd-badge-ais">
-                                余 {formatCurrencyAmount(aBal, aCur)}
-                              </span>
-                            )}
-                            {aCur !== 'USD' && aUsd !== null && (
-                              <div style={{ fontSize: 10.5, color: 'var(--cd-text-muted)', marginTop: 3 }}>
-                                ≈ {formatCurrencyAmount(aUsd, 'USD', { signed: true })}
-                              </div>
-                            )}
-                          </div>
+                          <span
+                            className={`cd-badge ${aBal < 0 ? '' : 'cd-badge-ais'}`}
+                            style={
+                              aBal < 0
+                                ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                                : undefined
+                            }
+                            title={[
+                              `AI Studio 原始显示 (${aCur}): ${b?.aisRawText ?? '—'}`,
+                              aCur !== 'USD' && aUsd !== null
+                                ? `按当前汇率折算 ≈ ${formatCurrencyAmount(aUsd, 'USD', { signed: true })}`
+                                : ''
+                            ]
+                              .filter(Boolean)
+                              .join('\n')}
+                          >
+                            {aBal < 0
+                              ? `欠 ${formatCurrencyAmount(Math.abs(aBal), aCur, { compact: true })}`
+                              : `余 ${formatCurrencyAmount(aBal, aCur, { compact: true })}`}
+                          </span>
                         )}
                       </td>
 
+                      {/* 赠金剩余（单行胶囊） */}
+                      <td className="cd-mono">
+                        {b?.gcpTrialRemaining !== null && b?.gcpTrialRemaining !== undefined ? (
+                          <span
+                            className={`cd-badge ${(trialUsd ?? 0) < 30 ? 'cd-badge-amber' : 'cd-badge-blue'}`}
+                            title={
+                              gCur !== 'USD' && trialUsd !== null
+                                ? `赠金原币 ${formatCurrencyAmount(b.gcpTrialRemaining, gCur)} · 折算 ≈ ${formatCurrencyAmount(trialUsd, 'USD')}`
+                                : undefined
+                            }
+                          >
+                            {formatCurrencyAmount(b.gcpTrialRemaining, gCur, { compact: true, decimals: 0 })}
+                            {b.gcpTrialDaysLeft !== null ? `·${b.gcpTrialDaysLeft}天` : ''}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
+                        )}
+                      </td>
+
+                      {/* 综合净额 (USD) */}
                       <td
                         className="cd-mono"
                         style={{
@@ -1033,32 +1560,56 @@ export default function BillingDashboardView(): React.JSX.Element {
                         {hasNet ? formatCurrencyAmount(netUsd, 'USD', { signed: true }) : '—'}
                       </td>
 
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <span className="cd-mono" style={{ fontSize: 11, color: 'var(--cd-text-faint)' }}>
-                            {fmtTime(latestTs)}
+                      {/* 状态 / 最近更新时间（单行） */}
+                      <td className="cd-mono" style={{ fontSize: 11 }}>
+                        {statusBadge ? (
+                          <span
+                            className="cd-badge"
+                            style={
+                              statusBadge.cls === 'red'
+                                ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                                : { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+                            }
+                            title={`${statusBadge.tip}\n上次更新：${fmtTime(latestTs)}`}
+                          >
+                            {statusBadge.text}
                           </span>
+                        ) : (
+                          <span style={{ color: 'var(--cd-text-faint)' }}>{fmtTime(latestTs)}</span>
+                        )}
+                      </td>
+
+                      {/* 单行操作 */}
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                           <button
                             type="button"
                             className="cd-btn cd-btn-soft"
+                            style={{ height: 23, fontSize: 11, padding: '0 6px' }}
                             disabled={isRowReading}
-                            title="无需打开窗口，直接后台自动读取该号 GCP 余额、赠金与 AI Studio 余额"
+                            title="后台自动采集该号 GCP 余额、赠金与 AI Studio 余额"
                             onClick={() => void handleReadOneRow(s)}
                           >
-                            {isRowReading ? '采集中…' : '⚡ 读账单'}
+                            {isRowReading ? '采集中' : '⚡ 采'}
                           </button>
-                          <button type="button" className="cd-btn" onClick={() => openEditModal(s)}>
+                          <button
+                            type="button"
+                            className="cd-btn"
+                            style={{ height: 23, fontSize: 11, padding: '0 6px' }}
+                            onClick={() => openEditModal(s)}
+                          >
                             校准
                           </button>
                           <button
                             type="button"
                             className="cd-btn"
+                            style={{ height: 23, fontSize: 11, padding: '0 6px' }}
                             onClick={() => {
                               void selectSession(s.id)
                               setActiveView('workbench')
                             }}
                           >
-                            打开窗口
+                            打开
                           </button>
                         </div>
                       </td>
@@ -1067,6 +1618,73 @@ export default function BillingDashboardView(): React.JSX.Element {
                 })
               )}
             </tbody>
+            {/* 智能功能 4：当前筛选实时汇总底栏 */}
+            {filtered.length > 0 && (
+              <tfoot>
+                <tr>
+                  <td colSpan={4}>
+                    当前筛选合计（共 <span className="cd-num">{filtered.length}</span> 个账号，统一按汇率折算 USD）
+                  </td>
+                  <td
+                    className="cd-mono"
+                    style={{
+                      color: !filteredTotals.hasAnyGcp
+                        ? 'var(--cd-text-faint)'
+                        : filteredTotals.gcpUsd < 0
+                          ? 'var(--cd-red)'
+                          : 'var(--cd-green)'
+                    }}
+                  >
+                    {filteredTotals.hasAnyGcp
+                      ? formatCurrencyAmount(filteredTotals.gcpUsd, 'USD', { signed: true })
+                      : '—'}
+                  </td>
+                  <td
+                    className="cd-mono"
+                    style={{
+                      color: !filteredTotals.hasAnyAis
+                        ? 'var(--cd-text-faint)'
+                        : filteredTotals.aisUsd < 0
+                          ? 'var(--cd-red)'
+                          : 'var(--cd-ais)'
+                    }}
+                  >
+                    {filteredTotals.hasAnyAis
+                      ? formatCurrencyAmount(filteredTotals.aisUsd, 'USD', { signed: true })
+                      : '—'}
+                  </td>
+                  <td
+                    className="cd-mono"
+                    style={{
+                      color: filteredTotals.hasAnyTrial ? 'var(--cd-brand)' : 'var(--cd-text-faint)'
+                    }}
+                  >
+                    {filteredTotals.hasAnyTrial
+                      ? formatCurrencyAmount(filteredTotals.trialUsd, 'USD')
+                      : '—'}
+                  </td>
+                  <td
+                    className="cd-mono"
+                    style={{
+                      color:
+                        !filteredTotals.hasAnyGcp && !filteredTotals.hasAnyAis
+                          ? 'var(--cd-text-faint)'
+                          : filteredTotals.netUsd < 0
+                            ? 'var(--cd-red)'
+                            : 'var(--cd-green)'
+                    }}
+                  >
+                    {filteredTotals.hasAnyGcp || filteredTotals.hasAnyAis
+                      ? formatCurrencyAmount(filteredTotals.netUsd, 'USD', { signed: true })
+                      : '—'}
+                  </td>
+                  <td colSpan={2} style={{ color: 'var(--cd-text-muted)', fontWeight: 500, fontSize: 11 }}>
+                    缺邮箱 {healthCounts.missingEmail} · 缺卡 {healthCounts.missingCard}
+                    {healthCounts.dupCard > 0 ? ` · ⚠ 撞卡 ${healthCounts.dupCard}` : ''}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
 
@@ -1085,10 +1703,79 @@ export default function BillingDashboardView(): React.JSX.Element {
         />
       </div>
 
+      {/* 智能功能 5：批量粘贴补录邮箱 / 银行卡弹窗 */}
+      <Modal
+        open={backfillOpen}
+        title="批量粘贴补录邮箱与对应银行卡"
+        confirmLoading={backfillSaving}
+        okText={`确认写入 (${matchedBackfillCount} 个命中)`}
+        cancelText="取消"
+        okButtonProps={{ disabled: matchedBackfillCount === 0 }}
+        onOk={() => void handleApplyBatchBackfill()}
+        onCancel={() => setBackfillOpen(false)}
+        width={620}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 12, color: 'var(--cd-text-muted)', lineHeight: 1.6 }}>
+            每行一条，支持逗号 <code>,</code>、Tab 或 <code>|</code> 分隔，格式：
+            <code className="cd-mono">窗口名称,谷歌邮箱,绑定银行卡</code>
+            <br />
+            只补银行卡时第 2 列留空即可（例如 <code className="cd-mono">购买测试1:,,5449236086697438</code>），不会覆盖原有非空字段。
+          </div>
+          <Input.TextArea
+            rows={7}
+            className="cd-mono"
+            style={{ fontSize: 12 }}
+            value={backfillText}
+            onChange={(e) => setBackfillText(e.target.value)}
+            placeholder={'mell8080@gmail.com,mell8080@gmail.com,5449236077394334\n购买测试1:,test@gmail.com,4532123456786352'}
+          />
+          {parsedBackfillRows.length > 0 && (
+            <div
+              style={{
+                maxHeight: 170,
+                overflowY: 'auto',
+                border: '1px solid var(--cd-border)',
+                borderRadius: 8,
+                padding: '6px 10px',
+                fontSize: 11.5,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4
+              }}
+            >
+              <div style={{ fontWeight: 600, color: 'var(--cd-text-sec)' }}>
+                实时匹配预览：共 {parsedBackfillRows.length} 行 · 命中 {matchedBackfillCount} 个账号
+              </div>
+              {parsedBackfillRows.slice(0, 30).map((row) => (
+                <div
+                  key={`${row.lineNo}-${row.key}`}
+                  className="cd-mono"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    color: row.matchedSession ? 'var(--cd-text)' : 'var(--cd-red)'
+                  }}
+                >
+                  <span>#{row.lineNo}</span>
+                  <span style={{ fontWeight: 600 }}>
+                    {row.matchedSession ? `✓ ${row.matchedSession.name}` : `✗ ${row.key}`}
+                  </span>
+                  {row.email && <span style={{ color: 'var(--cd-brand)' }}>✉ {row.email}</span>}
+                  {row.bankCard && <span>💳 {row.bankCard}</span>}
+                  <span style={{ color: 'var(--cd-text-faint)', marginLeft: 'auto' }}>{row.matchReason}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+
       {/* 手工录入 / 校准双平台多币种账单弹窗 */}
       <Modal
         open={editTarget !== null}
-        title={editTarget ? `手工校准双平台账单：${editTarget.name}` : '校准账单'}
+        title={editTarget ? `手工校准账号资产与账单：${editTarget.name}` : '校准账单'}
         confirmLoading={savingEdit}
         onOk={() => void handleSaveEdit()}
         onCancel={() => setEditTarget(null)}
@@ -1097,17 +1784,29 @@ export default function BillingDashboardView(): React.JSX.Element {
         width={560}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="cd-card" style={{ padding: 12 }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>
-              绑定银行卡（原样显示不脱敏，用于大盘核对与 Telegram 通知）
+          <div className="cd-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div>
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>关联谷歌邮箱</div>
+              <Input
+                maxLength={120}
+                value={emailInput}
+                className="cd-mono"
+                placeholder="例如：account@gmail.com"
+                onChange={(e) => setEmailInput(e.target.value)}
+              />
             </div>
-            <Input
-              maxLength={64}
-              value={bankCardInput}
-              className="cd-mono"
-              placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
-              onChange={(e) => setBankCardInput(e.target.value)}
-            />
+            <div>
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                绑定银行卡（原样显示不脱敏，用于数据表核对与 Telegram 通知）
+              </div>
+              <Input
+                maxLength={64}
+                value={bankCardInput}
+                className="cd-mono"
+                placeholder="可填全卡号 / ******6352 / 尾号 6352 / 招商Visa 6352"
+                onChange={(e) => setBankCardInput(e.target.value)}
+              />
+            </div>
           </div>
 
           <div className="cd-card" style={{ padding: 12 }}>

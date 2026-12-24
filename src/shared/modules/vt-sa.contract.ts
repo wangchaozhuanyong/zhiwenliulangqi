@@ -210,6 +210,24 @@ export interface VtSaOpenOutputDirPayload {
   dirPath: string
 }
 
+export interface VtSaRemoveRecordPayload {
+  sessionId: string
+  filePath: string
+  /** 是否同时将该本地 JSON 文件移入系统废纸篓（默认 false 仅清记录） */
+  trashLocalFile?: boolean
+}
+
+export interface VtSaClearRecordsPayload {
+  sessionId: string
+}
+
+export interface VtSaPruneMissingResult {
+  ok: boolean
+  removedCount: number
+  remainingCount: number
+  error?: string
+}
+
 /** Vertex 服务账号 JSON 自动化受限 IPC 通道（仅主窗口壳层可调用，不接受任意脚本/选择器/URL） */
 export const VT_SA_CHANNELS = {
   getState: 'clouddock:vt-sa:get-state',
@@ -224,6 +242,9 @@ export const VT_SA_CHANNELS = {
   openOutputDir: 'clouddock:vt-sa:open-output-dir',
   openKeysConsole: 'clouddock:vt-sa:open-keys-console',
   testCall: 'clouddock:vt-sa:test-call',
+  removeRecord: 'clouddock:vt-sa:remove-record',
+  clearRecords: 'clouddock:vt-sa:clear-records',
+  pruneMissing: 'clouddock:vt-sa:prune-missing',
   stateChanged: 'clouddock:vt-sa:state-changed',
   recordsChanged: 'clouddock:vt-sa:records-changed'
 } as const

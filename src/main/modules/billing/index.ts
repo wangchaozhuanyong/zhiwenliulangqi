@@ -63,10 +63,20 @@ function createEmptyBillingSnapshot(sessionId: string): BillingSnapshot {
 function escapeCsvCell(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return ''
   const str = String(value)
-  if (/[",\r\n]/.test(str)) {
+  if (/[",\r\n\t]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`
   }
   return str
+}
+
+/** 防止 12 位以上纯数字卡号在 Excel 中被自动转成科学计数法（如 5.45E+15），同时避免公式注入 */
+function formatCsvTextSafeCard(card: string | undefined): string {
+  const trimmed = (card ?? '').trim()
+  if (!trimmed) return ''
+  if (/\d{12,}/.test(trimmed.replace(/[\s-]/g, ''))) {
+    return `\t${trimmed}`
+  }
+  return trimmed
 }
 
 export interface BillingLedgerModule {
@@ -547,6 +557,7 @@ export function createBillingLedgerModule(deps: {
       const header = [
         '窗口名称',
         '谷歌邮箱',
+        '备注',
         '绑定银行卡',
         '分组',
         '绑定代理',
@@ -584,8 +595,9 @@ export function createBillingLedgerModule(deps: {
 
         return [
           s.name,
-          meta?.email || s.note || '',
-          meta?.bankCard || '',
+          meta?.email || '',
+          s.note || '',
+          formatCsvTextSafeCard(meta?.bankCard),
           s.workspaceId ? (wsMap.get(s.workspaceId) ?? '') : '未分组',
           px ? `${px.country} ${px.host}:${px.port}` : '',
           gCur,
