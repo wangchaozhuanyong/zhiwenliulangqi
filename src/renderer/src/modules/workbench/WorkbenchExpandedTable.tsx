@@ -16,8 +16,23 @@ import {
 } from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
+import {
+  assessAccountLifecycle,
+  type AccountLifecycleAssessment,
+  type AccountLifecycleCounts
+} from './accountLifecycle'
 
-export type ExpandedStatusFilter = 'all' | 'debt' | 'live' | 'pinned' | 'proxied' | 'unbound'
+export type ExpandedStatusFilter =
+  | 'all'
+  | 'debt'
+  | 'live'
+  | 'pinned'
+  | 'proxied'
+  | 'unbound'
+  | 'crm_attention'
+  | 'crm_setup'
+  | 'crm_need_cred'
+  | 'crm_ready'
 type SortKey = 'default' | 'debt_desc' | 'balance_desc' | 'trial_asc' | 'name_asc'
 
 function normalizeCardKey(card: string | undefined): string {
@@ -104,20 +119,54 @@ export default function WorkbenchExpandedTable(
 
   const rates = exchangeRates.rates
 
+  const workspaceScopedSessions = useMemo(
+    () =>
+      sessions.filter((s) => {
+        if (activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED && s.workspaceId !== null) return false
+        if (
+          activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
+          activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED &&
+          s.workspaceId !== activeWorkspaceId
+        ) {
+          return false
+        }
+        return true
+      }),
+    [sessions, activeWorkspaceId]
+  )
+
+  const { lifecycleById, crmCounts } = useMemo(() => {
+    const map = new Map<string, AccountLifecycleAssessment>()
+    const counts: AccountLifecycleCounts = {
+      attention: 0,
+      setup: 0,
+      need_cred: 0,
+      ready: 0
+    }
+    for (const s of workspaceScopedSessions) {
+      const meta = accountMeta[s.id]
+      const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
+      const info = assessAccountLifecycle({
+        session: s,
+        meta,
+        billing: billing[s.id],
+        boundProxy: boundPx,
+        vtApiRecord: vtApiRecords[s.id],
+        vtSaRecords: vtSaRecords[s.id]
+      })
+      map.set(s.id, info)
+      counts[info.stage] += 1
+    }
+    return { lifecycleById: map, crmCounts: counts }
+  }, [workspaceScopedSessions, accountMeta, billing, proxyById, vtApiRecords, vtSaRecords])
+
   const filteredAndSorted = useMemo(() => {
     const q = search.trim().toLowerCase()
-    const base = sessions.filter((s) => {
-      if (activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED && s.workspaceId !== null) return false
-      if (
-        activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
-        activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED &&
-        s.workspaceId !== activeWorkspaceId
-      ) {
-        return false
-      }
+    const base = workspaceScopedSessions.filter((s) => {
       const meta = accountMeta[s.id]
       const b = billing[s.id]
       const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
+      const life = lifecycleById.get(s.id)
       const hasDebt =
         (b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0) ||
         (b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0)
@@ -126,9 +175,13 @@ export default function WorkbenchExpandedTable(
       if (statusFilter === 'pinned' && !meta?.pinned) return false
       if (statusFilter === 'proxied' && !boundPx && !s.proxy) return false
       if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
+      if (statusFilter === 'crm_attention' && life?.stage !== 'attention') return false
+      if (statusFilter === 'crm_setup' && life?.stage !== 'setup') return false
+      if (statusFilter === 'crm_need_cred' && life?.stage !== 'need_cred') return false
+      if (statusFilter === 'crm_ready' && life?.stage !== 'ready') return false
       if (q) {
         const hay =
-          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''}`.toLowerCase()
+          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''} ${life?.label ?? ''} ${life?.detail ?? ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -333,6 +386,71 @@ export default function WorkbenchExpandedTable(
           </div>
         </div>
 
+        {/* 账号全生命周期智能待办看板（点击卡片一键筛选当前分组对应阶段账号） */}
+        <div className="cd-crm-grid">
+          {(
+            [
+              {
+                key: 'crm_attention' as const,
+                title: '高危待处理',
+                count: crmCounts.attention,
+                badge: crmCounts.attention > 0 ? '优先处理' : '安全',
+                badgeCls: crmCounts.attention > 0 ? 'cd-badge-red' : 'cd-badge-green',
+                numColor: crmCounts.attention > 0 ? 'var(--cd-red)' : 'var(--cd-text)',
+                sub: '欠款 / 掉登录 / 停用 / 代理离线 / 赠金≤7天'
+              },
+              {
+                key: 'crm_setup' as const,
+                title: '待配环境',
+                count: crmCounts.setup,
+                badge: '补齐代理/卡',
+                badgeCls: 'cd-badge-amber',
+                numColor: crmCounts.setup > 0 ? 'var(--cd-amber)' : 'var(--cd-text)',
+                sub: '未绑独立代理（含直连免熔断）或未填银行卡'
+              },
+              {
+                key: 'crm_need_cred' as const,
+                title: '待出凭证',
+                count: crmCounts.need_cred,
+                badge: '可一键出证',
+                badgeCls: 'cd-badge-blue',
+                numColor: crmCounts.need_cred > 0 ? 'var(--cd-brand)' : 'var(--cd-text)',
+                sub: '代理与银行卡已就绪，尚未生成 Key / JSON'
+              },
+              {
+                key: 'crm_ready' as const,
+                title: '已出凭证',
+                count: crmCounts.ready,
+                badge: '成品可用',
+                badgeCls: 'cd-badge-green',
+                numColor: 'var(--cd-green)',
+                sub: '已生成 Vertex API Key 或服务账号 JSON'
+              }
+            ]
+          ).map((card) => {
+            const active = statusFilter === card.key
+            return (
+              <button
+                key={card.key}
+                type="button"
+                className={`cd-crm-card ${active ? 'active' : ''}`}
+                onClick={() => onStatusFilterChange(active ? 'all' : card.key)}
+              >
+                <div className="cd-crm-card-head">
+                  <span>{card.title}</span>
+                  <span className={`cd-badge ${card.badgeCls}`}>{card.badge}</span>
+                </div>
+                <div className="cd-crm-card-num cd-num" style={{ color: card.numColor }}>
+                  {card.count}
+                </div>
+                <div className="cd-crm-card-sub" title={card.sub}>
+                  {card.sub}
+                </div>
+              </button>
+            )
+          })}
+        </div>
+
         {/* 筛选、分组、排序工具栏 */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <input
@@ -467,6 +585,7 @@ export default function WorkbenchExpandedTable(
               </th>
               <th style={{ width: 58 }}># / 状态</th>
               <th>窗口名称 / 邮箱 / 备注</th>
+              <th style={{ width: 108 }}>待办阶段</th>
               <th>分组</th>
               <th>绑定银行卡（原样）</th>
               <th>代理出口</th>
@@ -481,7 +600,7 @@ export default function WorkbenchExpandedTable(
             {pagedRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={11}
+                  colSpan={12}
                   style={{ textAlign: 'center', padding: 36, color: 'var(--cd-text-faint)' }}
                 >
                   当前筛选条件下暂无匹配的谷歌账号窗口
@@ -504,6 +623,7 @@ export default function WorkbenchExpandedTable(
                 const sameCardCount = cardKey ? (cardUsageMap.get(cardKey) ?? 1) : 1
                 const vtRec = vtApiRecords[s.id]
                 const saList = vtSaRecords[s.id] ?? []
+                const life = lifecycleById.get(s.id)
 
                 return (
                   <tr
@@ -592,6 +712,13 @@ export default function WorkbenchExpandedTable(
                             </span>
                           )}
                         </div>
+                      )}
+                    </td>
+                    <td>
+                      {life && (
+                        <span className={`cd-badge ${life.badgeClass}`} title={life.detail}>
+                          {life.label}
+                        </span>
                       )}
                     </td>
                     <td>

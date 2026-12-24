@@ -98,6 +98,14 @@ export async function registerCloudDockModules(deps: {
     onAntiLeakChanged: () => {
       const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
       antiLeak.applyAllLiveSessions(liveIds)
+    },
+    onVaultImported: async () => {
+      await proxyPool.refreshAndBroadcast()
+      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      if (liveIds.length > 0) {
+        antiLeak.applyAllLiveSessions(liveIds)
+        await proxyBridge.refreshSessions(liveIds)
+      }
     }
   })
 

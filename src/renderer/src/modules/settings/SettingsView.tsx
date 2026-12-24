@@ -1,7 +1,10 @@
 // 系统与防关联设置模块：支持自定义软件名称、LRU 保活数、默认代理上限与 Phase 3 占位配置
 import { useCallback, useEffect, useState } from 'react'
-import { App as AntdApp, Input, InputNumber, Popconfirm, Slider, Switch } from 'antd'
-import type { StorageDiagnosticsSnapshot } from '../../../../shared/modules'
+import { App as AntdApp, Input, InputNumber, Modal, Popconfirm, Radio, Slider, Switch } from 'antd'
+import type {
+  StorageDiagnosticsSnapshot,
+  VaultImportMode
+} from '../../../../shared/modules'
 import { useAppearanceStore } from '../../stores/appearance'
 import { useCloudDockStore } from '../store'
 import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
@@ -24,6 +27,7 @@ export default function SettingsView(): React.JSX.Element {
   const settings = useCloudDockStore((s) => s.settings)
   const updateSettings = useCloudDockStore((s) => s.updateSettings)
   const inspectExternalKernel = useCloudDockStore((s) => s.inspectExternalKernel)
+  const refreshBootstrap = useCloudDockStore((s) => s.refreshBootstrap)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
 
@@ -33,6 +37,18 @@ export default function SettingsView(): React.JSX.Element {
   const [storageDiag, setStorageDiag] = useState<StorageDiagnosticsSnapshot | null>(null)
   const [storageScanning, setStorageScanning] = useState(false)
   const [storageCleaning, setStorageCleaning] = useState(false)
+
+  // 跨机加密备份包（.cdvault）导出/导入弹窗状态
+  const [vaultExportOpen, setVaultExportOpen] = useState(false)
+  const [vaultExportPass, setVaultExportPass] = useState('')
+  const [vaultExportPass2, setVaultExportPass2] = useState('')
+  const [vaultExporting, setVaultExporting] = useState(false)
+
+  const [vaultImportOpen, setVaultImportOpen] = useState(false)
+  const [vaultImportPass, setVaultImportPass] = useState('')
+  const [vaultImportMode, setVaultImportMode] = useState<VaultImportMode>('merge')
+  const [vaultImporting, setVaultImporting] = useState(false)
+  const [lastVaultNotice, setLastVaultNotice] = useState<string>('')
 
   const refreshStorageDiag = useCallback(async (silent = true): Promise<void> => {
     setStorageScanning(true)
@@ -119,6 +135,65 @@ export default function SettingsView(): React.JSX.Element {
     }
     await updateSettings({ appName: clean })
     message.success(`工作台名称已修改为「${clean}」并持久化保存`)
+  }
+
+  const handleVaultExport = async (): Promise<void> => {
+    if (vaultExportPass.length < 6) {
+      message.warning('传输主密码长度至少需要 6 位')
+      return
+    }
+    if (vaultExportPass !== vaultExportPass2) {
+      message.warning('两次输入的主密码不一致')
+      return
+    }
+    setVaultExporting(true)
+    try {
+      const res = await window.api.cloudDock.settings.exportVault({ passphrase: vaultExportPass })
+      if (res.cancelled) return
+      if (!res.ok || !res.summary) {
+        message.error(res.error || '导出加密备份失败')
+        return
+      }
+      const s = res.summary
+      const summaryText = `已导出 ${res.fileName}：窗口 ${s.sessionsCount} · 分组 ${s.workspacesCount} · 代理 ${s.proxiesCount} · 2FA ${s.twoFaCount} · 银行卡 ${s.bankCardsCount} · 地址 ${s.addressesCount}${s.hasTelegramBot ? ' · 含 Telegram 机器人' : ''}`
+      setLastVaultNotice(summaryText)
+      setVaultExportOpen(false)
+      setVaultExportPass('')
+      setVaultExportPass2('')
+      message.success(summaryText)
+    } finally {
+      setVaultExporting(false)
+    }
+  }
+
+  const handleVaultImport = async (): Promise<void> => {
+    if (vaultImportPass.length < 6) {
+      message.warning('请输入导出时设置的主密码（至少 6 位）')
+      return
+    }
+    setVaultImporting(true)
+    try {
+      const res = await window.api.cloudDock.settings.importVault({
+        passphrase: vaultImportPass,
+        mode: vaultImportMode
+      })
+      if (res.cancelled) return
+      if (!res.ok || !res.summary) {
+        message.error(res.error || '导入加密备份失败')
+        return
+      }
+      await refreshBootstrap()
+      void refreshStorageDiag(true)
+      const s = res.summary
+      const modeLabel = res.mode === 'replace' ? '全量覆盖恢复' : '增量合并'
+      const summaryText = `已通过「${modeLabel}」导入 ${res.fileName}：新增/恢复窗口 ${s.sessionsCount} · 分组 ${s.workspacesCount} · 代理 ${s.proxiesCount} · 2FA ${s.twoFaCount} · 银行卡 ${s.bankCardsCount} · 地址 ${s.addressesCount}${s.hasTelegramBot ? ' · 含 Telegram 机器人' : ''}（均已由本机系统钥匙串重新加密落盘）`
+      setLastVaultNotice(summaryText)
+      setVaultImportOpen(false)
+      setVaultImportPass('')
+      message.success('加密备份包导入成功，所有模块已即时同步刷新')
+    } finally {
+      setVaultImporting(false)
+    }
   }
 
   return (
@@ -383,6 +458,148 @@ export default function SettingsView(): React.JSX.Element {
           </div>
         </div>
       </div>
+
+      {/* 跨机加密备份与恢复（.cdvault） */}
+      <div className="cd-card" style={{ marginBottom: 14 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            marginBottom: 8
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 700 }}>跨机加密备份与恢复（.cdvault）</span>
+            <span className="cd-badge cd-badge-blue">AES-256-GCM · 支持 Mac ↔ Windows 互导</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="cd-btn cd-btn-primary"
+              onClick={() => {
+                setVaultExportPass('')
+                setVaultExportPass2('')
+                setVaultExportOpen(true)
+              }}
+            >
+              导出加密备份 (.cdvault)
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              onClick={() => {
+                setVaultImportPass('')
+                setVaultImportMode('merge')
+                setVaultImportOpen(true)
+              }}
+            >
+              导入恢复备份
+            </button>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.65 }}>
+          由于本机代理密码、2FA 密钥、银行卡与 Telegram Bot Token 均由当前电脑的系统钥匙串（Mac Keychain / Windows DPAPI）加密，直接复制数据库文件换机无法解密。使用 <b>.cdvault</b> 加密备份包可无损迁移：
+          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址与工作台设置</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
+        </div>
+        {lastVaultNotice && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: '7px 10px',
+              borderRadius: 8,
+              border: '1px solid var(--cd-border)',
+              background: 'var(--cd-bg-subtle)',
+              fontSize: 11.5,
+              color: 'var(--cd-text)'
+            }}
+          >
+            ✅ {lastVaultNotice}
+          </div>
+        )}
+      </div>
+
+      {/* 导出 .cdvault 弹窗 */}
+      <Modal
+        title="导出跨机加密备份包（.cdvault）"
+        open={vaultExportOpen}
+        onCancel={() => !vaultExporting && setVaultExportOpen(false)}
+        onOk={() => void handleVaultExport()}
+        okText={vaultExporting ? '加密导出中…' : '选择保存位置并导出'}
+        cancelText="取消"
+        confirmLoading={vaultExporting}
+        width={460}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.6 }}>
+            请设置一个传输主密码（至少 6 位）。文件将使用 <b>scrypt + AES-256-GCM</b> 离线加密，请妥善记住密码，在新电脑导入时需要原密码解密。
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>设置主密码（≥ 6 位）</div>
+            <Input.Password
+              value={vaultExportPass}
+              onChange={(e) => setVaultExportPass(e.target.value)}
+              placeholder="输入加密主密码..."
+              autoComplete="new-password"
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>再次确认主密码</div>
+            <Input.Password
+              value={vaultExportPass2}
+              onChange={(e) => setVaultExportPass2(e.target.value)}
+              onPressEnter={() => void handleVaultExport()}
+              placeholder="再次输入同一主密码..."
+              autoComplete="new-password"
+            />
+          </div>
+        </div>
+      </Modal>
+
+      {/* 导入 .cdvault 弹窗 */}
+      <Modal
+        title="导入跨机加密备份包（.cdvault）"
+        open={vaultImportOpen}
+        onCancel={() => !vaultImporting && setVaultImportOpen(false)}
+        onOk={() => void handleVaultImport()}
+        okText={vaultImporting ? '解密恢复中…' : '选择 .cdvault 文件并恢复'}
+        cancelText="取消"
+        confirmLoading={vaultImporting}
+        width={480}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.6 }}>
+            导入前主进程会自动为本机现有数据生成时间戳备份（<code>.pre-vault-*.bak</code>），解密后的所有密钥将自动改由本机系统钥匙串加密存盘。
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>备份包主密码</div>
+            <Input.Password
+              value={vaultImportPass}
+              onChange={(e) => setVaultImportPass(e.target.value)}
+              onPressEnter={() => void handleVaultImport()}
+              placeholder="输入导出该备份包时设置的主密码..."
+              autoComplete="current-password"
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>恢复模式</div>
+            <Radio.Group
+              value={vaultImportMode}
+              onChange={(e) => setVaultImportMode(e.target.value as VaultImportMode)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+            >
+              <Radio value="merge">
+                <b>增量合并（推荐）</b> — 保留本机已有窗口、代理、2FA 与银行卡，按 ID/密钥去重补充缺失项
+              </Radio>
+              <Radio value="replace">
+                <b>全量覆盖恢复</b> — 适合全新电脑或重置后整机还原，以备份包完全替换配置列表（跨系统自动保留本机内核路径）
+              </Radio>
+            </Radio.Group>
+          </div>
+        </div>
+      </Modal>
 
       {/* 磁盘空间与历史残留分区清理 */}
       <div className="cd-card" style={{ marginBottom: 14 }}>

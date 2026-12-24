@@ -73,6 +73,10 @@ import {
   type UpdateProxyPayload,
   type UpdateSavedAddressPayload,
   type UpdateTwoFaPayload,
+  type VaultExportPayload,
+  type VaultExportResult,
+  type VaultImportPayload,
+  type VaultImportResult,
   type VtApiActionResult,
   type VtApiCredentialRecord,
   type VtApiRecordManualTestPayload,
@@ -107,6 +111,8 @@ export interface CloudDockPreloadApi {
     update: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
     inspectPartitions: () => Promise<StorageDiagnosticsSnapshot>
     cleanupOrphanPartitions: () => Promise<CleanupOrphanPartitionsResult>
+    exportVault: (payload: VaultExportPayload) => Promise<VaultExportResult>
+    importVault: (payload: VaultImportPayload) => Promise<VaultImportResult>
     onChanged: (callback: (settings: CloudDockSettings) => void) => () => void
   }
   accounts: {
@@ -252,6 +258,8 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       inspectPartitions: () => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.storageInspectPartitions),
       cleanupOrphanPartitions: () =>
         ipcRenderer.invoke(CLOUDDOCK_CHANNELS.storageCleanupOrphanPartitions),
+      exportVault: (payload) => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.vaultExport, payload),
+      importVault: (payload) => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.vaultImport, payload),
       onChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, settings: CloudDockSettings): void => {
           callback(settings)

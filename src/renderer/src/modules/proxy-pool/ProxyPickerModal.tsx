@@ -12,6 +12,44 @@ const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
 }
 
+const COUNTRY_NAME_MAP: Record<string, string> = {
+  US: '美国',
+  JP: '日本',
+  SG: '新加坡',
+  HK: '香港',
+  TW: '台湾',
+  GB: '英国',
+  UK: '英国',
+  DE: '德国',
+  FR: '法国',
+  CA: '加拿大',
+  AU: '澳大利亚',
+  MY: '马来西亚',
+  KR: '韩国',
+  NL: '荷兰',
+  IN: '印度',
+  MX: '墨西哥',
+  BR: '巴西',
+  PH: '菲律宾',
+  TH: '泰国',
+  VN: '越南',
+  ID: '印尼',
+  TR: '土耳其'
+}
+
+const UNSET_COUNTRY_KEY = '__UNSET__'
+
+function normalizeProxyCountry(raw: string | undefined): string {
+  const clean = (raw ?? '').trim().toUpperCase()
+  return clean || UNSET_COUNTRY_KEY
+}
+
+function formatProxyCountryLabel(code: string): string {
+  if (code === UNSET_COUNTRY_KEY) return '未标国家'
+  const zh = COUNTRY_NAME_MAP[code]
+  return zh ? `${code} ${zh}` : code
+}
+
 export default function ProxyPickerModal(): React.JSX.Element {
   const { message } = AntdApp.useApp()
   const sessionId = useCloudDockStore((s) => s.proxyPickerSessionId)
@@ -26,6 +64,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
   const sessions = useSessionsStore((s) => s.sessions)
 
   const [search, setSearch] = useState('')
+  const [countryFilter, setCountryFilter] = useState<string>('all')
   const [typeFilter, setTypeFilter] = useState<string>('all')
   const [onlyAvail, setOnlyAvail] = useState(false)
   const [forceOverbind, setForceOverbind] = useState(false)
@@ -54,34 +93,57 @@ export default function ProxyPickerModal(): React.JSX.Element {
       setSelectedId(targetBoundProxyId)
       setForceOverbind(false)
       setSearch('')
+      setCountryFilter('all')
       setTypeFilter('all')
       setVisibleLimit(60)
     }
   }
 
-  const filterKey = `${search}\0${typeFilter}\0${onlyAvail}`
+  const filterKey = `${search}\0${countryFilter}\0${typeFilter}\0${onlyAvail}`
   const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
   if (prevFilterKey !== filterKey) {
     setPrevFilterKey(filterKey)
     setVisibleLimit(60)
   }
 
+  const countryOptions = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const p of proxies) {
+      if (!p.enabled) continue
+      const code = normalizeProxyCountry(p.country)
+      map.set(code, (map.get(code) ?? 0) + 1)
+    }
+    return [...map.entries()]
+      .sort((a, b) => {
+        if (a[0] === UNSET_COUNTRY_KEY) return 1
+        if (b[0] === UNSET_COUNTRY_KEY) return -1
+        return b[1] - a[1] || a[0].localeCompare(b[0])
+      })
+      .map(([code, count]) => ({
+        value: code,
+        label: `${formatProxyCountryLabel(code)} (${count})`
+      }))
+  }, [proxies])
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return proxies.filter((p) => {
       if (!p.enabled) return false
+      if (countryFilter !== 'all' && normalizeProxyCountry(p.country) !== countryFilter) {
+        return false
+      }
       if (typeFilter !== 'all' && p.type !== typeFilter) return false
       const isCurrent = targetMeta?.proxyId === p.id
       if (onlyAvail && (p.status === 'offline' || (p.boundCount >= p.maxBindings && !isCurrent))) {
         return false
       }
       if (q) {
-        const hay = `${p.name} ${p.host} ${p.port} ${p.country} ${p.region} ${p.exitIp}`.toLowerCase()
+        const hay = `${p.name} ${p.host} ${p.port} ${p.country} ${formatProxyCountryLabel(normalizeProxyCountry(p.country))} ${p.region} ${p.exitIp}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [proxies, search, typeFilter, onlyAvail, targetMeta?.proxyId])
+  }, [proxies, search, countryFilter, typeFilter, onlyAvail, targetMeta?.proxyId])
 
   const handleAutoPick = async (): Promise<void> => {
     if (!sessionId) return
@@ -334,14 +396,20 @@ export default function ProxyPickerModal(): React.JSX.Element {
         }}
       >
         <Input
-          style={{ flex: 1, minWidth: 190 }}
+          style={{ flex: 1, minWidth: 160 }}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="搜索代理备注、IP、端口、地区或出口 IP..."
+          placeholder="搜索备注、IP、国家或出口 IP..."
           allowClear
         />
         <Select
-          style={{ width: 116 }}
+          style={{ width: 126 }}
+          value={countryFilter}
+          onChange={setCountryFilter}
+          options={[{ value: 'all', label: '全部国家' }, ...countryOptions]}
+        />
+        <Select
+          style={{ width: 108 }}
           value={typeFilter}
           onChange={setTypeFilter}
           options={[

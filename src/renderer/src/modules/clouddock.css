@@ -349,6 +349,62 @@
   border: 1px solid var(--cd-border);
   background: var(--cd-bg-subtle);
 }
+.cd-chips-crm {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-bg-subtle);
+}
+.cd-crm-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.cd-crm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-bg-subtle);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, transform 0.12s;
+}
+.cd-crm-card:hover {
+  border-color: var(--cd-brand);
+  background: var(--cd-bg-hover);
+}
+.cd-crm-card.active {
+  border-color: var(--cd-brand);
+  background: var(--cd-bg-active);
+  box-shadow: inset 0 0 0 1px var(--cd-brand);
+}
+.cd-crm-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cd-text);
+}
+.cd-crm-card-num {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+.cd-crm-card-sub {
+  font-size: 11px;
+  color: var(--cd-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .cd-chip {
   height: 22px;
   padding: 0 2px;
@@ -901,6 +957,7 @@
 .cd-badge-purple { background: var(--cd-purple-soft); color: var(--cd-purple); }
 .cd-badge-green { background: var(--cd-green-soft); color: var(--cd-green); }
 .cd-badge-amber { background: var(--cd-amber-soft); color: var(--cd-amber); }
+.cd-badge-red { background: var(--cd-red-soft); color: var(--cd-red); }
 
 .cd-setting-row {
   display: flex;

@@ -114,6 +114,7 @@ interface CloudDockState {
   telegramConfig: TelegramNotifyConfig
   telegramLogs: TelegramDeliveryLogEntry[]
   init: () => Promise<void>
+  refreshBootstrap: () => Promise<void>
   setActiveView: (view: CloudDockViewId) => void
   setOverlayModalOpen: (open: boolean, source?: string) => void
   openProxyPicker: (sessionId: string) => void
@@ -378,6 +379,29 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubTelegramLogs?.()
       console.error('[clouddock] 初始化失败:', error)
     }
+  },
+
+  refreshBootstrap: async () => {
+    const boot = await window.api.cloudDock.bootstrap()
+    set({
+      initialized: true,
+      settings: boot.settings,
+      accountMeta: boot.accountMeta,
+      proxies: boot.proxies,
+      lru: boot.lru,
+      billing: boot.billing,
+      exchangeRates: boot.exchangeRates ?? DEFAULT_EXCHANGE_RATES_SNAPSHOT,
+      collectorConfig: boot.collectorConfig,
+      collectorState: boot.collectorState,
+      vtApiState: boot.vtApiState ?? null,
+      vtApiRecords: boot.vtApiRecords ?? {},
+      vtSaState: boot.vtSaState ?? null,
+      vtSaRecords: boot.vtSaRecords ?? {},
+      twoFaItems: boot.twoFaItems ?? [],
+      savedAddresses: boot.savedAddresses ?? [],
+      telegramConfig: boot.telegramConfig ?? { ...DEFAULT_TELEGRAM_NOTIFY_CONFIG, targets: [] },
+      telegramLogs: boot.telegramLogs ?? []
+    })
   },
 
   setActiveView: (view) => set({ activeView: view }),

@@ -223,6 +223,47 @@ export interface CleanupOrphanPartitionsResult {
   snapshot: StorageDiagnosticsSnapshot
 }
 
+export type VaultImportMode = 'merge' | 'replace'
+
+export interface VaultContentsSummary {
+  sessionsCount: number
+  workspacesCount: number
+  proxiesCount: number
+  twoFaCount: number
+  bankCardsCount: number
+  addressesCount: number
+  hasTelegramBot: boolean
+}
+
+export interface VaultExportPayload {
+  passphrase: string
+}
+
+export interface VaultExportResult {
+  ok: boolean
+  cancelled?: boolean
+  filePath?: string
+  fileName?: string
+  summary?: VaultContentsSummary
+  error?: string
+}
+
+export interface VaultImportPayload {
+  passphrase: string
+  mode: VaultImportMode
+}
+
+export interface VaultImportResult {
+  ok: boolean
+  cancelled?: boolean
+  fileName?: string
+  mode?: VaultImportMode
+  sourcePlatform?: string
+  exportedAt?: number
+  summary?: VaultContentsSummary
+  error?: string
+}
+
 export interface CloudDockBootstrapSnapshot {
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
@@ -265,5 +306,8 @@ export const CLOUDDOCK_CHANNELS = {
   windowFullscreenChanged: 'clouddock:window:fullscreen-changed',
   // Storage / Orphan Partition Cleanup
   storageInspectPartitions: 'clouddock:storage:inspect-partitions',
-  storageCleanupOrphanPartitions: 'clouddock:storage:cleanup-orphan-partitions'
+  storageCleanupOrphanPartitions: 'clouddock:storage:cleanup-orphan-partitions',
+  // Cross-Machine Encrypted Vault (.cdvault)
+  vaultExport: 'clouddock:vault:export',
+  vaultImport: 'clouddock:vault:import'
 } as const

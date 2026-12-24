@@ -13,6 +13,52 @@ const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
 }
 
+const COUNTRY_NAME_MAP: Record<string, string> = {
+  US: '美国',
+  JP: '日本',
+  SG: '新加坡',
+  HK: '香港',
+  TW: '台湾',
+  GB: '英国',
+  UK: '英国',
+  DE: '德国',
+  FR: '法国',
+  CA: '加拿大',
+  AU: '澳大利亚',
+  MY: '马来西亚',
+  KR: '韩国',
+  NL: '荷兰',
+  IN: '印度',
+  MX: '墨西哥',
+  BR: '巴西',
+  PH: '菲律宾',
+  TH: '泰国',
+  VN: '越南',
+  ID: '印尼',
+  TR: '土耳其',
+  ES: '西班牙',
+  IT: '意大利',
+  CH: '瑞士',
+  SE: '瑞典',
+  PL: '波兰',
+  IE: '爱尔兰',
+  NZ: '新西兰',
+  AE: '阿联酋'
+}
+
+const UNSET_COUNTRY_KEY = '__UNSET__'
+
+function normalizeProxyCountry(raw: string | undefined): string {
+  const clean = (raw ?? '').trim().toUpperCase()
+  return clean || UNSET_COUNTRY_KEY
+}
+
+function formatProxyCountryLabel(code: string): string {
+  if (code === UNSET_COUNTRY_KEY) return '未标国家'
+  const zh = COUNTRY_NAME_MAP[code]
+  return zh ? `${code} ${zh}` : code
+}
+
 export default function ProxyPoolView(): React.JSX.Element {
   const { message } = AntdApp.useApp()
   const proxies = useCloudDockStore((s) => s.proxies)
@@ -31,6 +77,7 @@ export default function ProxyPoolView(): React.JSX.Element {
   const selectSession = useSessionsStore((s) => s.selectSession)
 
   const [search, setSearch] = useState('')
+  const [countryFilter, setCountryFilter] = useState<string>('all')
   const [typeFilter, setTypeFilter] = useState<string>('all')
   const [availFilter, setAvailFilter] = useState<string>('all')
 
@@ -87,9 +134,48 @@ export default function ProxyPoolView(): React.JSX.Element {
     }
   }, [proxies, sessions, accountMeta])
 
+  const countryGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      { code: string; label: string; total: number; online: number; freeSlots: number }
+    >()
+    for (const p of proxies) {
+      const code = normalizeProxyCountry(p.country)
+      const entry = map.get(code) ?? {
+        code,
+        label: formatProxyCountryLabel(code),
+        total: 0,
+        online: 0,
+        freeSlots: 0
+      }
+      entry.total += 1
+      if (p.status === 'online') entry.online += 1
+      if (p.enabled && p.status !== 'offline') {
+        entry.freeSlots += Math.max(0, p.maxBindings - p.boundCount)
+      }
+      map.set(code, entry)
+    }
+    return [...map.values()].sort((a, b) => {
+      if (a.code === UNSET_COUNTRY_KEY) return 1
+      if (b.code === UNSET_COUNTRY_KEY) return -1
+      return b.total - a.total || a.code.localeCompare(b.code)
+    })
+  }, [proxies])
+
+  const effectiveCountryFilter =
+    countryFilter !== 'all' && !countryGroups.some((g) => g.code === countryFilter)
+      ? 'all'
+      : countryFilter
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return proxies.filter((p) => {
+      if (
+        effectiveCountryFilter !== 'all' &&
+        normalizeProxyCountry(p.country) !== effectiveCountryFilter
+      ) {
+        return false
+      }
       if (typeFilter !== 'all' && p.type !== typeFilter) return false
       if (
         availFilter === 'available' &&
@@ -100,17 +186,17 @@ export default function ProxyPoolView(): React.JSX.Element {
       if (availFilter === 'full' && p.boundCount < p.maxBindings) return false
       if (availFilter === 'offline' && p.status !== 'offline') return false
       if (q) {
-        const hay = `${p.name} ${p.host} ${p.port} ${p.country} ${p.region} ${p.exitIp}`.toLowerCase()
+        const hay = `${p.name} ${p.host} ${p.port} ${p.country} ${formatProxyCountryLabel(normalizeProxyCountry(p.country))} ${p.region} ${p.exitIp}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [proxies, search, typeFilter, availFilter])
+  }, [proxies, search, effectiveCountryFilter, typeFilter, availFilter])
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, totalPages)
 
-  const filterKey = `${search}\0${typeFilter}\0${availFilter}\0${pageSize}`
+  const filterKey = `${search}\0${effectiveCountryFilter}\0${typeFilter}\0${availFilter}\0${pageSize}`
   const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
   if (prevFilterKey !== filterKey) {
     setPrevFilterKey(filterKey)
@@ -254,6 +340,14 @@ export default function ProxyPoolView(): React.JSX.Element {
     runBatchProbe(
       proxies.map((p) => p.id),
       '一键全部测活'
+    )
+
+  const handleTestFiltered = (): Promise<void> =>
+    runBatchProbe(
+      filtered.map((p) => p.id),
+      effectiveCountryFilter !== 'all'
+        ? `测活 ${formatProxyCountryLabel(effectiveCountryFilter)}`
+        : '测活当前筛选代理'
     )
 
   const handleRetestOffline = (): Promise<void> =>
@@ -441,18 +535,87 @@ export default function ProxyPoolView(): React.JSX.Element {
 
       {/* Main Proxy Pool Table */}
       <div className="cd-table-card">
+        {/* 按国家 / 地区快捷分组筛选条 */}
+        {countryGroups.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              flexWrap: 'wrap',
+              padding: '10px 14px',
+              borderBottom: '1px solid var(--cd-border)',
+              background: 'var(--cd-bg-subtle)'
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--cd-text-muted)', marginRight: 2 }}>
+              国家筛选：
+            </span>
+            <button
+              type="button"
+              className={`cd-btn ${effectiveCountryFilter === 'all' ? 'cd-btn-primary' : ''}`}
+              style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+              onClick={() => setCountryFilter('all')}
+            >
+              全部国家 ({proxies.length})
+            </button>
+            {countryGroups.map((g) => {
+              const active = effectiveCountryFilter === g.code
+              return (
+                <button
+                  key={g.code}
+                  type="button"
+                  className={`cd-btn ${active ? 'cd-btn-primary' : ''}`}
+                  style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                  title={`${g.label}：共 ${g.total} 条，在线 ${g.online} 条，剩余空位 ${g.freeSlots}`}
+                  onClick={() => setCountryFilter(active ? 'all' : g.code)}
+                >
+                  <span>{g.label}</span>
+                  <span style={{ opacity: active ? 0.92 : 0.72, marginLeft: 4 }} className="cd-num">
+                    {g.total}
+                    {g.freeSlots > 0 ? ` · 空${g.freeSlots}` : ''}
+                  </span>
+                </button>
+              )
+            })}
+            {!testingAll && filtered.length > 0 && filtered.length < proxies.length && (
+              <button
+                type="button"
+                className="cd-btn cd-btn-soft"
+                style={{ height: 26, padding: '0 10px', fontSize: 11.5, marginLeft: 'auto' }}
+                onClick={() => void handleTestFiltered()}
+              >
+                ⚡ 测活当前筛选 ({filtered.length})
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="cd-table-toolbar">
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <input
               className="cd-input"
-              style={{ width: 230 }}
+              style={{ width: 220 }}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索备注、IP、地区或出口 IP..."
+              placeholder="搜索备注、IP、国家或出口 IP..."
             />
             <select
               className="cd-select"
-              style={{ width: 135 }}
+              style={{ width: 145 }}
+              value={effectiveCountryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+            >
+              <option value="all">全部国家 ({proxies.length})</option>
+              {countryGroups.map((g) => (
+                <option key={g.code} value={g.code}>
+                  {g.label} ({g.total})
+                </option>
+              ))}
+            </select>
+            <select
+              className="cd-select"
+              style={{ width: 130 }}
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value)}
             >
