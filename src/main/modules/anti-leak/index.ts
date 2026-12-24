@@ -223,6 +223,7 @@ interface CdpRawCookie {
   secure?: boolean
   session?: boolean
   sameSite?: string
+  partitionKey?: unknown
 }
 
 interface ActiveExternalInstance {
@@ -303,6 +304,8 @@ function normalizeCdpCookies(rawList: CdpRawCookie[]): NormalizedTransferCookie[
   const out: NormalizedTransferCookie[] = []
   for (const c of rawList) {
     if (!c || !c.name || !c.domain) continue
+    // 跳过 CHIPS 第三方分区 Cookie（partitionKey 非空），防止同名第三方分区记录覆盖顶层 Google 登录凭证
+    if (c.partitionKey) continue
     const isSession = Boolean(c.session) || typeof c.expires !== 'number' || c.expires <= 0
     let expirationDate: number | undefined
     if (!isSession && typeof c.expires === 'number' && Number.isFinite(c.expires)) {
@@ -965,24 +968,39 @@ export function createAntiLeakModule(deps: {
 
         const url = details.url
         if (isGoogleAuthRequestUrl(url)) {
-          let hadUaKey = false
-          let hadAcceptLang = false
-          for (const k in headers) {
-            const lower = k.toLowerCase()
-            if (lower.startsWith('sec-ch-ua')) {
-              delete headers[k]
-            } else if (lower === 'user-agent') {
-              headers[k] = 'Chrome'
-              hadUaKey = true
-            } else if (lower === 'accept-language') {
-              headers[k] = acceptLang
-              hadAcceptLang = true
+          // 仅对未登录的交互式密码登录页使用精简 UA 'Chrome' 绕过 Electron 拦截；
+          // 已携带 SID/__Secure-1PSID 登录态或访问 RotateCookies/ListAccounts/CheckCookie 等会话维持接口时，
+          // 必须保留完整标准 Chrome UA 与 Sec-CH-UA，防止 accounts.google.com 检测到 UA 突变触发服务端吊销掉线！
+          const cookieHeader = Object.entries(headers).find(
+            ([k]) => k.toLowerCase() === 'cookie'
+          )?.[1]
+          const hasLoggedInGoogleCookie =
+            typeof cookieHeader === 'string' &&
+            /(?:^|;\s*)(?:SID|__Secure-1PSID|SAPISID)=[^;\s]+/.test(cookieHeader)
+          const isSessionMaintenanceEndpoint =
+            /\/(?:RotateCookies|ListAccounts|CheckCookie|SetOSIDAuthUrl|MergeSession|PassiveLoginProber|AccountChooser|SignOutOptions|o\/oauth2)\b/i.test(
+              url
+            )
+          if (!hasLoggedInGoogleCookie && !isSessionMaintenanceEndpoint) {
+            let hadUaKey = false
+            let hadAcceptLang = false
+            for (const k in headers) {
+              const lower = k.toLowerCase()
+              if (lower.startsWith('sec-ch-ua')) {
+                delete headers[k]
+              } else if (lower === 'user-agent') {
+                headers[k] = 'Chrome'
+                hadUaKey = true
+              } else if (lower === 'accept-language') {
+                headers[k] = acceptLang
+                hadAcceptLang = true
+              }
             }
+            if (!hadUaKey) headers['User-Agent'] = 'Chrome'
+            if (!hadAcceptLang) headers['Accept-Language'] = acceptLang
+            callback({ requestHeaders: headers })
+            return
           }
-          if (!hadUaKey) headers['User-Agent'] = 'Chrome'
-          if (!hadAcceptLang) headers['Accept-Language'] = acceptLang
-          callback({ requestHeaders: headers })
-          return
         }
 
         let hadAcceptLang = false
@@ -1375,13 +1393,33 @@ export function createAntiLeakModule(deps: {
   async function writeCookiesToSessionPartition(
     sessionId: string,
     cookies: NormalizedTransferCookie[],
-    opts?: { skipGoogleDomains?: boolean }
+    opts?: { skipGoogleDomains?: boolean; replaceGoogleDomains?: boolean }
   ): Promise<{ importedCount: number; googleCookieCount: number; googleAuthCount: number; skippedCount: number }> {
     const targetSession = session.fromPartition(partitionFor(sessionId))
     let importedCount = 0
     let googleCookieCount = 0
     let googleAuthCount = 0
     let skippedCount = 0
+
+    // 写入全新 Google 登录态前，先精准清空右侧分区内旧残留的 Google 域 Cookie（如过期的 OSID / SIDCC / LSID），
+    // 防止新旧 Cookie 混杂导致 Google 服务端校验不一致而当场踢下线（微软云等非 Google 站点 Cookie 完整保留）
+    if (opts?.replaceGoogleDomains && !opts?.skipGoogleDomains) {
+      try {
+        const existingCookies = await targetSession.cookies.get({})
+        for (const old of existingCookies) {
+          if (!old.domain || !old.name || !isGoogleDomain(old.domain)) continue
+          const scheme = old.secure ? 'https' : 'http'
+          const cleanHost = old.domain.replace(/^\.+/, '')
+          if (!cleanHost) continue
+          const cleanPath = (old.path || '/').startsWith('/') ? old.path || '/' : `/${old.path}`
+          await targetSession.cookies
+            .remove(`${scheme}://${cleanHost}${cleanPath}`, old.name)
+            .catch(() => undefined)
+        }
+      } catch {
+        // 清理旧 Google Cookie 失败不阻断写入
+      }
+    }
 
     for (const c of cookies) {
       if (!c.name || !c.domain) {
@@ -1443,9 +1481,27 @@ export function createAntiLeakModule(deps: {
     try {
       let extracted: NormalizedTransferCookie[] | null = null
       let sourceLabel = ''
+      let sourceKind: 'live_cdp' | 'recent_snapshot' | 'disk_offline' | null = null
+
+      // 先检测右侧工作台当前是否已经存在活跃的 Google 登录态（用于防历史旧缓存误覆盖）
+      let existingWbGoogleAuthCount = 0
+      try {
+        const wbExisting = await session.fromPartition(partitionFor(sessionId)).cookies.get({})
+        existingWbGoogleAuthCount = wbExisting.filter(
+          (c) =>
+            Boolean(c.domain) &&
+            isGoogleDomain(c.domain!) &&
+            GOOGLE_AUTH_COOKIE_NAMES.has(c.name) &&
+            c.value.length > 0
+        ).length
+      } catch {
+        existingWbGoogleAuthCount = 0
+      }
 
       // 策略 1：优先从当前仍在运行的外部浏览器通过浏览器级 CDP 实时拉取（无需关窗）
-      const runningList = activeExternalInstances.get(sessionId) ?? []
+      const runningList = (activeExternalInstances.get(sessionId) ?? []).filter(
+        (x) => x.child.exitCode === null && !x.child.killed
+      )
       for (let i = runningList.length - 1; i >= 0; i -= 1) {
         const inst = runningList[i]
         const liveCookies = await fetchCookiesViaBrowserCdp(inst.cdpPort, 3000)
@@ -1460,6 +1516,7 @@ export function createAntiLeakModule(deps: {
           if (!extracted || countGoogleAuthCookies(liveCookies) > countGoogleAuthCookies(extracted)) {
             extracted = liveCookies
             sourceLabel = `${inst.engineName}（实时同步）`
+            sourceKind = 'live_cdp'
           }
           if (countGoogleAuthCookies(liveCookies) > 0) break
         }
@@ -1469,6 +1526,7 @@ export function createAntiLeakModule(deps: {
       const cached = lastExternalCookieCache.get(sessionId)
       const diskCandidates = listProfileCandidatesForSession(sessionId)
       const newestDiskMtime = diskCandidates[0]?.mtimeMs ?? 0
+      const isRecentSnapshot = Boolean(cached && Date.now() - cached.capturedAt <= 5 * 60 * 1000)
 
       if (
         (!extracted || countGoogleAuthCookies(extracted) === 0) &&
@@ -1479,10 +1537,29 @@ export function createAntiLeakModule(deps: {
         if (!extracted || countGoogleAuthCookies(cached.cookies) >= countGoogleAuthCookies(extracted)) {
           extracted = cached.cookies
           sourceLabel = `${cached.engineName}（退出前快照）`
+          sourceKind = isRecentSnapshot ? 'recent_snapshot' : 'disk_offline'
         }
       }
 
-      // 策略 3：离线目录扫描（兼容已关闭的外置窗口、旧目录与重启软件后的历史登录态）
+      // 防旧目录误顶掉线锁：若右侧本来已经登录着谷歌，且当前既没有开着的外置窗口，也没有近 5 分钟内刚退出的新鲜快照，
+      // 严禁去翻硬盘上陈旧/已被 Google 服务端吊销的历史外置目录覆写右侧活账号！
+      if (
+        existingWbGoogleAuthCount > 0 &&
+        runningList.length === 0 &&
+        sourceKind !== 'live_cdp' &&
+        sourceKind !== 'recent_snapshot'
+      ) {
+        return {
+          ok: true,
+          sessionId,
+          importedCount: 0,
+          googleCookieCount: 0,
+          skippedCount: 0,
+          hint: '当前没有运行中或刚关闭的外置登录窗口，已自动保护右侧现有谷歌登录态（避免用历史旧缓存覆盖导致掉线）。如需重登，请先点「🔑 正版Chrome登录」'
+        }
+      }
+
+      // 策略 3：离线目录扫描（仅在右侧尚未登录或无新鲜快照兜底时，兼容重启软件后的历史登录态恢复）
       if (!extracted || countGoogleAuthCookies(extracted) === 0) {
         if (diskCandidates.length === 0 && !extracted) {
           return {
@@ -1518,6 +1595,7 @@ export function createAntiLeakModule(deps: {
             if (!extracted || countGoogleAuthCookies(cdpCookies) > countGoogleAuthCookies(extracted)) {
               extracted = cdpCookies
               sourceLabel = meta?.engineName ? `${meta.engineName}（离线自解密）` : '外置内核（离线自解密）'
+              sourceKind = 'disk_offline'
             }
             if (countGoogleAuthCookies(cdpCookies) > 0) break
           }
@@ -1530,6 +1608,7 @@ export function createAntiLeakModule(deps: {
             if (!extracted || countGoogleAuthCookies(sqlCookies) > countGoogleAuthCookies(extracted)) {
               extracted = sqlCookies
               sourceLabel = '外置内核（SQLite 解密）'
+              sourceKind = 'disk_offline'
             }
             if (countGoogleAuthCookies(sqlCookies) > 0) break
           }
@@ -1550,29 +1629,55 @@ export function createAntiLeakModule(deps: {
 
       // 回传反向保护锁：若右侧工作台原本已登录 Google，而外置浏览器里没有有效 Google 登录态（0 条核心凭证），
       // 严禁把外置的空/已退出 Google Cookie 覆盖写回工作台导致原账号掉线！
-      let existingWbGoogleAuthCount = 0
-      try {
-        const wbExisting = await session.fromPartition(partitionFor(sessionId)).cookies.get({})
-        existingWbGoogleAuthCount = wbExisting.filter(
-          (c) =>
-            Boolean(c.domain) &&
-            isGoogleDomain(c.domain!) &&
-            GOOGLE_AUTH_COOKIE_NAMES.has(c.name) &&
-            c.value.length > 0
-        ).length
-      } catch {
-        existingWbGoogleAuthCount = 0
-      }
-
       const extGoogleAuthCount = countGoogleAuthCookies(extracted)
       const protectWorkbenchGoogle = existingWbGoogleAuthCount > 0 && extGoogleAuthCount === 0
-      const hasLiveExternal = (activeExternalInstances.get(sessionId) ?? []).some(
-        (x) => x.child.exitCode === null && !x.child.killed
-      )
+
+      // 防双端并发互踢：拿到有效 Google 登录态后，先优雅关闭仍在运行的外置浏览器（再写入右侧刷新），
+      // 避免外置 Chrome 与右侧工作台同时拿着同一份 SID/1PSIDTS/SIDCC 轮换刷新触发 Google 服务端吊销会话！
+      let autoClosedExternal = false
+      if (extGoogleAuthCount > 0 && runningList.length > 0) {
+        autoClosedExternal = true
+        await Promise.all(
+          runningList.map(async (inst) => {
+            inst.syncDispatched = true
+            inst.closingAfterWindowClose = true
+            if (inst.pollTimer) {
+              clearInterval(inst.pollTimer)
+              inst.pollTimer = null
+            }
+            if (inst.child.exitCode !== null || inst.child.killed) return
+            await closeExternalBrowserViaCdp(inst.cdpPort, 1800).catch(() => false)
+            await new Promise<void>((resolve) => {
+              if (inst.child.exitCode !== null || inst.child.killed) {
+                resolve()
+                return
+              }
+              let done = false
+              const finish = (): void => {
+                if (done) return
+                done = true
+                clearTimeout(termTimer)
+                clearTimeout(giveUpTimer)
+                resolve()
+              }
+              inst.child.once('exit', finish)
+              const termTimer = setTimeout(() => {
+                try {
+                  if (inst.child.exitCode === null && !inst.child.killed) inst.child.kill('SIGTERM')
+                } catch {
+                  // ignore
+                }
+              }, 900)
+              const giveUpTimer = setTimeout(finish, 1600)
+            })
+          })
+        )
+      }
 
       const { importedCount, googleCookieCount, googleAuthCount, skippedCount } =
         await writeCookiesToSessionPartition(sessionId, extracted, {
-          skipGoogleDomains: protectWorkbenchGoogle
+          skipGoogleDomains: protectWorkbenchGoogle,
+          replaceGoogleDomains: extGoogleAuthCount > 0 && !protectWorkbenchGoogle
         })
 
       if (protectWorkbenchGoogle) {
@@ -1600,10 +1705,7 @@ export function createAntiLeakModule(deps: {
         }
       }
 
-      const closeTip =
-        googleAuthCount > 0 && hasLiveExternal
-          ? '（同步完建议关闭外置窗口，避免双端同时在线触发 Google 互踢）'
-          : ''
+      const closeTip = autoClosedExternal ? '（已自动关闭外置窗口防止双端互踢）' : ''
 
       return {
         ok: true,
@@ -1613,7 +1715,7 @@ export function createAntiLeakModule(deps: {
         skippedCount,
         hint:
           googleAuthCount > 0
-            ? `同步成功 [${sourceLabel}]：写入 ${importedCount} 条 Cookie（含 ${googleAuthCount} 条 Google 核心登录态），正在自动进入免登页面${closeTip}`
+            ? `同步成功 [${sourceLabel}]：已清理旧残留并写入 ${importedCount} 条 Cookie（含 ${googleAuthCount} 条 Google 核心登录态），正在自动进入免登页面${closeTip}`
             : googleCookieCount > 0
               ? `已同步 ${importedCount} 条 Cookie（含 ${googleCookieCount} 条 Google 站点记录，但未检测到已登录凭证 SID/SAPISID，请确认外置浏览器中已完成密码登录）`
               : `已同步 ${importedCount} 条 Cookie，但尚未检测到 Google 登录态，请确认已在外置浏览器中完成登录`
@@ -1961,7 +2063,10 @@ export function createAntiLeakModule(deps: {
       `--remote-debugging-port=${cdpPort}`,
       `--lang=${env.locale}`,
       '--no-first-run',
-      '--no-default-browser-check'
+      '--no-default-browser-check',
+      // 关闭 Chrome 135+/159 默认启用的 Google DBSC（设备硬件绑定会话），确保外置登录后签发的是可跨内核同步的标准 Cookie，
+      // 防止将 __Secure-1PSIDTS 锁死在单进程硬件私钥里导致同步到右侧 Electron 后立刻被 Google 吊销掉线
+      '--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,DeviceBoundSessionsFederatedRegistration,PersistDeviceBoundSessions'
     ]
 
     // 仅在 fingerprint-chromium 上附加完整 C++ 硬件指纹参数，正版 Chrome 保持 100% 原生纯净无异常标志
