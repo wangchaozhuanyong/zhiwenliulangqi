@@ -11,15 +11,7 @@ export default defineConfig(
       '**/node_modules',
       '**/dist',
       '**/out',
-      '.worktree/**',
-      '.zcode/**',
-      '.agents/**',
-      '.impeccable/**',
-      '.oil-ui/**',
-      'site/**',
-      'demo/**',
-      'marketing/**',
-      'book/**'
+      '.worktree/**'
     ]
   },
   tseslint.configs.recommended,

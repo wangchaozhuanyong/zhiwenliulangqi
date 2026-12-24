@@ -1225,56 +1225,6 @@ app.whenReady().then(async () => {
     })
     .catch(() => undefined)
 
-  // 性能探针（性能与不变量第二轮）：MSB_PERF_SELFTEST=1 且非打包态动态导入
-  // tools/perf/probe.mjs，进程内计时启动/切换/开标签，按 PERF 行输出后退出。
-  // 参照 MSB_BROWSER_ENV_SELFTEST / MSB_EXTENSIONS_SELFTEST 先例，只观察不改行为。
-  if (process.env['MSB_PERF_SELFTEST'] === '1' && !app.isPackaged) {
-    const { pathToFileURL } = await import('node:url')
-    const probe = await import(
-      /* @vite-ignore */ pathToFileURL(join(app.getAppPath(), 'tools/perf/probe.mjs')).href
-    )
-    await probe.run({ registry: created }).catch((error: unknown) => {
-      console.error('PERF_PROBE_ERROR', error)
-      app.exit(1)
-    })
-  }
-
-  // 隔离环境验收只在开发态显式启用，所有数据与结果写入 MSB_USER_DATA。
-  if (process.env['MSB_BROWSER_ENV_SELFTEST'] === '1' && !app.isPackaged) {
-    const { pathToFileURL } = await import('node:url')
-    const probe = await import(
-      /* @vite-ignore */ pathToFileURL(
-        join(app.getAppPath(), 'tools/browser-environment/production.mjs')
-      ).href
-    )
-    void probe
-      .run({ registry: created, mainWindow, ...(await import('./extensions/dev-entry')) })
-      .catch((error: unknown) => {
-        console.error('BROWSER_ENV_ERROR', error)
-        app.exit(1)
-      })
-  }
-
-  if (process.env['MSB_EXTENSIONS_SELFTEST'] === 'plugins' && !app.isPackaged) {
-    const { pathToFileURL } = await import('node:url')
-    const probe = await import(
-      /* @vite-ignore */ pathToFileURL(
-        join(app.getAppPath(), 'tools/extension-preflight/production-plugins.mjs')
-      ).href
-    )
-    void probe
-      .run({
-        registry: created,
-        mainWindow,
-        ...(await import('./extensions/dev-entry')),
-        ...(await import('./store'))
-      })
-      .catch((error: unknown) => {
-        console.error('PLUGINS_ERROR', error)
-        app.exit(1)
-      })
-  }
-
   // 退出前冲刷上报去抖的待写值（pageTitle/lastUrl/tabs）并关全部独立窗口。
   // 时序（阶段 10 翻转）：先冲刷（含封笔）后关窗——旧序「先关窗后冲刷」的前提
   // 「上报只绑 'main' 作用域快照，关窗级联不触发上报」已随归并收口失效：归并后独立窗

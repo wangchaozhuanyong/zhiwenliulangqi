@@ -41,34 +41,6 @@ import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { ProxyPoolModule } from '../proxy-pool'
 
-interface GeoDefaults {
-  locale: string
-  acceptLanguage: string
-  timezone: string
-}
-
-const COUNTRY_GEO_MAP: Record<string, GeoDefaults> = {
-  US: { locale: 'en-US', acceptLanguage: 'en-US,en;q=0.9', timezone: 'America/Los_Angeles' },
-  CA: { locale: 'en-CA', acceptLanguage: 'en-CA,en;q=0.9', timezone: 'America/Toronto' },
-  UK: { locale: 'en-GB', acceptLanguage: 'en-GB,en;q=0.9', timezone: 'Europe/London' },
-  GB: { locale: 'en-GB', acceptLanguage: 'en-GB,en;q=0.9', timezone: 'Europe/London' },
-  JP: { locale: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7', timezone: 'Asia/Tokyo' },
-  SG: { locale: 'en-SG', acceptLanguage: 'en-SG,en;q=0.9,zh-SG;q=0.8', timezone: 'Asia/Singapore' },
-  MY: {
-    locale: 'en-MY',
-    acceptLanguage: 'en-MY,en;q=0.9,ms-MY;q=0.8',
-    timezone: 'Asia/Kuala_Lumpur'
-  },
-  IN: { locale: 'en-IN', acceptLanguage: 'en-IN,en;q=0.9,hi-IN;q=0.8', timezone: 'Asia/Kolkata' },
-  HK: { locale: 'zh-HK', acceptLanguage: 'zh-HK,zh;q=0.9,en;q=0.8', timezone: 'Asia/Hong_Kong' },
-  TW: { locale: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9,en;q=0.8', timezone: 'Asia/Taipei' },
-  KR: { locale: 'ko-KR', acceptLanguage: 'ko-KR,ko;q=0.9,en;q=0.8', timezone: 'Asia/Seoul' },
-  DE: { locale: 'de-DE', acceptLanguage: 'de-DE,de;q=0.9,en;q=0.8', timezone: 'Europe/Berlin' },
-  FR: { locale: 'fr-FR', acceptLanguage: 'fr-FR,fr;q=0.9,en;q=0.8', timezone: 'Europe/Paris' },
-  NL: { locale: 'nl-NL', acceptLanguage: 'nl-NL,nl;q=0.9,en;q=0.8', timezone: 'Europe/Amsterdam' },
-  AU: { locale: 'en-AU', acceptLanguage: 'en-AU,en;q=0.9', timezone: 'Australia/Sydney' }
-}
-
 const CHROME_VERSION = process.versions.chrome || '134.0.0.0'
 const CHROME_MAJOR = Number(CHROME_VERSION.split('.')[0]) || 134
 const CHROME_PLATFORM_HINT =
@@ -1002,8 +974,7 @@ export function createAntiLeakModule(deps: {
     const meta = db.accountMeta[sessionId]
     const proxy = meta?.proxyId ? db.proxies.find((p) => p.id === meta.proxyId) : undefined
     const country = (proxy?.country || meta?.preferredCountry || 'US').toUpperCase()
-    const sharedGeo = getCountryInfo(country)
-    const geo = sharedGeo ?? COUNTRY_GEO_MAP[country] ?? COUNTRY_GEO_MAP.US
+    const geo = getCountryInfo(country) ?? getCountryInfo('US')!
     const timezone = proxy?.timezone || geo.timezone
     const seed = meta?.fingerprintSeed || sessionId
     const langMode = db.settings.browserLanguage ?? 'en-US'
