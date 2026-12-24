@@ -88,6 +88,7 @@ export default function WorkbenchSidebar({
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const batchImportAccounts = useCloudDockStore((s) => s.batchImportAccounts)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
+  const bindProxyToSession = useCloudDockStore((s) => s.bindProxyToSession)
   const rotateSessionIp = useCloudDockStore((s) => s.rotateSessionIp)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
@@ -222,6 +223,30 @@ export default function WorkbenchSidebar({
             hideLoading()
             rotatingIpIdsRef.current.delete(target.id)
           })
+      } else if (payload.key === 'directConnect') {
+        const curMeta = useCloudDockStore.getState().accountMeta[target.id]
+        const hadProxy = Boolean(curMeta?.proxyId)
+        if (!hadProxy && curMeta?.allowDirectBypass) {
+          message.info(`「${target.name}」当前已是本地直连（不走代理）`)
+          return
+        }
+        void (async () => {
+          try {
+            await updateAccountMeta({ sessionId: target.id, allowDirectBypass: true })
+            if (hadProxy) {
+              const res = await bindProxyToSession({ sessionId: target.id, proxyId: null })
+              if (!res.ok) {
+                message.error(res.error || '解除原代理失败')
+                return
+              }
+            }
+            message.success(
+              `「${target.name}」已改为本地直连（不走代理，原代理空位已释放，其他账号仍受硬熔断保护）`
+            )
+          } catch (err) {
+            message.error(`切换本地直连失败：${err instanceof Error ? err.message : String(err)}`)
+          }
+        })()
       } else if (payload.key === 'runVtApi') {
         useCloudDockStore.getState().setSidebarExpanded(false)
         void startVtApi(target.id).then((res) => {
@@ -253,6 +278,7 @@ export default function WorkbenchSidebar({
     })
     return () => off()
   }, [
+    bindProxyToSession,
     cloneSession,
     message,
     moveSessionToWorkspace,
@@ -261,7 +287,8 @@ export default function WorkbenchSidebar({
     rotateSessionIp,
     startVtApi,
     startVtSa,
-    startVtSaAutoBatch
+    startVtSaAutoBatch,
+    updateAccountMeta
   ])
 
   const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])

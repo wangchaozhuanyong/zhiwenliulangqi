@@ -29,6 +29,7 @@ export const sessions: Dictionary['sessions'] = {
       clone: '克隆會話',
       move: '移動到工作區…',
       rotateIp: '一鍵換新 IP（刷新出口）',
+      directConnect: '改為本機直連（不走代理）',
       runVtApi: '執行 VT API',
       runVtSaJson: '產生 Vertex 服務帳號 JSON（單專案）',
       runVtSaAuto3: '一鍵全自動產生 3 份 Vertex JSON',

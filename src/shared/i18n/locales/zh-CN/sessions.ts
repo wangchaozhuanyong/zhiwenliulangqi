@@ -28,6 +28,7 @@ export const sessions = {
       clone: '克隆会话',
       move: '移动到工作区…',
       rotateIp: '一键换新 IP（刷新出口）',
+      directConnect: '改为本地直连（不走代理）',
       runVtApi: '执行 VT API',
       runVtSaJson: '生成 Vertex 服务账号 JSON（单项目）',
       runVtSaAuto3: '一键全自动生成 3 份 Vertex JSON',

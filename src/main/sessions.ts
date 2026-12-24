@@ -921,6 +921,12 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
             click: () => dispatch('rotateIp')
           })
         )
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.directConnect'),
+            click: () => dispatch('directConnect')
+          })
+        )
       }
       menu.append(new MenuItem({ type: 'separator' }))
       menu.append(item('delete'))
