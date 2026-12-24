@@ -119,7 +119,7 @@ export interface CloudDockSettings {
 
 export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   appName: 'CloudDock',
-  defaultMaxBindings: 3,
+  defaultMaxBindings: 1,
   lruMaxActive: 4,
   autoOpenDualTabs: false,
   defaultStartupUrls: [],

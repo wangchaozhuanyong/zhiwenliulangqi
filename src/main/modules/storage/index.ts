@@ -31,7 +31,7 @@ import {
   type VtSaCredentialRecord
 } from '../../../shared/modules'
 
-export const CLOUDDOCK_DB_VERSION = 1
+export const CLOUDDOCK_DB_VERSION = 2
 
 export interface StoredProxyRecord extends ProxyRecord {
   passwordEnc: string
@@ -329,9 +329,15 @@ export function parseRawDbContent(content: string): CloudDockDbSchema | null {
   const parsed = JSON.parse(content) as unknown
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const rec = parsed as Partial<CloudDockDbSchema>
+  const rawVersion = typeof rec.version === 'number' ? rec.version : 1
+  const settings = normalizeSettings(rec.settings)
+  // v1 -> v2 一次性迁移：将旧出厂默认值 defaultMaxBindings=3 平滑升级为 1（一 IP 一窗口），后续手动调整不再覆盖
+  if (rawVersion < 2 && settings.defaultMaxBindings === 3) {
+    settings.defaultMaxBindings = 1
+  }
   return {
-    version: typeof rec.version === 'number' ? rec.version : CLOUDDOCK_DB_VERSION,
-    settings: normalizeSettings(rec.settings),
+    version: rawVersion,
+    settings,
     accountMeta: decryptAccountMetaMap(rec.accountMeta),
     proxies: Array.isArray(rec.proxies) ? rec.proxies : [],
     billingLatest:
@@ -536,7 +542,13 @@ export function createCloudDockStorage(): CloudDockStorage {
 
   async function load(): Promise<CloudDockDbSchema> {
     if (!cache) {
-      cache = await readFromDisk()
+      const loaded = await readFromDisk()
+      const needsMigrationPersist = loaded.version < CLOUDDOCK_DB_VERSION
+      loaded.version = CLOUDDOCK_DB_VERSION
+      cache = loaded
+      if (needsMigrationPersist) {
+        await mutate(() => undefined).catch(() => undefined)
+      }
     }
     return cache
   }

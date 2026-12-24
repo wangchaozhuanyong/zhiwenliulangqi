@@ -348,7 +348,7 @@ export function createProxyPoolModule(deps: {
       1,
       Math.min(
         1000,
-        Math.round(payload.maxBindings || deps.storage.getCached().settings.defaultMaxBindings || 3)
+        Math.round(payload.maxBindings || deps.storage.getCached().settings.defaultMaxBindings || 1)
       )
     )
     const fallbackCountry = (payload.country || '').trim().toUpperCase().slice(0, 12) || 'US'

@@ -108,7 +108,7 @@ export default function ProxyPoolView(): React.JSX.Element {
   const [editUser, setEditUser] = useState('')
   const [editPass, setEditPass] = useState('')
   const [editCountry, setEditCountry] = useState('US')
-  const [editMax, setEditMax] = useState<number>(3)
+  const [editMax, setEditMax] = useState<number>(1)
   const [editApiUrl, setEditApiUrl] = useState('')
   const [editEnabled, setEditEnabled] = useState(true)
   const [editManualOnly, setEditManualOnly] = useState(false)
@@ -335,7 +335,7 @@ export default function ProxyPoolView(): React.JSX.Element {
         rawText: importText,
         type: importType,
         defaultProtocol: importProto,
-        maxBindings: importMax || settings.defaultMaxBindings,
+        maxBindings: importMax || settings.defaultMaxBindings || 1,
         country: importCountry,
         autoTest: importAutoTest
       })
@@ -410,7 +410,7 @@ export default function ProxyPoolView(): React.JSX.Element {
         username: editUser.trim(),
         ...(editPass ? { password: editPass } : {}),
         country: editCountry || 'US',
-        maxBindings: Math.max(1, Math.min(1000, Math.round(editMax || 3))),
+        maxBindings: Math.max(1, Math.min(1000, Math.round(editMax || 1))),
         refreshApiUrl: editApiUrl.trim(),
         enabled: editEnabled,
         manualOnly: editManualOnly
