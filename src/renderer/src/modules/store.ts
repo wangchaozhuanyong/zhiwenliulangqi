@@ -47,6 +47,7 @@ import {
   type ProxyProbeResult,
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
+  type RevealTwoFaSecretResult,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
@@ -202,6 +203,7 @@ interface CloudDockState {
   createTwoFa: (payload: CreateTwoFaPayload) => Promise<TwoFaActionResult>
   updateTwoFa: (payload: UpdateTwoFaPayload) => Promise<TwoFaActionResult>
   deleteTwoFa: (id: string) => Promise<TwoFaActionResult>
+  revealTwoFaSecret: (id: string) => Promise<RevealTwoFaSecretResult>
   batchImportTwoFa: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
   exportTwoFaUris: () => Promise<ExportTwoFaResult>
   fillActiveTwoFa: (id: string) => Promise<FillTwoFaResult>
@@ -817,6 +819,10 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     const res = await window.api.cloudDock.twoFa.delete(id)
     if (res.items) set({ twoFaItems: res.items })
     return res
+  },
+
+  revealTwoFaSecret: async (id) => {
+    return window.api.cloudDock.twoFa.revealSecret(id)
   },
 
   batchImportTwoFa: async (payload) => {

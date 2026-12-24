@@ -120,12 +120,20 @@ export interface FillTwoFaResult {
   error?: string
 }
 
+export interface RevealTwoFaSecretResult {
+  ok: boolean
+  secret?: string
+  otpauthUri?: string
+  error?: string
+}
+
 export const TWO_FA_CHANNELS = {
   list: 'clouddock:twofa:list',
   preview: 'clouddock:twofa:preview',
   create: 'clouddock:twofa:create',
   update: 'clouddock:twofa:update',
   delete: 'clouddock:twofa:delete',
+  revealSecret: 'clouddock:twofa:reveal-secret',
   batchImport: 'clouddock:twofa:batch-import',
   exportUris: 'clouddock:twofa:export-uris',
   fillActive: 'clouddock:twofa:fill-active',

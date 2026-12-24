@@ -54,6 +54,7 @@ import {
   type QuickLinkItem,
   type ReadActivePageBillingResult,
   type RefreshExchangeRatesResult,
+  type RevealTwoFaSecretResult,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
@@ -218,6 +219,7 @@ export interface CloudDockPreloadApi {
     create: (payload: CreateTwoFaPayload) => Promise<TwoFaActionResult>
     update: (payload: UpdateTwoFaPayload) => Promise<TwoFaActionResult>
     delete: (id: string) => Promise<TwoFaActionResult>
+    revealSecret: (id: string) => Promise<RevealTwoFaSecretResult>
     batchImport: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
     exportUris: () => Promise<ExportTwoFaResult>
     fillActive: (id: string) => Promise<FillTwoFaResult>
@@ -461,6 +463,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       create: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.create, payload),
       update: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.update, payload),
       delete: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.delete, id),
+      revealSecret: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.revealSecret, id),
       batchImport: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.batchImport, payload),
       exportUris: () => ipcRenderer.invoke(TWO_FA_CHANNELS.exportUris),
       fillActive: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillActive, id),

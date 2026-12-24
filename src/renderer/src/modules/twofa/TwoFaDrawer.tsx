@@ -89,6 +89,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const createTwoFa = useCloudDockStore((s) => s.createTwoFa)
   const updateTwoFa = useCloudDockStore((s) => s.updateTwoFa)
   const deleteTwoFa = useCloudDockStore((s) => s.deleteTwoFa)
+  const revealTwoFaSecret = useCloudDockStore((s) => s.revealTwoFaSecret)
   const batchImportTwoFa = useCloudDockStore((s) => s.batchImportTwoFa)
   const exportTwoFaUris = useCloudDockStore((s) => s.exportTwoFaUris)
   const fillActiveTwoFa = useCloudDockStore((s) => s.fillActiveTwoFa)
@@ -132,6 +133,10 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const [formMode, setFormMode] = useState<FormMode>('closed')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [rawInput, setRawInput] = useState('')
+  const [loadedSecret, setLoadedSecret] = useState('')
+  const [loadedOtpauthUri, setLoadedOtpauthUri] = useState('')
+  const [loadingSecret, setLoadingSecret] = useState(false)
+  const [secretLoadError, setSecretLoadError] = useState<string | null>(null)
   const [remarkInput, setRemarkInput] = useState('')
   const [bindSessionId, setBindSessionId] = useState<string | null>(null)
   const [previewState, setPreviewState] = useState<{
@@ -141,6 +146,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
     error?: string
   } | null>(null)
   const [saving, setSaving] = useState(false)
+  const revealSeqRef = useRef(0)
 
   const [batchText, setBatchText] = useState('')
   const [importingBatch, setImportingBatch] = useState(false)
@@ -243,20 +249,37 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }, [])
 
+  const resetSingleForm = useCallback((): void => {
+    revealSeqRef.current += 1
+    setEditingId(null)
+    setRawInput('')
+    setLoadedSecret('')
+    setLoadedOtpauthUri('')
+    setLoadingSecret(false)
+    setSecretLoadError(null)
+    setRemarkInput('')
+    setBindSessionId(null)
+    setPreviewState(null)
+  }, [])
+
+  const closeForm = useCallback((): void => {
+    resetSingleForm()
+    setFormMode('closed')
+  }, [resetSingleForm])
+
   // Esc：先关闭表单，再关闭抽屉
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       if (formMode !== 'closed') {
-        setFormMode('closed')
-        setEditingId(null)
+        closeForm()
       } else {
         setTwoFaDrawerOpen(false)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [formMode, setTwoFaDrawerOpen])
+  }, [formMode, closeForm, setTwoFaDrawerOpen])
 
   // 添加表单实时校验码预览
   useEffect(() => {
@@ -292,32 +315,46 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const activePreview =
     rawInput.trim() && previewState?.sourceInput === rawInput.trim() ? previewState : null
 
-  const resetSingleForm = useCallback((): void => {
-    setEditingId(null)
-    setRawInput('')
-    setRemarkInput('')
-    setBindSessionId(null)
-    setPreviewState(null)
-  }, [])
-
   const openAddSingle = (): void => {
     resetSingleForm()
     setFormMode('single')
   }
 
   const openAddBatch = (): void => {
-    setEditingId(null)
+    resetSingleForm()
     setBatchText('')
     setFormMode('batch')
   }
 
   const openEditItem = (item: TwoFaLiveItem): void => {
+    const seq = ++revealSeqRef.current
     setEditingId(item.id)
     setRawInput('')
+    setLoadedSecret('')
+    setLoadedOtpauthUri('')
+    setSecretLoadError(null)
+    setLoadingSecret(true)
     setRemarkInput(getCardDisplayTitle(item))
     setBindSessionId(item.sessionId)
     setPreviewState(null)
     setFormMode('single')
+    void revealTwoFaSecret(item.id)
+      .then((res) => {
+        if (revealSeqRef.current !== seq) return
+        setLoadingSecret(false)
+        if (res.ok && res.secret) {
+          setLoadedSecret(res.secret)
+          setLoadedOtpauthUri(res.otpauthUri ?? '')
+          setRawInput(res.secret)
+        } else {
+          setSecretLoadError(res.error || '无法读取原密钥')
+        }
+      })
+      .catch(() => {
+        if (revealSeqRef.current !== seq) return
+        setLoadingSecret(false)
+        setSecretLoadError('读取原密钥失败，请重试')
+      })
   }
 
   const handlePasteInstant = async (): Promise<void> => {
@@ -461,26 +498,40 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }
 
+  const handleCopyFormSecret = async (text: string, copyTag: string, label: string): Promise<void> => {
+    const val = text.trim()
+    if (!val) return
+    try {
+      await navigator.clipboard.writeText(val)
+      flashCopied(copyTag)
+      message.success(`已复制 ${label}`)
+    } catch {
+      message.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
   const handleSubmitSingle = async (): Promise<void> => {
     const cleanRemark = remarkInput.trim()
     setSaving(true)
     try {
       if (editingId) {
+        const trimmedSecret = rawInput.trim()
+        const secretToSave =
+          trimmedSecret && trimmedSecret !== loadedSecret ? trimmedSecret : undefined
         const res = await updateTwoFa({
           id: editingId,
           issuer: '未分类',
           label: cleanRemark || '未命名 2FA',
           note: '',
           sessionId: bindSessionId,
-          secret: rawInput.trim() || undefined
+          secret: secretToSave
         })
         if (!res.ok) {
           message.error(res.error || '保存修改失败')
           return
         }
         message.success('2FA 条目已更新')
-        setFormMode('closed')
-        setEditingId(null)
+        closeForm()
         return
       }
 
@@ -496,7 +547,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
         return
       }
       message.success('已加密保存 2FA')
-      setFormMode('closed')
+      closeForm()
       setPage(1)
     } finally {
       setSaving(false)
@@ -630,8 +681,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
             style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
             onClick={() => {
               if (formMode !== 'closed') {
-                setFormMode('closed')
-                setEditingId(null)
+                closeForm()
               } else {
                 openAddSingle()
               }
@@ -807,14 +857,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
           {editingId ? (
             <div className="cd-addr-editor-head">
               <strong>编辑 2FA</strong>
-              <button
-                type="button"
-                className="cd-addr-mini-btn"
-                onClick={() => {
-                  setFormMode('closed')
-                  setEditingId(null)
-                }}
-              >
+              <button type="button" className="cd-addr-mini-btn" onClick={closeForm}>
                 ← 返回列表
               </button>
             </div>
@@ -840,18 +883,58 @@ export default function TwoFaDrawer(): React.JSX.Element {
           {formMode === 'single' ? (
             <div className="cd-twofa-form-body">
               <div className="cd-twofa-field">
-                <label>{editingId ? '2FA 密钥（留空则保持原密钥不变）' : '2FA 密钥 *'}</label>
-                <Input
-                  size="small"
-                  value={rawInput}
-                  onChange={(e) => setRawInput(e.target.value)}
-                  placeholder={
-                    editingId
-                      ? '留空不变，或粘贴新 Base32 / otpauth://...'
-                      : '粘贴 Base32 密钥或 otpauth:// 链接'
-                  }
-                  style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
-                />
+                <div className="cd-twofa-field-head">
+                  <label>{editingId ? '2FA 密钥（可直接查看、复制或修改）' : '2FA 密钥 *'}</label>
+                  {editingId && loadedOtpauthUri && (
+                    <button
+                      type="button"
+                      className={`cd-twofa-copy-link-btn ${copiedId === '__edit_uri__' ? 'copied' : ''}`}
+                      title="复制标准 otpauth:// 链接，可直接导入任意验证器"
+                      onClick={() =>
+                        void handleCopyFormSecret(loadedOtpauthUri, '__edit_uri__', 'otpauth:// 链接')
+                      }
+                    >
+                      {copiedId === '__edit_uri__' ? '✓ 已复制链接' : '复制 otpauth://'}
+                    </button>
+                  )}
+                </div>
+                <div className="cd-twofa-secret-row">
+                  <Input
+                    size="small"
+                    value={rawInput}
+                    disabled={loadingSecret}
+                    onChange={(e) => {
+                      setSecretLoadError(null)
+                      setRawInput(e.target.value)
+                    }}
+                    placeholder={
+                      editingId
+                        ? loadingSecret
+                          ? '读取密钥中...'
+                          : '可直接修改或粘贴新 Base32 / otpauth://...'
+                        : '粘贴 Base32 密钥或 otpauth:// 链接'
+                    }
+                    style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+                  />
+                  {rawInput.trim() && (
+                    <button
+                      type="button"
+                      className={`cd-twofa-act-btn compact ${copiedId === '__edit_secret__' ? 'copied' : ''}`}
+                      style={{ height: 24, padding: '0 9px', flexShrink: 0, whiteSpace: 'nowrap' }}
+                      title="复制完整 2FA 密钥"
+                      onClick={() =>
+                        void handleCopyFormSecret(rawInput, '__edit_secret__', '2FA 密钥')
+                      }
+                    >
+                      {copiedId === '__edit_secret__' ? '✓ 已复制' : '复制密钥'}
+                    </button>
+                  )}
+                </div>
+                {secretLoadError && (
+                  <div className="cd-twofa-preview err">
+                    <span>{secretLoadError}</span>
+                  </div>
+                )}
                 {activePreview && (
                   <div className={`cd-twofa-preview ${activePreview.ok ? 'ok' : 'err'}`}>
                     {activePreview.ok ? (
@@ -907,10 +990,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                   type="button"
                   className="cd-btn"
                   style={{ height: 26 }}
-                  onClick={() => {
-                    setFormMode('closed')
-                    setEditingId(null)
-                  }}
+                  onClick={closeForm}
                 >
                   取消
                 </button>
@@ -1085,7 +1165,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                     <button
                       type="button"
                       className="cd-twofa-icon-btn"
-                      title="编辑备注或密钥"
+                      title="查看 / 复制密钥或编辑备注"
                       onClick={() => openEditItem(item)}
                     >
                       ✎

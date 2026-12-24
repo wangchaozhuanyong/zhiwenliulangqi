@@ -15,6 +15,7 @@ import {
   type FillTwoFaResult,
   type PreviewTwoFaPayload,
   type PreviewTwoFaResult,
+  type RevealTwoFaSecretResult,
   type TwoFaActionResult,
   type TwoFaAlgorithm,
   type TwoFaLiveItem,
@@ -464,6 +465,32 @@ export function createTwoFaModule(deps: {
     return { ok: true, items }
   }
 
+  async function revealSecret(id: string): Promise<RevealTwoFaSecretResult> {
+    if (!id) return { ok: false, error: '缺少 2FA 条目 ID' }
+    const db = await deps.storage.load()
+    const rec = (db.twoFaEntries ?? []).find((x) => x.id === id)
+    if (!rec) return { ok: false, error: '未找到对应的 2FA 条目' }
+    const plain = decryptSecret(rec.secretEnc)
+    if (!plain) {
+      return { ok: false, error: '原密钥解密失败（可能来自其他电脑的钥匙串加密），请重新粘贴覆盖' }
+    }
+    let otpauthUri: string | undefined
+    try {
+      const totp = new OTPAuth.TOTP({
+        issuer: rec.issuer,
+        label: rec.label,
+        algorithm: normalizeAlgorithm(rec.algorithm),
+        digits: normalizeDigits(rec.digits),
+        period: normalizePeriod(rec.period),
+        secret: OTPAuth.Secret.fromBase32(plain)
+      })
+      otpauthUri = totp.toString()
+    } catch {
+      otpauthUri = undefined
+    }
+    return { ok: true, secret: plain, otpauthUri }
+  }
+
   async function batchImport(payload: BatchImportTwoFaPayload): Promise<BatchImportTwoFaResult> {
     const rawText = (payload?.rawText ?? '').trim()
     if (!rawText) {
@@ -671,6 +698,10 @@ export function createTwoFaModule(deps: {
     ipcMain.handle(TWO_FA_CHANNELS.delete, (e, id: string) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return remove(id)
+    })
+    ipcMain.handle(TWO_FA_CHANNELS.revealSecret, (e, id: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return revealSecret(id)
     })
     ipcMain.handle(TWO_FA_CHANNELS.batchImport, (e, payload: BatchImportTwoFaPayload) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
