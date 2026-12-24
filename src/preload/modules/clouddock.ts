@@ -25,6 +25,7 @@ import {
   type BillingSnapshot,
   type BindProxyPayload,
   type BindProxyResult,
+  type CleanupOrphanPartitionsResult,
   type CloudDockBootstrapSnapshot,
   type CloudDockSettings,
   type CollectorConfig,
@@ -56,6 +57,7 @@ import {
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
+  type StorageDiagnosticsSnapshot,
   type SyncExternalCookiesResult,
   type TelegramConnectionOverride,
   type TelegramDeliveryLogEntry,
@@ -103,6 +105,8 @@ export interface CloudDockPreloadApi {
   settings: {
     get: () => Promise<CloudDockSettings>
     update: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
+    inspectPartitions: () => Promise<StorageDiagnosticsSnapshot>
+    cleanupOrphanPartitions: () => Promise<CleanupOrphanPartitionsResult>
     onChanged: (callback: (settings: CloudDockSettings) => void) => () => void
   }
   accounts: {
@@ -245,6 +249,9 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
     settings: {
       get: () => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.settingsGet),
       update: (patch) => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.settingsUpdate, patch),
+      inspectPartitions: () => ipcRenderer.invoke(CLOUDDOCK_CHANNELS.storageInspectPartitions),
+      cleanupOrphanPartitions: () =>
+        ipcRenderer.invoke(CLOUDDOCK_CHANNELS.storageCleanupOrphanPartitions),
       onChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, settings: CloudDockSettings): void => {
           callback(settings)

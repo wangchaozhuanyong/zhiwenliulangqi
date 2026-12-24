@@ -85,6 +85,7 @@ export async function registerCloudDockModules(deps: {
   const settings = createCloudDockSettingsModule({
     storage,
     getMainWindow: deps.getMainWindow,
+    getLiveSessionIds: () => lruRef?.getSnapshot().liveSessionIds ?? [],
     onLruMaxChanged: () => {
       void lruRef?.enforceLimit()
     },

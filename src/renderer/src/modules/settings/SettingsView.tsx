@@ -1,10 +1,23 @@
 // 系统与防关联设置模块：支持自定义软件名称、LRU 保活数、默认代理上限与 Phase 3 占位配置
-import { useEffect, useState } from 'react'
-import { App as AntdApp, Input, InputNumber, Slider, Switch } from 'antd'
+import { useCallback, useEffect, useState } from 'react'
+import { App as AntdApp, Input, InputNumber, Popconfirm, Slider, Switch } from 'antd'
+import type { StorageDiagnosticsSnapshot } from '../../../../shared/modules'
 import { useAppearanceStore } from '../../stores/appearance'
 import { useCloudDockStore } from '../store'
 import PageHeaderInfoButton from '../components/PageHeaderInfoButton'
 import TelegramSettingsCard from './TelegramSettingsCard'
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`
+}
 
 export default function SettingsView(): React.JSX.Element {
   const { message } = AntdApp.useApp()
@@ -17,6 +30,66 @@ export default function SettingsView(): React.JSX.Element {
   const [appNameDraft, setAppNameDraft] = useState(settings.appName)
   const [kernelPathDraft, setKernelPathDraft] = useState(settings.externalKernelPath)
   const [kernelStatusText, setKernelStatusText] = useState<string>('')
+  const [storageDiag, setStorageDiag] = useState<StorageDiagnosticsSnapshot | null>(null)
+  const [storageScanning, setStorageScanning] = useState(false)
+  const [storageCleaning, setStorageCleaning] = useState(false)
+
+  const refreshStorageDiag = useCallback(async (silent = true): Promise<void> => {
+    setStorageScanning(true)
+    try {
+      const snap = await window.api.cloudDock.settings.inspectPartitions()
+      setStorageDiag(snap)
+      if (!silent) {
+        message.success(
+          snap.orphanPartitions.length > 0
+            ? `扫描完成：发现 ${snap.orphanPartitions.length} 个历史残留分区（共 ${formatBytes(snap.orphanTotalBytes)}）`
+            : '扫描完成：当前无历史残留分区'
+        )
+      }
+    } catch (err) {
+      if (!silent) {
+        message.error(`扫描分区失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+    } finally {
+      setStorageScanning(false)
+    }
+  }, [message])
+
+  const handleCleanupOrphans = async (): Promise<void> => {
+    setStorageCleaning(true)
+    try {
+      const res = await window.api.cloudDock.settings.cleanupOrphanPartitions()
+      setStorageDiag(res.snapshot)
+      if (res.removedCount > 0) {
+        message.success(
+          `已清理 ${res.removedCount} 个历史残留分区，释放空间 ${formatBytes(res.freedBytes)}${
+            res.failedDirNames.length > 0 ? `（${res.failedDirNames.length} 个清理失败，可稍后重试）` : ''
+          }`
+        )
+      } else if (res.failedDirNames.length > 0) {
+        message.warning(`部分残留分区正被占用无法删除：${res.failedDirNames.join(', ')}`)
+      } else {
+        message.info('当前没有需要清理的历史残留分区')
+      }
+    } catch (err) {
+      message.error(`清理残留分区失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setStorageCleaning(false)
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false
+    void window.api.cloudDock.settings
+      .inspectPartitions()
+      .then((snap) => {
+        if (!cancelled) setStorageDiag(snap)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const settingsSyncKey = `${settings.appName}\0${settings.externalKernelPath}`
   const [prevSettingsKey, setPrevSettingsKey] = useState(settingsSyncKey)
@@ -309,6 +382,119 @@ export default function SettingsView(): React.JSX.Element {
             )}
           </div>
         </div>
+      </div>
+
+      {/* 磁盘空间与历史残留分区清理 */}
+      <div className="cd-card" style={{ marginBottom: 14 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            marginBottom: 10
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontWeight: 700 }}>磁盘空间与历史残留分区清理</span>
+            {storageDiag ? (
+              storageDiag.orphanPartitions.length > 0 ? (
+                <span className="cd-badge cd-badge-amber cd-num">
+                  发现 {storageDiag.orphanPartitions.length} 个残留 · 可释放{' '}
+                  {formatBytes(storageDiag.orphanTotalBytes)}
+                </span>
+              ) : (
+                <span className="cd-badge cd-badge-green">磁盘整洁 · 0 残留</span>
+              )
+            ) : (
+              <span className="cd-badge">扫描中…</span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="cd-btn"
+              disabled={storageScanning || storageCleaning}
+              onClick={() => void refreshStorageDiag(false)}
+            >
+              {storageScanning ? '扫描中…' : '重新扫描'}
+            </button>
+            <Popconfirm
+              title="确认清理历史残留分区？"
+              description={
+                storageDiag
+                  ? `将仅删除 ${storageDiag.orphanPartitions.length} 个不属于任何现存窗口的历史分区目录（约释放 ${formatBytes(storageDiag.orphanTotalBytes)}），不会触碰任何正在使用的账号登录态与数据。`
+                  : '仅删除不属于任何现存窗口的历史分区目录。'
+              }
+              okText="立即清理"
+              cancelText="取消"
+              disabled={
+                storageCleaning ||
+                storageScanning ||
+                !storageDiag ||
+                storageDiag.orphanPartitions.length === 0
+              }
+              onConfirm={() => void handleCleanupOrphans()}
+            >
+              <button
+                type="button"
+                className="cd-btn cd-btn-primary"
+                disabled={
+                  storageCleaning ||
+                  storageScanning ||
+                  !storageDiag ||
+                  storageDiag.orphanPartitions.length === 0
+                }
+              >
+                {storageCleaning
+                  ? '清理中…'
+                  : storageDiag && storageDiag.orphanPartitions.length > 0
+                    ? `一键清理残留（${storageDiag.orphanPartitions.length}）`
+                    : '一键清理残留分区'}
+              </button>
+            </Popconfirm>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.6 }}>
+          {storageDiag ? (
+            <>
+              现存账号窗口 <b className="cd-num">{storageDiag.activeSessionCount}</b> 个（已落盘活跃分区{' '}
+              <b className="cd-num">{storageDiag.activePartitionCount}</b> 个，占用{' '}
+              <b className="cd-num">{formatBytes(storageDiag.activePartitionBytes)}</b>）；历史删除或异常退出残留的孤儿分区{' '}
+              <b className="cd-num">{storageDiag.orphanPartitions.length}</b> 个（占用{' '}
+              <b className="cd-num">{formatBytes(storageDiag.orphanTotalBytes)}</b>）。
+            </>
+          ) : (
+            '正在统计本机 Partitions 目录磁盘占用与孤儿残留情况…'
+          )}
+        </div>
+
+        {storageDiag && storageDiag.orphanPartitions.length > 0 && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: '1px solid var(--cd-border)',
+              background: 'var(--cd-bg-subtle)',
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 6
+            }}
+          >
+            {storageDiag.orphanPartitions.map((item) => (
+              <span
+                key={item.dirName}
+                className="cd-badge cd-num"
+                style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11 }}
+              >
+                {item.dirName} · {formatBytes(item.sizeBytes)}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Telegram 自动通知与群告警（采集汇总 + 谷歌云/AI Studio 独立欠费预警） */}

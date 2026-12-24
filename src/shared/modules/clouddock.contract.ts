@@ -201,6 +201,28 @@ export interface UpdateAccountMetaPayload {
   accountStatus?: AccountHealthStatus
 }
 
+export interface OrphanPartitionItem {
+  dirName: string
+  sizeBytes: number
+  mtimeMs: number
+}
+
+export interface StorageDiagnosticsSnapshot {
+  activeSessionCount: number
+  activePartitionCount: number
+  activePartitionBytes: number
+  orphanPartitions: OrphanPartitionItem[]
+  orphanTotalBytes: number
+  scannedAt: number
+}
+
+export interface CleanupOrphanPartitionsResult {
+  removedCount: number
+  freedBytes: number
+  failedDirNames: string[]
+  snapshot: StorageDiagnosticsSnapshot
+}
+
 export interface CloudDockBootstrapSnapshot {
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
@@ -240,5 +262,8 @@ export const CLOUDDOCK_CHANNELS = {
   translateActiveToggle: 'clouddock:translate:active-toggle',
   showQuickLinksMenu: 'clouddock:quick-links:show-menu',
   windowFullscreenGet: 'clouddock:window:fullscreen-get',
-  windowFullscreenChanged: 'clouddock:window:fullscreen-changed'
+  windowFullscreenChanged: 'clouddock:window:fullscreen-changed',
+  // Storage / Orphan Partition Cleanup
+  storageInspectPartitions: 'clouddock:storage:inspect-partitions',
+  storageCleanupOrphanPartitions: 'clouddock:storage:cleanup-orphan-partitions'
 } as const

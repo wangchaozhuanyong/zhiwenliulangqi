@@ -1,22 +1,59 @@
 // 模块 1：系统设置与自定义软件名称服务
 import { app, BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions } from 'electron'
+import { lstat, readdir, rm } from 'node:fs/promises'
+import { join, resolve, sep } from 'node:path'
 import {
   CLOUDDOCK_CHANNELS,
+  type CleanupOrphanPartitionsResult,
   type CloudDockSettings,
-  type QuickLinkItem
+  type OrphanPartitionItem,
+  type QuickLinkItem,
+  type StorageDiagnosticsSnapshot
 } from '../../../shared/modules'
+import { loadSnapshot } from '../../store'
 import { assertMainWindowSender } from '../ipc-guard'
 import { normalizeQuickLinks, type CloudDockStorage } from '../storage'
+
+const ORPHAN_PARTITION_DIR_RE = /^sess-[a-zA-Z0-9_-]{3,80}$/
+
+async function measureDirBytes(rootDir: string, maxDepth = 16): Promise<number> {
+  if (maxDepth <= 0) return 0
+  let total = 0
+  let entries
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    const fullPath = join(rootDir, entry.name)
+    if (entry.isDirectory()) {
+      total += await measureDirBytes(fullPath, maxDepth - 1)
+    } else if (entry.isFile()) {
+      try {
+        const st = await lstat(fullPath)
+        total += st.size
+      } catch {
+        // ignore transient cache files disappearing during scan
+      }
+    }
+  }
+  return total
+}
 
 export interface CloudDockSettingsModule {
   get(): Promise<CloudDockSettings>
   update(patch: Partial<CloudDockSettings>): Promise<CloudDockSettings>
+  inspectPartitions(): Promise<StorageDiagnosticsSnapshot>
+  cleanupOrphanPartitions(): Promise<CleanupOrphanPartitionsResult>
   registerIpc(): void
 }
 
 export function createCloudDockSettingsModule(deps: {
   storage: CloudDockStorage
   getMainWindow: () => BrowserWindow | null
+  getLiveSessionIds?: () => string[]
   onLruMaxChanged?: (nextMax: number) => void
   onKillSwitchChanged?: (enabled: boolean) => Promise<void> | void
   onAntiLeakChanged?: () => void
@@ -113,6 +150,127 @@ export function createCloudDockSettingsModule(deps: {
     return updated
   }
 
+  async function inspectPartitions(): Promise<StorageDiagnosticsSnapshot> {
+    // 严格以权威 sessions.json + 内存活跃会话为唯一保留集合；读取失败时直接抛错绝不误判孤儿
+    const snap = await loadSnapshot()
+    const sessions = Array.isArray(snap.sessions) ? snap.sessions : []
+    const activeDirNames = new Set<string>(sessions.map((s) => `sess-${s.id}`))
+    for (const liveId of deps.getLiveSessionIds?.() ?? []) {
+      if (liveId) activeDirNames.add(`sess-${liveId}`)
+    }
+
+    const partitionsRoot = join(app.getPath('userData'), 'Partitions')
+    let entries
+    try {
+      entries = await readdir(partitionsRoot, { withFileTypes: true })
+    } catch {
+      return {
+        activeSessionCount: sessions.length,
+        activePartitionCount: 0,
+        activePartitionBytes: 0,
+        orphanPartitions: [],
+        orphanTotalBytes: 0,
+        scannedAt: Date.now()
+      }
+    }
+
+    let activePartitionCount = 0
+    let activePartitionBytes = 0
+    const orphanPartitions: OrphanPartitionItem[] = []
+    let orphanTotalBytes = 0
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+      if (!ORPHAN_PARTITION_DIR_RE.test(entry.name)) continue
+      const fullPath = join(partitionsRoot, entry.name)
+      const sizeBytes = await measureDirBytes(fullPath)
+      if (activeDirNames.has(entry.name)) {
+        activePartitionCount += 1
+        activePartitionBytes += sizeBytes
+      } else {
+        let mtimeMs = 0
+        try {
+          mtimeMs = (await lstat(fullPath)).mtimeMs
+        } catch {
+          mtimeMs = 0
+        }
+        orphanPartitions.push({
+          dirName: entry.name,
+          sizeBytes,
+          mtimeMs
+        })
+        orphanTotalBytes += sizeBytes
+      }
+    }
+
+    orphanPartitions.sort((a, b) => b.sizeBytes - a.sizeBytes)
+
+    return {
+      activeSessionCount: sessions.length,
+      activePartitionCount,
+      activePartitionBytes,
+      orphanPartitions,
+      orphanTotalBytes,
+      scannedAt: Date.now()
+    }
+  }
+
+  let cleanupInFlight = false
+
+  async function cleanupOrphanPartitions(): Promise<CleanupOrphanPartitionsResult> {
+    if (cleanupInFlight) {
+      const current = await inspectPartitions()
+      return {
+        removedCount: 0,
+        freedBytes: 0,
+        failedDirNames: [],
+        snapshot: current
+      }
+    }
+    cleanupInFlight = true
+    try {
+      // 删除前实时重扫权威会话集，不信任任何渲染层入参路径
+      const before = await inspectPartitions()
+      const partitionsRootResolved = resolve(join(app.getPath('userData'), 'Partitions'))
+      const snapFresh = await loadSnapshot()
+      const freshActive = new Set<string>(snapFresh.sessions.map((s) => `sess-${s.id}`))
+      for (const liveId of deps.getLiveSessionIds?.() ?? []) {
+        if (liveId) freshActive.add(`sess-${liveId}`)
+      }
+
+      let removedCount = 0
+      let freedBytes = 0
+      const failedDirNames: string[] = []
+
+      for (const item of before.orphanPartitions) {
+        if (!ORPHAN_PARTITION_DIR_RE.test(item.dirName)) continue
+        if (freshActive.has(item.dirName)) continue
+        const target = resolve(join(partitionsRootResolved, item.dirName))
+        if (!target.startsWith(`${partitionsRootResolved}${sep}`)) continue
+        try {
+          const st = await lstat(target)
+          if (st.isSymbolicLink() || !st.isDirectory()) continue
+          await rm(target, { recursive: true, force: true, maxRetries: 2, retryDelay: 150 })
+          removedCount += 1
+          freedBytes += item.sizeBytes
+        } catch (error) {
+          console.warn(`[clouddock:settings] 清理孤儿分区 ${item.dirName} 失败:`, error)
+          failedDirNames.push(item.dirName)
+        }
+      }
+
+      const after = await inspectPartitions()
+      return {
+        removedCount,
+        freedBytes,
+        failedDirNames,
+        snapshot: after
+      }
+    } finally {
+      cleanupInFlight = false
+    }
+  }
+
   function registerIpc(): void {
     ipcMain.handle(CLOUDDOCK_CHANNELS.settingsGet, (event) => {
       assertMainWindowSender(event.sender, deps.getMainWindow)
@@ -122,6 +280,14 @@ export function createCloudDockSettingsModule(deps: {
       assertMainWindowSender(event.sender, deps.getMainWindow)
       if (!patch || typeof patch !== 'object') return get()
       return update(patch)
+    })
+    ipcMain.handle(CLOUDDOCK_CHANNELS.storageInspectPartitions, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return inspectPartitions()
+    })
+    ipcMain.handle(CLOUDDOCK_CHANNELS.storageCleanupOrphanPartitions, (event) => {
+      assertMainWindowSender(event.sender, deps.getMainWindow)
+      return cleanupOrphanPartitions()
     })
     ipcMain.handle(CLOUDDOCK_CHANNELS.windowFullscreenGet, (event) => {
       assertMainWindowSender(event.sender, deps.getMainWindow)
@@ -212,5 +378,5 @@ export function createCloudDockSettingsModule(deps: {
     )
   }
 
-  return { get, update, registerIpc }
+  return { get, update, inspectPartitions, cleanupOrphanPartitions, registerIpc }
 }
