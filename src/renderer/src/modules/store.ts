@@ -97,6 +97,8 @@ interface CloudDockState {
   sidebarDensity: 'card' | 'compact'
   /** 全局 ⌘K / Ctrl+K 极速搜号跳转弹窗状态 */
   quickJumpOpen: boolean
+  /** 顶部历史凭证交付栏（服务账号 JSON / Vertex API Key）展开状态（默认收起释放右侧浏览空间） */
+  vtCredBarOpen: boolean
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
   proxies: ProxyPoolItem[]
@@ -128,6 +130,8 @@ interface CloudDockState {
   setSidebarDensity: (density: 'card' | 'compact') => void
   setQuickJumpOpen: (open: boolean) => void
   toggleQuickJump: () => void
+  setVtCredBarOpen: (open: boolean) => void
+  toggleVtCredBarOpen: () => void
   updateSettings: (patch: Partial<CloudDockSettings>) => Promise<CloudDockSettings>
   updateAccountMeta: (payload: UpdateAccountMetaPayload) => Promise<AccountMeta>
   togglePin: (sessionId: string) => Promise<AccountMeta>
@@ -239,6 +243,14 @@ function readInitialSidebarDensity(): 'card' | 'compact' {
   }
 }
 
+function readInitialVtCredBarOpen(): boolean {
+  try {
+    return window.localStorage.getItem('cd-vt-cred-bar-open') === '1'
+  } catch {
+    return false
+  }
+}
+
 export const useCloudDockStore = create<CloudDockState>((set) => ({
   initialized: false,
   activeView: 'workbench',
@@ -250,6 +262,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   sidebarExpanded: false,
   sidebarDensity: readInitialSidebarDensity(),
   quickJumpOpen: false,
+  vtCredBarOpen: readInitialVtCredBarOpen(),
   settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
   accountMeta: {},
   proxies: [],
@@ -466,6 +479,26 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   setQuickJumpOpen: (open) => set({ quickJumpOpen: open }),
 
   toggleQuickJump: () => set((state) => ({ quickJumpOpen: !state.quickJumpOpen })),
+
+  setVtCredBarOpen: (open) => {
+    try {
+      window.localStorage.setItem('cd-vt-cred-bar-open', open ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+    set({ vtCredBarOpen: open })
+  },
+
+  toggleVtCredBarOpen: () =>
+    set((state) => {
+      const next = !state.vtCredBarOpen
+      try {
+        window.localStorage.setItem('cd-vt-cred-bar-open', next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return { vtCredBarOpen: next }
+    }),
 
   updateSettings: async (patch) => {
     const next = await window.api.cloudDock.settings.update(patch)

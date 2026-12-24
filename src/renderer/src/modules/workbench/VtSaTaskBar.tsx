@@ -45,6 +45,8 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const openVtSaKeysConsole = useCloudDockStore((s) => s.openVtSaKeysConsole)
   const testVtSaCall = useCloudDockStore((s) => s.testVtSaCall)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
+  const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
+  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
 
   const [busyAction, setBusyAction] = useState(false)
   const [testTarget, setTestTarget] = useState<VtSaCredentialRecord | null>(null)
@@ -110,13 +112,26 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const savedRecordsForActive =
     !vtSaState && activeSession ? (vtSaRecords[activeSession.id] ?? []) : []
 
-  if (!vtSaState && savedRecordsForActive.length === 0) {
-    return null
+  if (!vtSaState && (savedRecordsForActive.length === 0 || !vtCredBarOpen)) {
+    if (!testTarget) return null
+    return (
+      <CallTestModal
+        target={testTarget}
+        region={regionInput}
+        model={modelInput}
+        running={runningTest}
+        onRegionChange={setRegionInput}
+        onModelChange={setModelInput}
+        onRun={() => void executeCallTest()}
+        onCancel={closeCallTestModal}
+      />
+    )
   }
 
-  // 场景 A：当前无在途任务，但该账号已有已校验交付的服务账号 JSON（支持同号多项目展示 1~N 份 JSON）
+  // 场景 A：当前无在途任务，但该账号已有已校验交付的服务账号 JSON（支持一键收起释放右侧浏览高度）
   if (!vtSaState && savedRecordsForActive.length > 0) {
     const visibleList = expandedList ? savedRecordsForActive : savedRecordsForActive.slice(0, 3)
+    const verifiedCount = savedRecordsForActive.filter((r) => r.deliveryStatus === 'verified_call').length
     return (
       <>
         <div
@@ -131,6 +146,53 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
             flexShrink: 0
           }}
         >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              paddingBottom: 2
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--cd-text-sec)' }}>
+              <strong style={{ color: 'var(--cd-text)' }}>
+                📦 本号已交付服务账号 JSON（{savedRecordsForActive.length} 份）
+              </strong>
+              {verifiedCount > 0 && (
+                <span
+                  className="cd-mini-tag"
+                  style={{ background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }}
+                >
+                  {verifiedCount} 份已测通
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {savedRecordsForActive.length > 3 && (
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 21, fontSize: 10.5, padding: '0 8px' }}
+                  onClick={() => setExpandedList((v) => !v)}
+                >
+                  {expandedList
+                    ? '仅看前 3 份'
+                    : `展开全部 ${savedRecordsForActive.length} 份`}
+                </button>
+              )}
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 21, fontSize: 11, padding: '0 8px' }}
+                title="收起本栏释放右侧浏览器高度（可随时点顶栏「本号凭证」或左侧 JSON 徽标重新展开）"
+                onClick={() => setVtCredBarOpen(false)}
+              >
+                ▴ 收起
+              </button>
+            </div>
+          </div>
+
           {visibleList.map((rec) => {
             const verified = rec.deliveryStatus === 'verified_call'
             return (
@@ -232,21 +294,6 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
               </div>
             )
           })}
-
-          {savedRecordsForActive.length > 3 && (
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 20, fontSize: 10.5, padding: '0 8px' }}
-                onClick={() => setExpandedList((v) => !v)}
-              >
-                {expandedList
-                  ? '收起部分记录'
-                  : `展开全部 ${savedRecordsForActive.length} 份已交付服务账号 JSON`}
-              </button>
-            </div>
-          )}
         </div>
 
         <CallTestModal
@@ -494,7 +541,10 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                 type="button"
                 className="cd-btn"
                 style={{ height: 24, fontSize: 11, padding: '0 9px' }}
-                onClick={() => void dismissVtSa()}
+                onClick={() => {
+                  setVtCredBarOpen(false)
+                  void dismissVtSa()
+                }}
               >
                 {t('vtSa.actions.close')}
               </button>

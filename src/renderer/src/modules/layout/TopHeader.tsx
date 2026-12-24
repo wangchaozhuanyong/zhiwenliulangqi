@@ -4,13 +4,22 @@ import { computeProxyPoolStats } from '../../../../shared/modules'
 import brandLogoUrl from '../../../../../resources/logo-transparent-256.png'
 import { useAppearanceStore } from '../../stores/appearance'
 import { windowTrafficControls } from '../../stores/browser'
+import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 
 export default function TopHeader(): React.JSX.Element {
   const { message } = AntdApp.useApp()
+  const activeId = useSessionsStore((s) => s.activeId)
+  const activeView = useCloudDockStore((s) => s.activeView)
   const settings = useCloudDockStore((s) => s.settings)
   const lru = useCloudDockStore((s) => s.lru)
   const proxies = useCloudDockStore((s) => s.proxies)
+  const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
+  const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
+  const vtApiState = useCloudDockStore((s) => s.vtApiState)
+  const vtSaState = useCloudDockStore((s) => s.vtSaState)
+  const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
+  const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
   const sleepInactive = useCloudDockStore((s) => s.sleepInactive)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
@@ -61,6 +70,17 @@ export default function TopHeader(): React.JSX.Element {
     void setMode(resolvedTheme === 'dark' ? 'light' : 'dark')
   }
 
+  const activeVtApiRec = activeId && !vtApiState ? (vtApiRecords[activeId] ?? null) : null
+  const activeVtSaList = activeId && !vtSaState ? (vtSaRecords[activeId] ?? []) : []
+  const hasSavedCredsForActive =
+    activeView === 'workbench' && (Boolean(activeVtApiRec) || activeVtSaList.length > 0)
+  const credPillLabel =
+    activeVtApiRec && activeVtSaList.length > 0
+      ? `凭证 Key+JSON×${activeVtSaList.length}`
+      : activeVtSaList.length > 0
+        ? `JSON×${activeVtSaList.length}`
+        : 'VT Key'
+
   return (
     <header className="cd-header">
       <div className="cd-header-left">
@@ -77,6 +97,31 @@ export default function TopHeader(): React.JSX.Element {
       </div>
 
       <div className="cd-header-right">
+        {hasSavedCredsForActive && (
+          <button
+            type="button"
+            className="cd-pill-btn cd-num"
+            style={
+              vtCredBarOpen
+                ? {
+                    borderColor: 'var(--cd-purple)',
+                    color: 'var(--cd-purple)',
+                    background: 'var(--cd-purple-soft)'
+                  }
+                : undefined
+            }
+            onClick={toggleVtCredBarOpen}
+            title={
+              vtCredBarOpen
+                ? '点击收起顶部已交付凭证栏，释放右侧浏览器空间'
+                : '点击展开查看当前账号已交付的 JSON / Vertex API Key（定位文件、单次测通）'
+            }
+          >
+            <span>📦 {credPillLabel}</span>
+            <span>{vtCredBarOpen ? '▴' : '▾'}</span>
+          </button>
+        )}
+
         <button
           type="button"
           className="cd-pill-btn"

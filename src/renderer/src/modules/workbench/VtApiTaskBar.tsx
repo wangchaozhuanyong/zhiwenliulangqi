@@ -43,6 +43,8 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
   const openVtApiKeyDetails = useCloudDockStore((s) => s.openVtApiKeyDetails)
   const recordVtApiManualTest = useCloudDockStore((s) => s.recordVtApiManualTest)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
+  const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
+  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
 
   const [busyAction, setBusyAction] = useState(false)
   const [testTarget, setTestTarget] = useState<VtApiCredentialRecord | null>(null)
@@ -95,8 +97,24 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
     }
   }
 
-  if (!vtApiState && !savedRecordForActive) {
-    return null
+  if (!vtApiState && (!savedRecordForActive || !vtCredBarOpen)) {
+    if (!testTarget) return null
+    return (
+      <ManualTestModal
+        target={testTarget}
+        model={modelInput}
+        region={regionInput}
+        passed={passedInput}
+        note={noteInput}
+        saving={savingTest}
+        onModelChange={setModelInput}
+        onRegionChange={setRegionInput}
+        onPassedChange={setPassedInput}
+        onNoteChange={setNoteInput}
+        onOk={() => void saveManualTest()}
+        onCancel={closeManualTestModal}
+      />
+    )
   }
 
   // 场景 A：无进行中任务，但当前选中账号有已持久化的历史交付记录 → 展示紧凑 1 行交付快捷条
@@ -190,6 +208,15 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
               onClick={() => openManualTestModal(savedRecordForActive)}
             >
               🧪 {t('vtApi.actions.recordManualTest')}
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+              title="收起本栏释放右侧浏览器高度（可随时点顶栏「本号凭证」或左侧 VT 徽标重新展开）"
+              onClick={() => setVtCredBarOpen(false)}
+            >
+              ▴ 收起
             </button>
           </div>
         </div>
@@ -426,7 +453,10 @@ export default function VtApiTaskBar(): React.JSX.Element | null {
                 type="button"
                 className="cd-btn"
                 style={{ height: 24, fontSize: 11, padding: '0 8px' }}
-                onClick={() => void dismissVtApi()}
+                onClick={() => {
+                  setVtCredBarOpen(false)
+                  void dismissVtApi()
+                }}
               >
                 {t('vtApi.actions.close')}
               </button>

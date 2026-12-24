@@ -101,6 +101,8 @@ export default function WorkbenchSidebar({
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
   const startVtSa = useCloudDockStore((s) => s.startVtSa)
   const startVtSaAutoBatch = useCloudDockStore((s) => s.startVtSaAutoBatch)
+  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
+  const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
 
   const proxyById = useMemo(() => new Map(proxies.map((p) => [p.id, p])), [proxies])
 
@@ -1291,14 +1293,24 @@ export default function WorkbenchSidebar({
                       return (
                         <span
                           className="cd-mini-tag"
-                          style={
-                            verified
+                          style={{
+                            cursor: 'pointer',
+                            ...(verified
                               ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
                               : syncing
                                 ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
-                                : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }
-                          }
-                          title={`项目 ${vtRec.projectId} · ${vtRec.displayName}`}
+                                : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' })
+                          }}
+                          title={`项目 ${vtRec.projectId} · ${vtRec.displayName}\n点击展开/收起顶部凭证交付栏`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (s.id === activeId) {
+                              toggleVtCredBarOpen()
+                            } else {
+                              void selectSession(s.id)
+                              setVtCredBarOpen(true)
+                            }
+                          }}
                         >
                           {verified ? 'VT已测通' : syncing ? 'VT同步中' : 'VT已创建'}
                         </span>
@@ -1359,12 +1371,22 @@ export default function WorkbenchSidebar({
                       return (
                         <span
                           className="cd-mini-tag"
-                          style={
-                            verifiedCount > 0
+                          style={{
+                            cursor: 'pointer',
+                            ...(verifiedCount > 0
                               ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                              : { background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' }
-                          }
-                          title={saList.map((r) => `${r.projectId}: ${r.fileName}`).join('\n')}
+                              : { background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' })
+                          }}
+                          title={`${saList.map((r) => `${r.projectId}: ${r.fileName}`).join('\n')}\n点击展开/收起顶部 JSON 交付栏`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (s.id === activeId) {
+                              toggleVtCredBarOpen()
+                            } else {
+                              void selectSession(s.id)
+                              setVtCredBarOpen(true)
+                            }
+                          }}
                         >
                           {saList.length > 1 ? `JSON×${saList.length}` : verifiedCount > 0 ? 'JSON已测通' : 'JSON已下载'}
                         </span>
