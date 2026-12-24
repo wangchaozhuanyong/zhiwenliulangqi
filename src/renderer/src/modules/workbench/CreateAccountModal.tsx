@@ -1,13 +1,13 @@
 // 新建谷歌账号窗口配置弹窗：一次性预设窗口名称、关联邮箱、所属分组（支持当场新建分组）、备注、偏好国家与代理 IP/直连免熔断策略
 import { useMemo, useState } from 'react'
-import { App as AntdApp, Checkbox, Input, Modal } from 'antd'
+import { App as AntdApp, Checkbox, Input, Modal, Select } from 'antd'
 import {
   WORKSPACE_NAME_MAX,
   WORKSPACE_VIEW_ALL,
   WORKSPACE_VIEW_UNGROUPED,
   type StoredWorkspace
 } from '../../../../shared/sessions'
-import type { ProxyPoolItem } from '../../../../shared/modules'
+import { MAJOR_COUNTRIES, type ProxyPoolItem } from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
 import { useSessionsStore } from '../../stores/sessions'
 
@@ -15,19 +15,11 @@ type ProxySetupMode = 'auto' | 'manual' | 'direct_bypass' | 'unbound'
 
 const CREATE_NEW_GROUP_SENTINEL = '__create_new_group__'
 
-const COUNTRY_OPTIONS: Array<{ code: string; label: string }> = [
-  { code: 'US', label: 'US · 美国' },
-  { code: 'JP', label: 'JP · 日本' },
-  { code: 'SG', label: 'SG · 新加坡' },
-  { code: 'MY', label: 'MY · 马来西亚' },
-  { code: 'IN', label: 'IN · 印度' },
-  { code: 'AU', label: 'AU · 澳大利亚' },
-  { code: 'GB', label: 'GB · 英国' },
-  { code: 'CA', label: 'CA · 加拿大' },
-  { code: 'DE', label: 'DE · 德国' },
-  { code: 'HK', label: 'HK · 香港' },
-  { code: 'TW', label: 'TW · 台湾' }
-]
+const COUNTRY_OPTIONS = MAJOR_COUNTRIES.map((c) => ({
+  value: c.code,
+  label: `${c.flag} ${c.zh} (${c.code})`,
+  searchText: `${c.code} ${c.zh} ${c.en} ${c.pinyin}`.toLowerCase()
+}))
 
 const KIND_LABELS: Record<ProxyPoolItem['type'], string> = {
   static_residential: '静态住宅',
@@ -282,18 +274,17 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
 
           <label className="cd-create-field">
             <span className="cd-create-label">偏好国家 / 地区</span>
-            <select
-              className="cd-select"
-              style={{ height: 32, width: '100%' }}
+            <Select
+              showSearch
+              style={{ width: '100%' }}
               value={preferredCountry}
-              onChange={(e) => setPreferredCountry(e.target.value)}
-            >
-              {COUNTRY_OPTIONS.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
+              onChange={setPreferredCountry}
+              placeholder="搜中文 / 拼音 / 代码"
+              options={COUNTRY_OPTIONS}
+              filterOption={(input, opt) =>
+                (opt?.searchText ?? '').includes(input.trim().toLowerCase())
+              }
+            />
           </label>
         </div>
 

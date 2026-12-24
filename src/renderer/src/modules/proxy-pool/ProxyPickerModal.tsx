@@ -2,7 +2,7 @@
 // 以及按单窗口一键切换「仅此窗口直连（免熔断）」与「🛡️ 恢复本窗口硬熔断」。
 import { useMemo, useState } from 'react'
 import { App as AntdApp, Checkbox, Input, Modal, Select } from 'antd'
-import type { ProxyKind } from '../../../../shared/modules'
+import { formatCountryDisplay, type ProxyKind } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 
@@ -10,31 +10,6 @@ const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   static_residential: { label: '静态住宅', cls: 'cd-badge-blue' },
   dynamic_residential: { label: '动态住宅', cls: 'cd-badge-ais' },
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
-}
-
-const COUNTRY_NAME_MAP: Record<string, string> = {
-  US: '美国',
-  JP: '日本',
-  SG: '新加坡',
-  HK: '香港',
-  TW: '台湾',
-  GB: '英国',
-  UK: '英国',
-  DE: '德国',
-  FR: '法国',
-  CA: '加拿大',
-  AU: '澳大利亚',
-  MY: '马来西亚',
-  KR: '韩国',
-  NL: '荷兰',
-  IN: '印度',
-  MX: '墨西哥',
-  BR: '巴西',
-  PH: '菲律宾',
-  TH: '泰国',
-  VN: '越南',
-  ID: '印尼',
-  TR: '土耳其'
 }
 
 const UNSET_COUNTRY_KEY = '__UNSET__'
@@ -46,8 +21,7 @@ function normalizeProxyCountry(raw: string | undefined): string {
 
 function formatProxyCountryLabel(code: string): string {
   if (code === UNSET_COUNTRY_KEY) return '未标国家'
-  const zh = COUNTRY_NAME_MAP[code]
-  return zh ? `${code} ${zh}` : code
+  return formatCountryDisplay(code)
 }
 
 export default function ProxyPickerModal(): React.JSX.Element {

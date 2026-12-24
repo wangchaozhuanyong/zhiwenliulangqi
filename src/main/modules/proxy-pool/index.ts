@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto'
 import {
   CLOUDDOCK_CHANNELS,
   PROXY_POOL_CHANNELS,
+  getDefaultTimezoneForCountry,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
   type BatchImportProxiesPayload,
@@ -368,14 +369,7 @@ export function createProxyPoolModule(deps: {
         counter += 1
 
         const itemCountry = parsed.country || fallbackCountry
-        const defaultTz =
-          itemCountry === 'JP'
-            ? 'Asia/Tokyo'
-            : itemCountry === 'SG'
-              ? 'Asia/Singapore'
-              : itemCountry === 'UK' || itemCountry === 'GB'
-                ? 'Europe/London'
-                : 'America/Los_Angeles'
+        const defaultTz = getDefaultTimezoneForCountry(itemCountry)
 
         const autoName = parsed.sessionTag
           ? `${itemCountry}-${typeLabel} · S${parsed.sessionTag}`
@@ -454,7 +448,9 @@ export function createProxyPoolModule(deps: {
         target.hasPassword = payload.password.length > 0
       }
       if (typeof payload.country === 'string' && payload.country.trim()) {
-        target.country = payload.country.trim().toUpperCase().slice(0, 12)
+        const nextCountry = payload.country.trim().toUpperCase().slice(0, 12)
+        target.country = nextCountry
+        target.timezone = getDefaultTimezoneForCountry(nextCountry)
       }
       if (typeof payload.region === 'string') target.region = payload.region.trim().slice(0, 60)
       if (typeof payload.maxBindings === 'number' && Number.isFinite(payload.maxBindings)) {

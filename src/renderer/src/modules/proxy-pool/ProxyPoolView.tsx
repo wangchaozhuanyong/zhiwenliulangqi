@@ -1,7 +1,13 @@
 // Phase 2 智能代理池中心：支持千条级代理池流畅分页管理 + 单 IP 限绑 1~1000 + 文件/文本/API 批量导入 + 10 并发测活（可中途停止）+ 清理离线
 import { useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Checkbox, Input, InputNumber, Modal, Popconfirm, Select } from 'antd'
-import { computeProxyPoolStats, type ProxyKind, type ProxyPoolProtocol } from '../../../../shared/modules'
+import {
+  MAJOR_COUNTRIES,
+  computeProxyPoolStats,
+  formatCountryDisplay,
+  type ProxyKind,
+  type ProxyPoolProtocol
+} from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
@@ -13,40 +19,13 @@ const TYPE_META: Record<ProxyKind, { label: string; cls: string }> = {
   mobile: { label: '移动代理', cls: 'cd-badge-purple' }
 }
 
-const COUNTRY_NAME_MAP: Record<string, string> = {
-  US: '美国',
-  JP: '日本',
-  SG: '新加坡',
-  HK: '香港',
-  TW: '台湾',
-  GB: '英国',
-  UK: '英国',
-  DE: '德国',
-  FR: '法国',
-  CA: '加拿大',
-  AU: '澳大利亚',
-  MY: '马来西亚',
-  KR: '韩国',
-  NL: '荷兰',
-  IN: '印度',
-  MX: '墨西哥',
-  BR: '巴西',
-  PH: '菲律宾',
-  TH: '泰国',
-  VN: '越南',
-  ID: '印尼',
-  TR: '土耳其',
-  ES: '西班牙',
-  IT: '意大利',
-  CH: '瑞士',
-  SE: '瑞典',
-  PL: '波兰',
-  IE: '爱尔兰',
-  NZ: '新西兰',
-  AE: '阿联酋'
-}
-
 const UNSET_COUNTRY_KEY = '__UNSET__'
+
+const COUNTRY_SELECT_OPTIONS = MAJOR_COUNTRIES.map((c) => ({
+  value: c.code,
+  label: `${c.flag} ${c.zh} (${c.code})`,
+  searchText: `${c.code} ${c.zh} ${c.en} ${c.pinyin}`.toLowerCase()
+}))
 
 function normalizeProxyCountry(raw: string | undefined): string {
   const clean = (raw ?? '').trim().toUpperCase()
@@ -55,8 +34,7 @@ function normalizeProxyCountry(raw: string | undefined): string {
 
 function formatProxyCountryLabel(code: string): string {
   if (code === UNSET_COUNTRY_KEY) return '未标国家'
-  const zh = COUNTRY_NAME_MAP[code]
-  return zh ? `${code} ${zh}` : code
+  return formatCountryDisplay(code)
 }
 
 export default function ProxyPoolView(): React.JSX.Element {
@@ -93,9 +71,10 @@ export default function ProxyPoolView(): React.JSX.Element {
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({})
   const stopTestRef = useRef(false)
 
-  // 行内改名状态 & 单行上限快捷输入态
+  // 行内改名状态、单行国家修改态 & 单行上限快捷输入态
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renamingVal, setRenamingVal] = useState('')
+  const [editingCountryId, setEditingCountryId] = useState<string | null>(null)
   const [editingLimitId, setEditingLimitId] = useState<string | null>(null)
   const [editingLimitVal, setEditingLimitVal] = useState<number>(3)
 
@@ -746,8 +725,37 @@ export default function ProxyPoolView(): React.JSX.Element {
 
                       <td className="cd-mono">
                         <div>
-                          {p.country}
-                          {p.region ? ` · ${p.region}` : ''}
+                          {editingCountryId === p.id ? (
+                            <Select
+                              size="small"
+                              showSearch
+                              autoFocus
+                              defaultOpen
+                              style={{ width: 142 }}
+                              value={p.country || undefined}
+                              options={COUNTRY_SELECT_OPTIONS}
+                              filterOption={(input, opt) =>
+                                (opt?.searchText ?? '').includes(input.trim().toLowerCase())
+                              }
+                              onChange={(val) => {
+                                setEditingCountryId(null)
+                                if (val && val !== p.country) {
+                                  void updateProxy({ id: p.id, country: val })
+                                  message.success(`已修改「${p.name}」国家为 ${formatCountryDisplay(val, { withFlag: true })}`)
+                                }
+                              }}
+                              onBlur={() => setEditingCountryId(null)}
+                            />
+                          ) : (
+                            <span
+                              style={{ cursor: 'pointer' }}
+                              title="点击快速切换该代理的国家/地区（自动同步时区）"
+                              onClick={() => setEditingCountryId(p.id)}
+                            >
+                              {formatCountryDisplay(p.country, { withFlag: true })}
+                              {p.region ? ` · ${p.region}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--cd-text-muted)', marginTop: 2 }}>
                           {p.exitIp ? `出口 ${p.exitIp}` : '待测活获取出口'}
@@ -985,10 +993,16 @@ export default function ProxyPoolView(): React.JSX.Element {
             </div>
             <div>
               <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>默认国家</div>
-              <Input
+              <Select
+                showSearch
+                style={{ width: '100%' }}
                 value={importCountry}
-                maxLength={10}
-                onChange={(e) => setImportCountry(e.target.value.toUpperCase())}
+                onChange={setImportCountry}
+                placeholder="搜中文/拼音/代码"
+                options={COUNTRY_SELECT_OPTIONS}
+                filterOption={(input, opt) =>
+                  (opt?.searchText ?? '').includes(input.trim().toLowerCase())
+                }
               />
             </div>
             <div>

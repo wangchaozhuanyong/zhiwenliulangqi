@@ -26,6 +26,7 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   ANTI_LEAK_CHANNELS,
   GOOGLE_QUICK_URLS,
+  getCountryInfo,
   type ExternalKernelCheckResult,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
@@ -1001,7 +1002,8 @@ export function createAntiLeakModule(deps: {
     const meta = db.accountMeta[sessionId]
     const proxy = meta?.proxyId ? db.proxies.find((p) => p.id === meta.proxyId) : undefined
     const country = (proxy?.country || meta?.preferredCountry || 'US').toUpperCase()
-    const geo = COUNTRY_GEO_MAP[country] ?? COUNTRY_GEO_MAP.US
+    const sharedGeo = getCountryInfo(country)
+    const geo = sharedGeo ?? COUNTRY_GEO_MAP[country] ?? COUNTRY_GEO_MAP.US
     const timezone = proxy?.timezone || geo.timezone
     const seed = meta?.fingerprintSeed || sessionId
     const langMode = db.settings.browserLanguage ?? 'en-US'

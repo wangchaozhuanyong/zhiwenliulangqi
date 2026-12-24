@@ -1,4 +1,5 @@
 export * from './clouddock.contract'
+export * from './countries'
 export * from './proxy-pool.contract'
 export * from './anti-leak.contract'
 export * from './billing.contract'
