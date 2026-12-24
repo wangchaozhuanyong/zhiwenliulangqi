@@ -3,6 +3,7 @@ import { BrowserWindow, ipcMain } from 'electron'
 import {
   CLOUDDOCK_CHANNELS,
   GOOGLE_QUICK_URLS,
+  normalizeStartupUrls,
   type AccountMeta,
   type BatchImportAccountsPayload,
   type BatchImportAccountsResult,
@@ -159,10 +160,11 @@ export function createCloudDockAccountsModule(deps: {
       return { createdCount: 0, createdSessionIds: [], createdWorkspaces: [] }
     }
     const dbNow = await deps.storage.load()
-    const openDual =
-      typeof payload.autoOpenDualTabs === 'boolean'
-        ? payload.autoOpenDualTabs
-        : dbNow.settings.autoOpenDualTabs
+    const resolvedStartupUrls: string[] = Array.isArray(payload.startupUrls)
+      ? normalizeStartupUrls(payload.startupUrls)
+      : payload.autoOpenDualTabs === true
+        ? [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
+        : normalizeStartupUrls(dbNow.settings.defaultStartupUrls)
 
     const createdSessionIds: string[] = []
     const createdWorkspaces: string[] = []
@@ -215,16 +217,14 @@ export function createCloudDockAccountsModule(deps: {
 
         const newId = makeSessionId(sessionIds)
         sessionIds.add(newId)
-        const tabs = openDual
-          ? [{ url: GOOGLE_QUICK_URLS.gcpBilling }, { url: GOOGLE_QUICK_URLS.aiStudio }]
-          : [{ url: GOOGLE_QUICK_URLS.gcpBilling }]
+        const tabs = resolvedStartupUrls.map((url) => ({ url }))
 
         const stored: StoredSession = {
           id: newId,
           name: finalName,
           note: clamp(typeof row.note === 'string' ? row.note.trim() : rawEmail, SESSION_NOTE_MAX),
           pageTitle: '',
-          lastUrl: GOOGLE_QUICK_URLS.gcpBilling,
+          lastUrl: tabs[0]?.url ?? '',
           tabs,
           activeTabIndex: 0,
           workspaceId,

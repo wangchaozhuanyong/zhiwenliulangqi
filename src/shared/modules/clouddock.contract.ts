@@ -15,6 +15,37 @@ export type ProxyKind = 'static_residential' | 'dynamic_residential' | 'mobile'
 export type ProxyPoolProtocol = 'socks5' | 'http' | 'https'
 export type ProxyHealthStatus = 'online' | 'offline' | 'unchecked'
 export type AccountHealthStatus = 'active' | 'need_login' | 'suspended' | 'disabled'
+export type NewWindowProxyMode = 'auto' | 'direct_bypass' | 'unbound'
+
+/** 规范化新建窗口默认打开的网址列表（支持数组或多行文本，自动补全 https://，仅保留 http/https，去重并限制最多 10 条） */
+export function normalizeStartupUrls(raw: unknown): string[] {
+  const lines: string[] = Array.isArray(raw)
+    ? raw.filter((x): x is string => typeof x === 'string')
+    : typeof raw === 'string'
+      ? raw.split(/[\r\n]+/)
+      : []
+
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of lines) {
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    try {
+      const parsed = new URL(candidate)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
+      const normalized = parsed.toString().slice(0, 500)
+      const key = normalized.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(normalized)
+      if (out.length >= 10) break
+    } catch {
+      // ignore invalid URL lines
+    }
+  }
+  return out
+}
 
 /** 同一谷歌账号单窗口内置快捷直达地址 */
 export const GOOGLE_QUICK_URLS = {
@@ -65,7 +96,12 @@ export interface CloudDockSettings {
   appName: string
   defaultMaxBindings: number
   lruMaxActive: number
+  /** @deprecated 兼容历史字段；实际由 defaultStartupUrls 控制新建窗口默认打开的网站 */
   autoOpenDualTabs: boolean
+  /** 新建窗口默认打开的网站列表（空数组 [] = 不默认打开网站，仅空白新标签页） */
+  defaultStartupUrls?: string[]
+  /** 新建窗口默认代理绑定策略：direct_bypass = 不默认绑定（本地直连），unbound = 不默认绑定（留空受熔断），auto = 自动匹配代理空位 */
+  defaultNewWindowProxyMode?: NewWindowProxyMode
   killSwitchEnabled: boolean
   blockWebRtcLeak: boolean
   autoGeoSync: boolean
@@ -83,7 +119,9 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   appName: 'CloudDock',
   defaultMaxBindings: 3,
   lruMaxActive: 4,
-  autoOpenDualTabs: true,
+  autoOpenDualTabs: false,
+  defaultStartupUrls: [],
+  defaultNewWindowProxyMode: 'direct_bypass',
   killSwitchEnabled: true,
   blockWebRtcLeak: true,
   autoGeoSync: false,
@@ -189,6 +227,8 @@ export interface BatchImportAccountsPayload {
   rows: BatchImportAccountRow[]
   defaultWorkspaceId?: string | null
   autoOpenDualTabs?: boolean
+  /** 显式指定新窗口打开的初始网址列表（空数组 [] = 不打开任何网站，仅空白新标签页） */
+  startupUrls?: string[]
 }
 
 export interface BatchImportAccountsResult {

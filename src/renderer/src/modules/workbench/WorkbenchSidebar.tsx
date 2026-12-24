@@ -1,17 +1,20 @@
 // 百号谷歌账号左侧管理侧栏：搜索 / 分组新增与改名 / CSV 批量导入 / 双击与按钮原地改名 / Pin 常驻 / LRU 运行态指示
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { App as AntdApp, Input, Modal, Checkbox } from 'antd'
+import { App as AntdApp, Input, Modal } from 'antd'
 import {
   WORKSPACE_VIEW_ALL,
   WORKSPACE_VIEW_UNGROUPED,
   type StoredSession
 } from '../../../../shared/sessions'
 import {
+  GOOGLE_QUICK_URLS,
   convertToUsd,
   formatCurrencyAmount,
+  normalizeStartupUrls,
   resolveAisCurrency,
   resolveGcpCurrency,
-  type BatchImportAccountRow
+  type BatchImportAccountRow,
+  type NewWindowProxyMode
 } from '../../../../shared/modules'
 import { confirmSessionDelete, showWorkspacePicker } from '../../dialogs'
 import { useSessionsStore } from '../../stores/sessions'
@@ -124,8 +127,8 @@ export default function WorkbenchSidebar({
   const [importText, setImportText] = useState(
     'gcp-us-001,account01@gmail.com,主力中转 A 组,US,******6352\ngcp-us-002,account02@gmail.com,主力中转 A 组,US,4532 1234 5678 6352\ngcp-jp-003,account03@gmail.com,客户 B 组,JP,8821'
   )
-  const [importDualTabs, setImportDualTabs] = useState(true)
-  const [importAutoProxy, setImportAutoProxy] = useState(true)
+  const [importStartupText, setImportStartupText] = useState('')
+  const [importProxyMode, setImportProxyMode] = useState<NewWindowProxyMode>('direct_bypass')
   const [importing, setImporting] = useState(false)
 
   // 分组创建/改名弹窗状态
@@ -445,6 +448,12 @@ export default function WorkbenchSidebar({
     setCreateOpen(true)
   }
 
+  const handleOpenImportModal = (): void => {
+    setImportStartupText((settings.defaultStartupUrls ?? []).join('\n'))
+    setImportProxyMode(settings.defaultNewWindowProxyMode ?? 'direct_bypass')
+    setImportOpen(true)
+  }
+
   const handleBatchImport = async (): Promise<void> => {
     const rows = parseCsvLines(importText)
     if (rows.length === 0) {
@@ -460,15 +469,24 @@ export default function WorkbenchSidebar({
       const res = await batchImportAccounts({
         rows,
         defaultWorkspaceId: defaultWs,
-        autoOpenDualTabs: importDualTabs
+        startupUrls: normalizeStartupUrls(importStartupText)
       })
       let autoBoundMsg = ''
-      if (importAutoProxy && res.createdSessionIds.length > 0) {
+      if (importProxyMode === 'auto' && res.createdSessionIds.length > 0) {
         const matchRes = await autoMatchProxies({
           sessionIds: res.createdSessionIds,
           onlyUnboundOrOffline: true
         })
         autoBoundMsg = `，自动匹配空位代理 ${matchRes.assignedCount} 个${matchRes.insufficientCount > 0 ? `（${matchRes.insufficientCount} 个余量不足待补配）` : ''}`
+      } else if (importProxyMode === 'direct_bypass' && res.createdSessionIds.length > 0) {
+        await Promise.all(
+          res.createdSessionIds.map((sid) =>
+            updateAccountMeta({ sessionId: sid, allowDirectBypass: true })
+          )
+        )
+        autoBoundMsg = '，已设为本地直连（不绑代理）'
+      } else if (importProxyMode === 'unbound') {
+        autoBoundMsg = '，暂未绑定代理（受全局硬熔断保护）'
       }
       setImportOpen(false)
       message.success(
@@ -551,26 +569,85 @@ export default function WorkbenchSidebar({
             每行一个谷歌账号，格式：
             <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选),绑定银行卡(可选)</code>
             <br />
-            1 个账号 = 1 个独立持久化 Cookie 窗口（内置 GCP Billing 与 AI Studio 双标签）。
+            1 个账号 = 1 个独立持久化 Cookie 窗口（默认不自动打开网站，可在下方自定义）。
           </div>
           <Input.TextArea
-            rows={6}
+            rows={5}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
             style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 12 }}
           />
-          <Checkbox
-            checked={importDualTabs}
-            onChange={(e) => setImportDualTabs(e.target.checked)}
-          >
-            每个新导入窗口默认预置「谷歌云 Billing」+「Google AI Studio」双标签
-          </Checkbox>
-          <Checkbox
-            checked={importAutoProxy}
-            onChange={(e) => setImportAutoProxy(e.target.checked)}
-          >
-            导入后立即从代理池自动匹配未满额代理（严格遵循单 IP 绑定上限）
-          </Checkbox>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>默认打开网站（留空 = 不打开网站）</span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className={`cd-btn ${!importStartupText.trim() ? 'cd-btn-primary' : ''}`}
+                  style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                  onClick={() => setImportStartupText('')}
+                >
+                  空白页
+                </button>
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                  onClick={() => setImportStartupText(GOOGLE_QUICK_URLS.gcpBilling)}
+                >
+                  GCP 结算
+                </button>
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                  onClick={() =>
+                    setImportStartupText(
+                      `${GOOGLE_QUICK_URLS.gcpBilling}\n${GOOGLE_QUICK_URLS.aiStudio}`
+                    )
+                  }
+                >
+                  GCP + AIS
+                </button>
+              </div>
+            </div>
+            <Input.TextArea
+              autoSize={{ minRows: 1, maxRows: 3 }}
+              value={importStartupText}
+              onChange={(e) => setImportStartupText(e.target.value)}
+              placeholder="留空 = 不打开网站（空白页）；如需默认打开，每行一个网址"
+              style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>导入后代理绑定方式</span>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`cd-btn ${importProxyMode === 'direct_bypass' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setImportProxyMode('direct_bypass')}
+              >
+                不默认绑定（本地直连）
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${importProxyMode === 'unbound' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setImportProxyMode('unbound')}
+              >
+                不默认绑定（留空受熔断）
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${importProxyMode === 'auto' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setImportProxyMode('auto')}
+              >
+                自动匹配代理空位
+              </button>
+            </div>
+          </div>
         </div>
       </Modal>
 
@@ -675,10 +752,7 @@ export default function WorkbenchSidebar({
           onCollapse={() => setSidebarExpanded(false)}
           onOpenAccount={handleOpenFromExpanded}
           onOpenCreate={handleOpenCreateModal}
-          onOpenImport={() => {
-            setImportDualTabs(settings.autoOpenDualTabs)
-            setImportOpen(true)
-          }}
+          onOpenImport={handleOpenImportModal}
           onOpenEditMeta={openNoteEditModal}
           onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
           editingId={editingId}
@@ -709,10 +783,7 @@ export default function WorkbenchSidebar({
             <button
               type="button"
               className="cd-btn cd-btn-primary"
-              onClick={() => {
-                setImportDualTabs(settings.autoOpenDualTabs)
-                setImportOpen(true)
-              }}
+              onClick={handleOpenImportModal}
             >
               批量导入
             </button>
@@ -908,7 +979,7 @@ export default function WorkbenchSidebar({
             <button
               type="button"
               className="cd-btn cd-btn-soft"
-              onClick={() => setImportOpen(true)}
+              onClick={handleOpenImportModal}
             >
               批量导入谷歌账号
             </button>

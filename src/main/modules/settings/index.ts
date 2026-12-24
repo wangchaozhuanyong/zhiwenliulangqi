@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto'
 import {
   CLOUDDOCK_CHANNELS,
   DEFAULT_CLOUDDOCK_SETTINGS,
+  normalizeStartupUrls,
   type CleanupOrphanPartitionsResult,
   type CloudDockSettings,
   type OrphanPartitionItem,
@@ -164,6 +165,17 @@ export function createCloudDockSettingsModule(deps: {
       }
       if (typeof patch.autoOpenDualTabs === 'boolean') {
         db.settings.autoOpenDualTabs = patch.autoOpenDualTabs
+      }
+      if (Array.isArray(patch.defaultStartupUrls)) {
+        db.settings.defaultStartupUrls = normalizeStartupUrls(patch.defaultStartupUrls)
+        db.settings.autoOpenDualTabs = false
+      }
+      if (
+        patch.defaultNewWindowProxyMode === 'auto' ||
+        patch.defaultNewWindowProxyMode === 'direct_bypass' ||
+        patch.defaultNewWindowProxyMode === 'unbound'
+      ) {
+        db.settings.defaultNewWindowProxyMode = patch.defaultNewWindowProxyMode
       }
       if (typeof patch.killSwitchEnabled === 'boolean') {
         db.settings.killSwitchEnabled = patch.killSwitchEnabled
@@ -550,7 +562,7 @@ export function createCloudDockSettingsModule(deps: {
             ? tabs
             : s.lastUrl && typeof s.lastUrl === 'string'
               ? [{ url: s.lastUrl }]
-              : [{ url: 'https://console.cloud.google.com/billing' }]
+              : []
         const activeIdx =
           typeof s.activeTabIndex === 'number' &&
           Number.isInteger(s.activeTabIndex) &&
@@ -794,12 +806,38 @@ export function createCloudDockSettingsModule(deps: {
             db.settings = {
               ...DEFAULT_CLOUDDOCK_SETTINGS,
               ...incoming.settings,
+              defaultStartupUrls:
+                incoming.settings.defaultStartupUrls !== undefined
+                  ? normalizeStartupUrls(incoming.settings.defaultStartupUrls)
+                  : [],
+              defaultNewWindowProxyMode:
+                incoming.settings.defaultNewWindowProxyMode === 'auto' ||
+                incoming.settings.defaultNewWindowProxyMode === 'direct_bypass' ||
+                incoming.settings.defaultNewWindowProxyMode === 'unbound'
+                  ? incoming.settings.defaultNewWindowProxyMode
+                  : DEFAULT_CLOUDDOCK_SETTINGS.defaultNewWindowProxyMode,
               quickLinks: normalizeQuickLinks(incoming.settings.quickLinks),
               externalKernelPath: samePlatform
                 ? incoming.settings.externalKernelPath || curKernelPath
                 : curKernelPath
             }
           } else {
+            if (
+              (db.settings.defaultStartupUrls ?? []).length === 0 &&
+              Array.isArray(incoming.settings.defaultStartupUrls) &&
+              incoming.settings.defaultStartupUrls.length > 0
+            ) {
+              db.settings.defaultStartupUrls = normalizeStartupUrls(
+                incoming.settings.defaultStartupUrls
+              )
+            }
+            if (
+              incoming.settings.defaultNewWindowProxyMode === 'auto' ||
+              incoming.settings.defaultNewWindowProxyMode === 'direct_bypass' ||
+              incoming.settings.defaultNewWindowProxyMode === 'unbound'
+            ) {
+              db.settings.defaultNewWindowProxyMode = incoming.settings.defaultNewWindowProxyMode
+            }
             if (
               db.settings.appName === DEFAULT_CLOUDDOCK_SETTINGS.appName &&
               incoming.settings.appName?.trim()

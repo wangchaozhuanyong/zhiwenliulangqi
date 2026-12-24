@@ -13,6 +13,7 @@ import {
   DEFAULT_QUICK_LINKS,
   DEFAULT_TELEGRAM_NOTIFY_CONFIG,
   DEFAULT_USD_EXCHANGE_RATES,
+  normalizeStartupUrls,
   type AccountMeta,
   type BillingHistoryEntry,
   type BillingSnapshot,
@@ -436,6 +437,14 @@ function normalizeSettings(raw: Partial<CloudDockSettings> | undefined): CloudDo
     base.lruMaxActive = Math.max(2, Math.min(12, Math.round(raw.lruMaxActive)))
   }
   if (typeof raw.autoOpenDualTabs === 'boolean') base.autoOpenDualTabs = raw.autoOpenDualTabs
+  base.defaultStartupUrls =
+    raw.defaultStartupUrls !== undefined ? normalizeStartupUrls(raw.defaultStartupUrls) : []
+  base.defaultNewWindowProxyMode =
+    raw.defaultNewWindowProxyMode === 'auto' ||
+    raw.defaultNewWindowProxyMode === 'direct_bypass' ||
+    raw.defaultNewWindowProxyMode === 'unbound'
+      ? raw.defaultNewWindowProxyMode
+      : 'direct_bypass'
   if (typeof raw.killSwitchEnabled === 'boolean') base.killSwitchEnabled = raw.killSwitchEnabled
   if (typeof raw.blockWebRtcLeak === 'boolean') base.blockWebRtcLeak = raw.blockWebRtcLeak
   if (typeof raw.autoGeoSync === 'boolean') base.autoGeoSync = raw.autoGeoSync

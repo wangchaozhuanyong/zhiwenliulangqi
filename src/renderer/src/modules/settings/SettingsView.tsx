@@ -1,9 +1,12 @@
 // 系统与防关联设置模块：支持自定义软件名称、LRU 保活数、默认代理上限与 Phase 3 占位配置
 import { useCallback, useEffect, useState } from 'react'
 import { App as AntdApp, Input, InputNumber, Modal, Popconfirm, Radio, Slider, Switch } from 'antd'
-import type {
-  StorageDiagnosticsSnapshot,
-  VaultImportMode
+import {
+  GOOGLE_QUICK_URLS,
+  normalizeStartupUrls,
+  type NewWindowProxyMode,
+  type StorageDiagnosticsSnapshot,
+  type VaultImportMode
 } from '../../../../shared/modules'
 import { useAppearanceStore } from '../../stores/appearance'
 import { useCloudDockStore } from '../store'
@@ -39,6 +42,9 @@ export default function SettingsView(): React.JSX.Element {
 
   const [appNameDraft, setAppNameDraft] = useState(settings.appName)
   const [kernelPathDraft, setKernelPathDraft] = useState(settings.externalKernelPath)
+  const [startupUrlsDraft, setStartupUrlsDraft] = useState(() =>
+    (settings.defaultStartupUrls ?? []).join('\n')
+  )
   const [kernelStatusText, setKernelStatusText] = useState<string>('')
   const [storageDiag, setStorageDiag] = useState<StorageDiagnosticsSnapshot | null>(null)
   const [storageScanning, setStorageScanning] = useState(false)
@@ -114,12 +120,36 @@ export default function SettingsView(): React.JSX.Element {
     }
   }, [])
 
-  const settingsSyncKey = `${settings.appName}\0${settings.externalKernelPath}`
+  const savedStartupUrls = settings.defaultStartupUrls ?? []
+  const savedProxyMode: NewWindowProxyMode = settings.defaultNewWindowProxyMode ?? 'direct_bypass'
+  const settingsSyncKey = `${settings.appName}\0${settings.externalKernelPath}\0${savedStartupUrls.join('\n')}`
   const [prevSettingsKey, setPrevSettingsKey] = useState(settingsSyncKey)
   if (prevSettingsKey !== settingsSyncKey) {
     setPrevSettingsKey(settingsSyncKey)
     setAppNameDraft(settings.appName)
     setKernelPathDraft(settings.externalKernelPath)
+    setStartupUrlsDraft(savedStartupUrls.join('\n'))
+  }
+
+  const handleSaveStartupUrls = async (rawText: string): Promise<void> => {
+    const urls = normalizeStartupUrls(rawText)
+    await updateSettings({ defaultStartupUrls: urls })
+    setStartupUrlsDraft(urls.join('\n'))
+    if (urls.length === 0) {
+      message.success('已保存：新建窗口默认不打开任何网站（空白新标签页）')
+    } else {
+      message.success(`已保存新建窗口默认打开网站（共 ${urls.length} 个标签）`)
+    }
+  }
+
+  const handleSetDefaultProxyMode = async (mode: NewWindowProxyMode): Promise<void> => {
+    await updateSettings({ defaultNewWindowProxyMode: mode })
+    const labelMap: Record<NewWindowProxyMode, string> = {
+      direct_bypass: '不默认绑定代理（本地直连 · 免熔断）',
+      unbound: '不默认绑定代理（暂不配置 · 受全局熔断保护）',
+      auto: '自动匹配代理池空位'
+    }
+    message.success(`新建窗口默认代理策略已设为：${labelMap[mode]}`)
   }
 
   useEffect(() => {
@@ -379,17 +409,119 @@ export default function SettingsView(): React.JSX.Element {
             </div>
           </div>
 
-          <div className="cd-setting-row">
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--cd-border-subtle)' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                marginBottom: 6
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>新建窗口默认打开网站</div>
+                <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                  留空则新建窗口不自动打开任何网站（仅空白新标签页）；可填自定义网址（每行 1 个）
+                </div>
+              </div>
+              <span className={`cd-badge ${savedStartupUrls.length === 0 ? 'cd-badge-green' : 'cd-badge-blue'}`}>
+                {savedStartupUrls.length === 0 ? '默认不打开网站' : `默认打开 ${savedStartupUrls.length} 个标签`}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              <button
+                type="button"
+                className={`cd-btn ${savedStartupUrls.length === 0 ? 'cd-btn-primary' : ''}`}
+                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
+                onClick={() => void handleSaveStartupUrls('')}
+              >
+                不打开网站（空白页）
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
+                onClick={() => void handleSaveStartupUrls(GOOGLE_QUICK_URLS.gcpBilling)}
+              >
+                仅 GCP 结算
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
+                onClick={() =>
+                  void handleSaveStartupUrls(
+                    `${GOOGLE_QUICK_URLS.gcpBilling}\n${GOOGLE_QUICK_URLS.aiStudio}`
+                  )
+                }
+              >
+                GCP + AI Studio 双标签
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
+                onClick={() => void handleSaveStartupUrls('https://ip.me')}
+              >
+                IP 检测 (ip.me)
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+              <Input.TextArea
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                value={startupUrlsDraft}
+                onChange={(e) => setStartupUrlsDraft(e.target.value)}
+                placeholder="留空 = 新建窗口不自动打开网站（空白页）&#10;如需自动打开，每行填一个网址，例如：https://ip.me"
+                style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+              />
+              <button
+                type="button"
+                className="cd-btn cd-btn-primary"
+                style={{ height: 32, padding: '0 12px', flexShrink: 0 }}
+                onClick={() => void handleSaveStartupUrls(startupUrlsDraft)}
+              >
+                保存默认网站
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row" style={{ marginTop: 10 }}>
             <div>
-              <div style={{ fontWeight: 600 }}>导入新账号默认建 GCP + AI Studio 双标签</div>
+              <div style={{ fontWeight: 600 }}>新建窗口默认代理绑定策略</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                单个谷歌账号窗口内共享登录态同时管理两个后台
+                新建单个窗口与批量导入均遵循此默认设置，可设为不默认绑定代理（本地直连或留空）
               </div>
             </div>
-            <Switch
-              checked={settings.autoOpenDualTabs}
-              onChange={(checked) => void updateSettings({ autoOpenDualTabs: checked })}
-            />
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className={`cd-btn ${savedProxyMode === 'direct_bypass' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                onClick={() => void handleSetDefaultProxyMode('direct_bypass')}
+              >
+                不默认绑定（本地直连）
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${savedProxyMode === 'unbound' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                onClick={() => void handleSetDefaultProxyMode('unbound')}
+              >
+                不默认绑定（留空受熔断）
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${savedProxyMode === 'auto' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                onClick={() => void handleSetDefaultProxyMode('auto')}
+              >
+                自动匹配代理空位
+              </button>
+            </div>
           </div>
         </div>
 
@@ -657,7 +789,7 @@ export default function SettingsView(): React.JSX.Element {
         </div>
         <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.65 }}>
           由于本机代理密码、2FA 密钥、银行卡与 Telegram Bot Token 均由当前电脑的系统钥匙串（Mac Keychain / Windows DPAPI）加密，直接复制数据库文件换机无法解密。使用 <b>.cdvault</b> 加密备份包可无损迁移：
-          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址、同号直达链接、自动翻译白名单与工作台展示设置（含收起模式与凭证栏偏好）</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
+          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址、同号直达链接、自动翻译白名单、新建窗口默认网站与代理策略及工作台展示设置</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
         </div>
         {lastVaultNotice && (
           <div

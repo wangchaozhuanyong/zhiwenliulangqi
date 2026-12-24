@@ -7,7 +7,12 @@ import {
   WORKSPACE_VIEW_UNGROUPED,
   type StoredWorkspace
 } from '../../../../shared/sessions'
-import { MAJOR_COUNTRIES, type ProxyPoolItem } from '../../../../shared/modules'
+import {
+  GOOGLE_QUICK_URLS,
+  MAJOR_COUNTRIES,
+  normalizeStartupUrls,
+  type ProxyPoolItem
+} from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
 import { useSessionsStore } from '../../stores/sessions'
 
@@ -41,6 +46,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
 
   const selectSession = useSessionsStore((s) => s.selectSession)
   const settings = useCloudDockStore((s) => s.settings)
+  const updateSettings = useCloudDockStore((s) => s.updateSettings)
   const proxies = useCloudDockStore((s) => s.proxies)
   const batchImportAccounts = useCloudDockStore((s) => s.batchImportAccounts)
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
@@ -68,14 +74,19 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   const [preferredCountry, setPreferredCountry] = useState('US')
   const [note, setNote] = useState('')
   const [bankCard, setBankCard] = useState('')
-  const [proxyMode, setProxyMode] = useState<ProxySetupMode>(() =>
-    availableProxySlots > 0 ? 'auto' : 'direct_bypass'
-  )
+  const [proxyMode, setProxyMode] = useState<ProxySetupMode>(() => {
+    const def = settings.defaultNewWindowProxyMode ?? 'direct_bypass'
+    if (def === 'auto') return availableProxySlots > 0 ? 'auto' : 'direct_bypass'
+    return def
+  })
   const [proxyQuery, setProxyQuery] = useState('')
   const [selectedProxyId, setSelectedProxyId] = useState<string | null>(null)
   const [forceOverride, setForceOverride] = useState(false)
   const [onlyAvailableProxy, setOnlyAvailableProxy] = useState(false)
-  const [openDualTabs, setOpenDualTabs] = useState(settings.autoOpenDualTabs)
+  const [startupUrlsText, setStartupUrlsText] = useState(() =>
+    (settings.defaultStartupUrls ?? []).join('\n')
+  )
+  const [saveAsDefault, setSaveAsDefault] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
@@ -119,6 +130,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
     setSubmitting(true)
     try {
       const isCreateNewGroup = groupValue === CREATE_NEW_GROUP_SENTINEL
+      const resolvedStartupUrls = normalizeStartupUrls(startupUrlsText)
       const created = await batchImportAccounts({
         rows: [
           {
@@ -131,7 +143,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           }
         ],
         defaultWorkspaceId: !isCreateNewGroup && groupValue ? groupValue : null,
-        autoOpenDualTabs: openDualTabs
+        startupUrls: resolvedStartupUrls
       })
 
       const newSessionId = created.createdSessionIds[0]
@@ -173,6 +185,13 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
 
       if (pinned && proxyMode !== 'direct_bypass') {
         await updateAccountMeta({ sessionId: newSessionId, pinned: true })
+      }
+
+      if (saveAsDefault) {
+        await updateSettings({
+          defaultStartupUrls: resolvedStartupUrls,
+          ...(proxyMode !== 'manual' ? { defaultNewWindowProxyMode: proxyMode } : {})
+        })
       }
 
       onClose()
@@ -439,14 +458,67 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           )}
         </div>
 
-        {/* 第三区块：启动偏好 */}
+        {/* 第三区块：默认打开网站与启动偏好 */}
+        <div className="cd-create-section">
+          <div className="cd-create-section-head">
+            <span className="cd-create-label" style={{ fontWeight: 600, color: 'var(--cd-text)' }}>
+              启动默认打开网站（留空 = 不打开网站）
+            </span>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`cd-btn ${!startupUrlsText.trim() ? 'cd-btn-primary' : ''}`}
+                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                onClick={() => setStartupUrlsText('')}
+              >
+                空白页
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                onClick={() => setStartupUrlsText(GOOGLE_QUICK_URLS.gcpBilling)}
+              >
+                GCP 结算
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                onClick={() =>
+                  setStartupUrlsText(
+                    `${GOOGLE_QUICK_URLS.gcpBilling}\n${GOOGLE_QUICK_URLS.aiStudio}`
+                  )
+                }
+              >
+                GCP + AIS
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                onClick={() => setStartupUrlsText('https://ip.me')}
+              >
+                ip.me
+              </button>
+            </div>
+          </div>
+          <Input.TextArea
+            autoSize={{ minRows: 1, maxRows: 3 }}
+            value={startupUrlsText}
+            onChange={(e) => setStartupUrlsText(e.target.value)}
+            placeholder="留空 = 不自动打开网站（仅空白页）；如需默认打开，每行输入一个网址（如 https://ip.me）"
+            style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+          />
+        </div>
+
         <div className="cd-create-opts">
           <Checkbox
-            checked={openDualTabs}
-            onChange={(e) => setOpenDualTabs(e.target.checked)}
+            checked={saveAsDefault}
+            onChange={(e) => setSaveAsDefault(e.target.checked)}
             style={{ fontSize: 12 }}
           >
-            默认打开 GCP 结算 + AI Studio 双标签
+            将本次「启动网站 / 代理方式」保存为全局默认
           </Checkbox>
           <Checkbox
             checked={pinned}
