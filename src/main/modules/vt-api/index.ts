@@ -1491,7 +1491,8 @@ export function createVtApiModule(deps: {
 
     // 4B. 导航到实测跑通的入口「API 和服务 → 凭证」（/apis/credentials?project=<pid>）核对建 Key 权限并采集基线
     let credSnap = null as Awaited<ReturnType<typeof inspectApisCredentialsPage>> | null
-    for (let credPass = 0; credPass < 2; credPass += 1) {
+    let credPropWaits = 0
+    for (let credPass = 0; credPass < 7; credPass += 1) {
       const navCreds = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
       if (!navCreds.ok) {
         pauseTask(navCreds.reason, navCreds.detail)
@@ -1542,13 +1543,27 @@ export function createVtApiModule(deps: {
         return false
       }
 
-      // 区分 1：页面明确报告组织策略不允许使用 API 密钥 → 若尚未走过组织管理员自动放行，先尝试一次
+      // 区分 1：页面明确报告组织策略不允许使用 API 密钥 → 若尚未走过自动放行先尝试一次；若刚刚放行完则等待 Google 后台传播（最多 5×15s）
       if (credSnap.policyBlocked) {
         if (!isPersonalGmail && !triedOrgAutoResolve && credPass === 0) {
           triedOrgAutoResolve = true
           const outcome = await autoResolveOrgPolicyForProject(projectId, null, signal)
           if (outcome === 'resolved') continue
           return false
+        }
+        if (isOrgPolicyRecentlyUpdated() && credPropWaits < 5) {
+          credPropWaits += 1
+          pushTimeline(
+            'handle_policy',
+            'info',
+            `组织策略刚生效，等待凭证页同步最新策略缓存（15 秒后刷新，第 ${credPropWaits}/5 次）…`
+          )
+          updateTask({
+            statusMessage: `等待 Google 组织策略同步到凭证服务（第 ${credPropWaits}/5 次刷新）…`
+          })
+          await abortableSleep(15_000, signal)
+          if (signal.aborted) return false
+          continue
         }
         const blockInfo = buildPolicyBlockInfo(
           projectId,
@@ -1872,6 +1887,21 @@ export function createVtApiModule(deps: {
       return false
     }
     if (preSnap.policyBlocked) {
+      if (isOrgPolicyRecentlyUpdated() && policyPropRetry < 5) {
+        const nextAttempt = policyPropRetry + 1
+        pushTimeline(
+          'create_key',
+          'info',
+          `组织策略刚生效，凭证页仍在同步最新缓存，15 秒后自动复试（第 ${nextAttempt}/5 次）…`
+        )
+        updateTask({
+          statusMessage: `等待 Google 组织策略同步到凭证服务（第 ${nextAttempt}/5 次自动复试）…`
+        })
+        await abortableSleep(15_000, signal)
+        if (signal.aborted) return false
+        await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+        return runStepCreateAndReadback(signal, nextAttempt)
+      }
       const blockInfo = buildPolicyBlockInfo(
         projectId,
         `凭证页检测到组织策略 ${VT_API_CONSTRAINT_NAME} 限制 API 密钥创建`

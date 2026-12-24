@@ -3198,7 +3198,8 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
     const countApiStatuses = (dlg) => {
       const txt = dlg.innerText || '';
       const disabledHits = txt.match(/未启用|未啟用|not\\s*enabled/gi) || [];
-      const enabledHits = txt.match(/已启用|已啟用|\\benabled\\b/gi) || [];
+      const scrubbed = txt.replace(/not\\s*enabled/gi, '');
+      const enabledHits = scrubbed.match(/已启用|已啟用|\\benabled\\b/gi) || [];
       return { disabledCount: disabledHits.length, enabledCount: enabledHits.length };
     };
 
