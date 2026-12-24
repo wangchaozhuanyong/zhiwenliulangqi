@@ -80,6 +80,7 @@ export default function WorkbenchSidebar({
   const switchWorkspace = useSessionsStore((s) => s.switchWorkspace)
   const createWorkspace = useSessionsStore((s) => s.createWorkspace)
   const renameWorkspace = useSessionsStore((s) => s.renameWorkspace)
+  const deleteWorkspace = useSessionsStore((s) => s.deleteWorkspace)
 
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const proxies = useCloudDockStore((s) => s.proxies)
@@ -131,9 +132,19 @@ export default function WorkbenchSidebar({
   const [importProxyMode, setImportProxyMode] = useState<NewWindowProxyMode>('direct_bypass')
   const [importing, setImporting] = useState(false)
 
-  // 分组创建/改名弹窗状态
+  // 分组创建/改名/管理/删除弹窗状态
   const [groupModalMode, setGroupModalMode] = useState<'create' | 'rename' | null>(null)
   const [groupInput, setGroupInput] = useState('')
+  const [groupManageOpen, setGroupManageOpen] = useState(false)
+  const [groupManageCreateInput, setGroupManageCreateInput] = useState('')
+  const [groupManageEditingId, setGroupManageEditingId] = useState<string | null>(null)
+  const [groupManageEditingName, setGroupManageEditingName] = useState('')
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<{
+    id: string
+    name: string
+    count: number
+  } | null>(null)
+  const [deletingGroup, setDeletingGroup] = useState(false)
 
   // 备注、关联邮箱与绑定银行卡编辑弹窗
   const [noteTarget, setNoteTarget] = useState<StoredSession | null>(null)
@@ -149,7 +160,13 @@ export default function WorkbenchSidebar({
     setBankCardInput(meta?.bankCard || '')
   }
 
-  const anyModalOpen = createOpen || importOpen || groupModalMode !== null || noteTarget !== null
+  const anyModalOpen =
+    createOpen ||
+    importOpen ||
+    groupModalMode !== null ||
+    groupManageOpen ||
+    deleteGroupTarget !== null ||
+    noteTarget !== null
   useEffect(() => {
     setOverlayModalOpen(anyModalOpen, 'sidebar')
     return () => setOverlayModalOpen(false, 'sidebar')
@@ -542,6 +559,69 @@ export default function WorkbenchSidebar({
   const canRenameCurrentGroup =
     activeWorkspaceId !== WORKSPACE_VIEW_ALL && activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED
 
+  const workspaceCountMap = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of sessions) {
+      if (s.workspaceId) {
+        counts.set(s.workspaceId, (counts.get(s.workspaceId) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [sessions])
+
+  const requestDeleteGroup = (id: string): void => {
+    const name = wsNameMap.get(id) ?? id
+    const count = workspaceCountMap.get(id) ?? 0
+    setDeleteGroupTarget({ id, name, count })
+  }
+
+  const handleConfirmDeleteGroup = async (): Promise<void> => {
+    if (!deleteGroupTarget) return
+    setDeletingGroup(true)
+    try {
+      const { id, name, count } = deleteGroupTarget
+      const ok = await deleteWorkspace(id)
+      if (ok) {
+        if (groupManageEditingId === id) {
+          setGroupManageEditingId(null)
+          setGroupManageEditingName('')
+        }
+        message.success(
+          count > 0
+            ? `已删除分组「${name}」，组内 ${count} 个账号已自动移入「未分组」`
+            : `已删除空分组「${name}」`
+        )
+        setDeleteGroupTarget(null)
+      } else {
+        message.error(`删除分组「${name}」失败，请重试`)
+      }
+    } finally {
+      setDeletingGroup(false)
+    }
+  }
+
+  const handleManageCreateGroup = async (): Promise<void> => {
+    const name = groupManageCreateInput.trim()
+    if (!name) return
+    const created = await createWorkspace(name)
+    if (created) {
+      setGroupManageCreateInput('')
+      message.success(`已新建分组「${created.name}」`)
+    }
+  }
+
+  const handleManageCommitRename = async (): Promise<void> => {
+    if (!groupManageEditingId) return
+    const name = groupManageEditingName.trim()
+    if (!name) return
+    const ok = await renameWorkspace(groupManageEditingId, name)
+    if (ok) {
+      message.success(`分组已重命名为「${name}」`)
+    }
+    setGroupManageEditingId(null)
+    setGroupManageEditingName('')
+  }
+
   const handleOpenFromExpanded = (sessionId: string): void => {
     setSidebarExpanded(false)
     void selectSession(sessionId)
@@ -686,6 +766,190 @@ export default function WorkbenchSidebar({
         />
       </Modal>
 
+      {/* 分组管理弹窗（查看全部分组、新建、原地重命名、一键删除） */}
+      <Modal
+        title={`管理账号分组（共 ${workspaces.length} 个）`}
+        open={groupManageOpen}
+        onCancel={() => {
+          setGroupManageOpen(false)
+          setGroupManageEditingId(null)
+          setGroupManageEditingName('')
+        }}
+        footer={null}
+        width={480}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Input
+              value={groupManageCreateInput}
+              maxLength={20}
+              placeholder="输入新分组名称，回车新建..."
+              onChange={(e) => setGroupManageCreateInput(e.target.value)}
+              onPressEnter={() => void handleManageCreateGroup()}
+            />
+            <button
+              type="button"
+              className="cd-btn cd-btn-primary"
+              style={{ height: 32, padding: '0 14px', flexShrink: 0 }}
+              disabled={!groupManageCreateInput.trim()}
+              onClick={() => void handleManageCreateGroup()}
+            >
+              + 新建分组
+            </button>
+          </div>
+
+          <div
+            style={{
+              fontSize: 11.5,
+              color: 'var(--cd-text-muted)',
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'var(--cd-bg-soft)'
+            }}
+          >
+            说明：删除分组只会移除分组标签，不会删除任何谷歌账号窗口、Cookie 或账单数据，组内账号会自动归入「未分组」。
+          </div>
+
+          {workspaces.length === 0 ? (
+            <div style={{ padding: '20px 0', textAlign: 'center', color: 'var(--cd-text-faint)' }}>
+              暂无自定义分组，可在上方输入名称新建
+            </div>
+          ) : (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                maxHeight: 340,
+                overflowY: 'auto'
+              }}
+            >
+              {workspaces.map((w) => {
+                const cnt = workspaceCountMap.get(w.id) ?? 0
+                const isEditingRow = groupManageEditingId === w.id
+                const isCurrent = activeWorkspaceId === w.id
+                return (
+                  <div
+                    key={w.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${isCurrent ? 'var(--cd-brand)' : 'var(--cd-border)'}`,
+                      background: 'var(--cd-bg-elev)'
+                    }}
+                  >
+                    {isEditingRow ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1 }}>
+                        <Input
+                          size="small"
+                          maxLength={20}
+                          autoFocus
+                          value={groupManageEditingName}
+                          onChange={(e) => setGroupManageEditingName(e.target.value)}
+                          onPressEnter={() => void handleManageCommitRename()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setGroupManageEditingId(null)
+                              setGroupManageEditingName('')
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="cd-btn cd-btn-primary"
+                          style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                          onClick={() => void handleManageCommitRename()}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="cd-btn"
+                          style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                          onClick={() => {
+                            setGroupManageEditingId(null)
+                            setGroupManageEditingName('')
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              fontSize: 13,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            {w.name}
+                          </span>
+                          <span className="cd-badge cd-badge-blue cd-num">{cnt} 个账号</span>
+                          {isCurrent && <span className="cd-badge cd-badge-green">当前</span>}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="cd-btn"
+                            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                            onClick={() => {
+                              setGroupManageEditingId(w.id)
+                              setGroupManageEditingName(w.name)
+                            }}
+                          >
+                            重命名
+                          </button>
+                          <button
+                            type="button"
+                            className="cd-btn cd-btn-danger"
+                            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                            onClick={() => requestDeleteGroup(w.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 删除分组二次确认弹窗 */}
+      <Modal
+        title={deleteGroupTarget ? `确认删除分组「${deleteGroupTarget.name}」？` : '确认删除分组'}
+        open={deleteGroupTarget !== null}
+        onOk={() => void handleConfirmDeleteGroup()}
+        onCancel={() => setDeleteGroupTarget(null)}
+        confirmLoading={deletingGroup}
+        okText="确认删除"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+        width={400}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--cd-text)' }}>
+          {deleteGroupTarget && deleteGroupTarget.count > 0 ? (
+            <>
+              该分组内目前有 <strong>{deleteGroupTarget.count} 个账号</strong>。删除分组
+              <strong>不会删除任何账号或登录数据</strong>，它们会自动安全移入「未分组」。
+            </>
+          ) : (
+            <>该分组内当前没有账号，删除后将立即移除该分组。</>
+          )}
+        </div>
+      </Modal>
+
       {/* 备注、关联邮箱与绑定银行卡编辑弹窗 */}
       <Modal
         title={noteTarget ? `编辑资料：${noteTarget.name}` : '编辑资料'}
@@ -770,6 +1034,7 @@ export default function WorkbenchSidebar({
           onOpenCreate={handleOpenCreateModal}
           onOpenImport={handleOpenImportModal}
           onOpenEditMeta={openNoteEditModal}
+          onOpenManageGroups={() => setGroupManageOpen(true)}
           onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
           editingId={editingId}
           editingName={editingName}
@@ -864,18 +1129,37 @@ export default function WorkbenchSidebar({
           >
             +
           </button>
+          <button
+            type="button"
+            className="cd-btn-icon"
+            title="管理全部分组（新建 / 重命名 / 删除分组）"
+            onClick={() => setGroupManageOpen(true)}
+          >
+            ⚙
+          </button>
           {canRenameCurrentGroup && (
-            <button
-              type="button"
-              className="cd-btn-icon"
-              title="重命名当前分组"
-              onClick={() => {
-                setGroupInput(wsNameMap.get(activeWorkspaceId) ?? '')
-                setGroupModalMode('rename')
-              }}
-            >
-              ✎
-            </button>
+            <>
+              <button
+                type="button"
+                className="cd-btn-icon"
+                title="重命名当前分组"
+                onClick={() => {
+                  setGroupInput(wsNameMap.get(activeWorkspaceId) ?? '')
+                  setGroupModalMode('rename')
+                }}
+              >
+                ✎
+              </button>
+              <button
+                type="button"
+                className="cd-btn-icon"
+                style={{ color: 'var(--cd-red)' }}
+                title="删除当前分组（组内账号会安全移入未分组，不删号）"
+                onClick={() => requestDeleteGroup(activeWorkspaceId)}
+              >
+                🗑
+              </button>
+            </>
           )}
         </div>
 

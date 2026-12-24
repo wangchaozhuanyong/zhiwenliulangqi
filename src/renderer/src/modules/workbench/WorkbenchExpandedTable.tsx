@@ -59,6 +59,7 @@ export interface WorkbenchExpandedTableProps {
   onOpenCreate: () => void
   onOpenImport: () => void
   onOpenEditMeta: (session: StoredSession) => void
+  onOpenManageGroups: () => void
   onBatchMoveToWorkspace: (sessionIds: string[], targetWorkspaceId: string | null) => Promise<void>
   editingId: string | null
   editingName: string
@@ -90,6 +91,7 @@ export default function WorkbenchExpandedTable(
     onOpenCreate,
     onOpenImport,
     onOpenEditMeta,
+    onOpenManageGroups,
     onBatchMoveToWorkspace,
     editingId,
     editingName,
@@ -501,6 +503,15 @@ export default function WorkbenchExpandedTable(
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            className="cd-btn"
+            style={{ height: 28, padding: '0 10px' }}
+            title="新建、重命名或删除账号分组"
+            onClick={onOpenManageGroups}
+          >
+            ⚙ 管理分组
+          </button>
 
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
             {(
