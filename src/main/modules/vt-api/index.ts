@@ -8,7 +8,7 @@
 // 6. 走经实测跑通的「API 和服务 → 凭证 → 创建凭据 → API 密钥」，限制 Agent Platform API 并绑定 vertex-express；
 // 7. 提交后回读凭证列表核对名称、绑定账号和 API 限制；提交超时先查列表防重；密钥明文严格留在 Google 控制台。
 
-import { BrowserWindow, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { randomBytes } from 'node:crypto'
 import {
   VT_API_CHANNELS,
@@ -33,7 +33,6 @@ import { SESSION_ID_RE } from '../../../shared/sessions'
 import type { ResolvedTheme } from '../../../shared/appearance'
 import type { SessionBrowserRegistry } from '../../browser/registry'
 import { t } from '../../i18n'
-import { showVtProjectPickerSheet } from '../../workspacePickerWindow'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
@@ -46,6 +45,7 @@ import {
   clickCreateApiKeyOnce,
   clickEnableVertexApiOnce,
   createVertexApiKeyViaCredentialsOnce,
+  ensureGeminiPlatformAllApisEnabledOnce,
   grantOrgPolicyAdminOnce,
   inspectApiKeyDetailPage,
   inspectApisCredentialsPage,
@@ -57,6 +57,7 @@ import {
   inspectVertexApiLibrary,
   openProjectSwitcherReadOnly,
   revokeOrgPolicyAdminOnce,
+  shutDownProjectOnce,
   type ApiKeyRowMetadata
 } from './page-ops'
 import {
@@ -339,8 +340,6 @@ export function createVtApiModule(deps: {
     }
 
     const originPid = extractProjectIdFromUrl(binding.originTabUrl)
-    const isOriginBillingOverview =
-      /\/billing(?:\/|$|\?)/i.test(binding.originTabUrl) || !originPid
 
     // 同步汇总本账号会话已打开的所有 Google Cloud 控制台标签中的 ?project= 线索（解决个人 Gmail 号无组织时 /cloud-resource-manager 表格为空导致找不到当前已开项目的痛点）
     const openTabProjects = new Map<string, { projectId: string; name: string }>()
@@ -472,69 +471,242 @@ export function createVtApiModule(deps: {
       return false
     }
 
-    // 检测是否存在同名项目（如多个 My First Project）或多项目 / 账单总览入口：一律弹原生 Sheet 按完整项目 ID 确认
-    const nameCounts = new Map<string, number>()
-    for (const p of projects) {
-      const k = p.name.trim().toLowerCase()
-      nameCounts.set(k, (nameCounts.get(k) || 0) + 1)
-    }
-    const hasDuplicateNames = [...nameCounts.values()].some((c) => c > 1)
+    // 自动排查项目违规/暂停/待删除状态（先用资源管理器行状态，再对前 8 个候选项目逐一进控制台检查顶部红条、结算状态与现有 Key 数）
+    const violatedMap = new Map<string, { projectId: string; name: string; reason: string }>()
+    const pendingDeleteIds = new Set<string>()
+    const billingRestrictedIds = new Set<string>()
+    const keyCountByProject = new Map<string, number>()
 
-    let chosen = projects[0]
-    if (projects.length > 1 || isOriginBillingOverview || hasDuplicateNames) {
+    for (const p of projects) {
+      const hint = discovery.projectHealthHints[p.projectId]
+      if (hint?.status === 'pending_delete') {
+        pendingDeleteIds.add(p.projectId)
+      } else if (hint?.status === 'violated') {
+        violatedMap.set(p.projectId, {
+          projectId: p.projectId,
+          name: p.name,
+          reason: hint.reason || '项目已暂停或违反政策'
+        })
+      }
+    }
+
+    const candidatesToProbe = projects
+      .filter((p) => !pendingDeleteIds.has(p.projectId) && !violatedMap.has(p.projectId))
+      .slice(0, 8)
+
+    if (candidatesToProbe.length > 0) {
+      pushTimeline(
+        'select_project',
+        'info',
+        `发现 ${projects.length} 个项目，正在自动巡检其中 ${candidatesToProbe.length} 个项目的政策违规、结算与已有密钥状态…`
+      )
+      for (let idx = 0; idx < candidatesToProbe.length; idx += 1) {
+        if (signal.aborted) return false
+        const cand = candidatesToProbe[idx]
+        updateTask({
+          statusMessage: `正在自动体检项目（${idx + 1}/${candidatesToProbe.length}）：${cand.projectId}…`
+        })
+        const navProbe = await guard.navigateLockedTab(
+          VT_OFFICIAL_URLS.geminiApiKeys(cand.projectId),
+          signal
+        )
+        if (!navProbe.ok) {
+          pauseTask(navProbe.reason, navProbe.detail)
+          return false
+        }
+        let gSnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
+        const pStart = Date.now()
+        while (!signal.aborted && Date.now() - pStart < 7500) {
+          await abortableSleep(700, signal)
+          const pReady = guard.assertReadyForAction({
+            requireOfficialConsole: true,
+            expectedProjectId: cand.projectId
+          })
+          if (!pReady.ok) {
+            pauseTask(pReady.reason, pReady.detail)
+            return false
+          }
+          gSnap = await inspectGeminiApiKeysPage(pReady.wc)
+          recordObservedEmail(gSnap.loggedInEmail)
+          if (
+            gSnap.needMfa ||
+            gSnap.needLogin ||
+            gSnap.needTos ||
+            gSnap.projectViolated ||
+            gSnap.pendingDelete ||
+            gSnap.billingRestricted ||
+            gSnap.accessDenied ||
+            gSnap.hasEnableApisCard ||
+            gSnap.createButtonState !== 'not_found' ||
+            gSnap.keys.length > 0
+          ) {
+            break
+          }
+        }
+        if (!gSnap || signal.aborted) return false
+        if (gSnap.needMfa) {
+          pauseTask('mfa_required')
+          return false
+        }
+        if (gSnap.needLogin) {
+          pauseTask('login_required')
+          return false
+        }
+        if (gSnap.needTos) {
+          pauseTask('tos_acceptance_required')
+          return false
+        }
+        if (gSnap.pendingDelete) {
+          pendingDeleteIds.add(cand.projectId)
+          pushTimeline('select_project', 'warn', `跳过待删除项目：${cand.projectId}`)
+          continue
+        }
+        if (gSnap.projectViolated) {
+          violatedMap.set(cand.projectId, {
+            projectId: cand.projectId,
+            name: cand.name,
+            reason: gSnap.violationReason || '控制台顶部提示项目已暂停或违反服务条款/政策'
+          })
+          pushTimeline(
+            'select_project',
+            'warn',
+            `检出违规/暂停项目：${cand.name} (${cand.projectId}) — ${gSnap.violationReason || '违反政策'}`
+          )
+          continue
+        }
+        if (gSnap.billingRestricted) {
+          billingRestrictedIds.add(cand.projectId)
+        }
+        keyCountByProject.set(cand.projectId, gSnap.keys.length)
+      }
+    }
+
+    // 检测到违反政策/已暂停的项目时，弹 1 次原生确认清单，用户确认后由脚本全自动逐个输 ID 关闭删除
+    const violatedList = [...violatedMap.values()]
+    if (violatedList.length > 0) {
       const mainWin = deps.getMainWindow()
       if (!mainWin || mainWin.isDestroyed()) {
         pauseTask('session_switched', '主窗口不可用')
         return false
       }
-      pushTimeline(
-        'select_project',
-        'info',
-        `发现 ${projects.length} 个可访问项目${hasDuplicateNames ? '（存在同名项目，请严格按完整项目 ID 选择）' : ''}，等待确认…`
-      )
-      const picked = await showVtProjectPickerSheet(
-        mainWin,
-        {
-          accountName: currentTask.accountName,
-          loggedInEmail: emailLabel,
-          projects
-        },
-        { getResolvedTheme: deps.getResolvedTheme }
-      )
-      if (picked.status !== 'vt-project-picked') {
+      const listDetail = violatedList
+        .map((v, i) => `${i + 1}. ${v.name}（${v.projectId}）\n   原因：${v.reason}`)
+        .join('\n')
+      const confirmRes = await dialog.showMessageBox(mainWin, {
+        type: 'warning',
+        title: '检测到违反政策的 Google Cloud 项目',
+        message: `自动巡检发现 ${violatedList.length} 个违反政策 / 已暂停的项目，是否由脚本自动逐个关闭删除？`,
+        detail: `${listDetail}\n\n确认后脚本将自动打开对应项目的设置页，填入项目 ID 执行关闭删除，随后自动选择健康项目继续创建 Vertex API 密钥。`,
+        buttons: ['自动删除以上违规项目并继续', '跳过删除，直接用健康项目', '取消任务'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      })
+
+      if (confirmRes.response === 2) {
         updateTask({
           status: 'cancelled',
-          statusMessage: '已取消选择项目，任务已停止',
+          statusMessage: '已取消处理违规项目，任务已停止',
           canResume: false,
           finishedAt: Date.now()
         })
         guard.release()
         return false
       }
-      const match = projects.find((p) => p.projectId === picked.projectId)
-      if (!match) {
-        pauseTask('dom_changed', '所选项目不在当前可访问列表中')
-        return false
+
+      if (confirmRes.response === 0) {
+        for (let i = 0; i < violatedList.length; i += 1) {
+          if (signal.aborted) return false
+          const vp = violatedList[i]
+          pushTimeline(
+            'select_project',
+            'info',
+            `正在自动关闭删除违规项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+          )
+          updateTask({
+            statusMessage: `正在自动删除违规项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+          })
+          const navSet = await guard.navigateLockedTab(
+            VT_OFFICIAL_URLS.projectSettings(vp.projectId),
+            signal
+          )
+          if (!navSet.ok) {
+            pushTimeline('select_project', 'warn', `打开违规项目 ${vp.projectId} 设置页失败，跳过继续`)
+            continue
+          }
+          await abortableSleep(1500, signal)
+          const delReady = guard.assertReadyForAction({
+            requireOfficialConsole: true,
+            expectedProjectId: vp.projectId
+          })
+          if (!delReady.ok) {
+            pauseTask(delReady.reason, delReady.detail)
+            return false
+          }
+          const delRes = await shutDownProjectOnce(delReady.wc, vp.projectId)
+          if (delRes.ok) {
+            pendingDeleteIds.add(vp.projectId)
+            pushTimeline(
+              'select_project',
+              'ok',
+              delRes.detail || `已自动关闭删除违规项目 ${vp.projectId}`
+            )
+          } else {
+            pushTimeline(
+              'select_project',
+              'warn',
+              `违规项目 ${vp.projectId} 自动删除未完成（${delRes.detail || delRes.reason}），已过滤跳过`
+            )
+          }
+        }
+      } else {
+        pushTimeline('select_project', 'info', `已跳过删除 ${violatedList.length} 个违规项目，自动过滤并选择健康项目`)
       }
-      chosen = match
     }
+
+    // 免弹窗自动选择最佳健康项目：
+    // 1. 排除违规与待删除项目，优先过滤结算受限项目；
+    // 2. 若当前已打开的项目（originPid）健康，优先直接锁定它；
+    // 3. 否则优先挑选第一个健康且尚未创建过 Vertex API Key 的项目；再退选第一个健康项目。
+    const nonViolated = projects.filter(
+      (p) => !violatedMap.has(p.projectId) && !pendingDeleteIds.has(p.projectId)
+    )
+    const healthyBilling = nonViolated.filter((p) => !billingRestrictedIds.has(p.projectId))
+    const pool = healthyBilling.length > 0 ? healthyBilling : nonViolated
+
+    if (pool.length === 0) {
+      pauseTask(
+        'project_access_denied',
+        `当前账号下没有可用的健康项目（已检出 ${violatedList.length} 个违规项目、${pendingDeleteIds.size} 个待删除项目），请新建健康项目并关联结算后点「继续」`
+      )
+      return false
+    }
+
+    const originHealthy = originPid ? pool.find((p) => p.projectId === originPid) : undefined
+    const freshNoKey = pool.find((p) => keyCountByProject.get(p.projectId) === 0)
+    const chosen = originHealthy || freshNoKey || pool[0]
+    const pickReason = originHealthy
+      ? '当前已打开的健康项目'
+      : freshNoKey
+        ? '首个健康且尚未建 Key 的项目'
+        : '首个健康项目'
 
     const expectedSa = expectedVertexExpressSa(chosen.projectId)
     pushTimeline(
       'select_project',
       'ok',
-      `已按完整项目 ID 锁定：${chosen.projectId}（显示名：${chosen.name}${emailLabel ? ` · 登录邮箱：${emailLabel}` : ''}）`
+      `已自动锁定项目：${chosen.projectId}（${pickReason} · 显示名：${chosen.name}${emailLabel ? ` · 登录邮箱：${emailLabel}` : ''}）`
     )
     updateTask({
       projectId: chosen.projectId,
       projectName: chosen.name,
       expectedServiceAccount: expectedSa,
-      statusMessage: `已锁定项目 ${chosen.projectId}`
+      statusMessage: `已自动锁定健康项目 ${chosen.projectId}`
     })
     return true
   }
 
-  /** Step 3：核查项目关联企业结算账号与 aiplatform.googleapis.com 启用状态（最小权限子邮箱无结算查看权时不误拦截） */
+  /** Step 3：核查项目结算账号，并在「Gemini 平台 → API 密钥」必检「启用 API → 全部启用」（老号复检、新号一键全启用） */
   async function runStepCheckReadiness(signal: AbortSignal): Promise<boolean> {
     if (!currentTask?.projectId) return false
     const projectId = currentTask.projectId
@@ -599,17 +771,116 @@ export function createVtApiModule(deps: {
       pushTimeline(
         'check_readiness',
         'ok',
-        `项目 ${projectId} 已关联企业结算账号${billSnap.billingAccountId ? `（${billSnap.billingAccountId}）` : ''}`
+        `项目 ${projectId} 已关联结算账号${billSnap.billingAccountId ? `（${billSnap.billingAccountId}）` : ''}`
       )
     } else {
       pushTimeline(
         'check_readiness',
         'info',
-        `当前登录账号（${currentTask.loggedInEmail || '子账号'}）无结算页查看权限，继续核验 ${VT_API_TARGET_SERVICE} 启用状态`
+        `当前登录账号（${currentTask.loggedInEmail || '子账号'}）无结算页查看权限，继续进入 Gemini 平台检查全部 API 启用状态`
       )
     }
 
-    // 3B. 检查 aiplatform.googleapis.com 启用状态
+    // 3B. 无论新号老号，都进入「Gemini 平台 → API 密钥」打开「启用 API」清单：有未启用则一键全部启用，已全启用则直接通过
+    const navGemApis = await guard.navigateLockedTab(VT_OFFICIAL_URLS.geminiApiKeys(projectId), signal)
+    if (!navGemApis.ok) {
+      pauseTask(navGemApis.reason, navGemApis.detail)
+      return false
+    }
+
+    let gemReadySnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
+    const gWait = Date.now()
+    while (!signal.aborted && Date.now() - gWait < 9500) {
+      await abortableSleep(750, signal)
+      const gChk = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (!gChk.ok) {
+        pauseTask(gChk.reason, gChk.detail)
+        return false
+      }
+      gemReadySnap = await inspectGeminiApiKeysPage(gChk.wc)
+      recordObservedEmail(gemReadySnap.loggedInEmail)
+      if (
+        gemReadySnap.needMfa ||
+        gemReadySnap.needLogin ||
+        gemReadySnap.needTos ||
+        gemReadySnap.billingRestricted ||
+        gemReadySnap.accessDenied ||
+        gemReadySnap.hasEnableApisCard ||
+        gemReadySnap.createButtonState !== 'not_found'
+      ) {
+        break
+      }
+    }
+
+    if (!gemReadySnap || signal.aborted) return false
+    if (gemReadySnap.needMfa) {
+      pauseTask('mfa_required')
+      return false
+    }
+    if (gemReadySnap.needLogin) {
+      pauseTask('login_required')
+      return false
+    }
+    if (gemReadySnap.needTos) {
+      pauseTask('tos_acceptance_required')
+      return false
+    }
+    if (gemReadySnap.billingRestricted) {
+      pauseTask('billing_restricted', `项目 ${projectId} 提示需要启用或恢复结算账号`)
+      return false
+    }
+
+    if (!gemReadySnap.accessDenied) {
+      const apiCheckReady = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
+      })
+      if (!apiCheckReady.ok) {
+        pauseTask(apiCheckReady.reason, apiCheckReady.detail)
+        return false
+      }
+      updateTask({ statusMessage: '正在「Gemini 平台 → 启用 API」检查并启用全部所需 API…' })
+      const enableAllRes = await ensureGeminiPlatformAllApisEnabledOnce(apiCheckReady.wc)
+      if (enableAllRes.ok && enableAllRes.state === 'already_all_enabled') {
+        pushTimeline(
+          'check_readiness',
+          'ok',
+          enableAllRes.detail || 'Gemini 平台所需全部 API 均已启用（含 Vertex AI API）'
+        )
+        return true
+      }
+      if (enableAllRes.ok && enableAllRes.state === 'enabled_all_now') {
+        pushTimeline(
+          'check_readiness',
+          'ok',
+          enableAllRes.detail || '已一键全部启用 Gemini 平台所需 API（含 Vertex AI API）'
+        )
+        return true
+      }
+      if (!enableAllRes.ok) {
+        if (enableAllRes.reason === 'billing_restricted') {
+          pauseTask('billing_restricted', enableAllRes.detail)
+          return false
+        }
+        if (enableAllRes.reason === 'permission_denied') {
+          pauseTask('project_access_denied', enableAllRes.detail)
+          return false
+        }
+        pauseTask('dom_changed', enableAllRes.detail)
+        return false
+      }
+      // card_not_present：页面未展示「启用 API」卡片，继续兜底核验 aiplatform.googleapis.com
+      pushTimeline(
+        'check_readiness',
+        'info',
+        `Gemini 平台页未展示「启用 API」卡片，转往 API 库核验 ${VT_API_TARGET_SERVICE} 启用状态…`
+      )
+    }
+
+    // 3C（兜底）. 当「启用 API」卡片不存在或子邮箱无权访问 Gemini 平台页时，检查 aiplatform.googleapis.com 启用状态
     const navApi = await guard.navigateLockedTab(VT_OFFICIAL_URLS.vertexApiLibrary(projectId), signal)
     if (!navApi.ok) {
       pauseTask(navApi.reason, navApi.detail)
@@ -1624,6 +1895,142 @@ export function createVtApiModule(deps: {
     }
     baselineKeys = preSnap.keys
 
+    // 5A-优先入口：先尝试在「Gemini 平台 → API 密钥」直接点击「+ 创建 API 密钥」（自带 vertex-express 与 Agent Platform API 绑定）
+    if (policyPropRetry === 0) {
+      pushTimeline(
+        'create_key',
+        'info',
+        '优先前往「Gemini 平台 → API 密钥」检查并一键创建 Vertex API 密钥…'
+      )
+      const navGemPrimary = await guard.navigateLockedTab(
+        VT_OFFICIAL_URLS.geminiApiKeys(projectId),
+        signal
+      )
+      if (navGemPrimary.ok) {
+        let gemPrimarySnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
+        const maxPrimaryRounds = isOrgPolicyRecentlyUpdated() ? 4 : 1
+        for (let r = 0; r < maxPrimaryRounds && !signal.aborted; r += 1) {
+          if (r > 0) {
+            pushTimeline(
+              'create_key',
+              'info',
+              `组织策略刚放行，等待「Gemini 平台 → 创建 API 密钥」按钮解锁（15 秒后刷新，第 ${r}/${maxPrimaryRounds - 1} 次）…`
+            )
+            updateTask({
+              statusMessage: `等待 Google 组织策略同步解锁「创建 API 密钥」（第 ${r}/${maxPrimaryRounds - 1} 次刷新）…`
+            })
+            await abortableSleep(15_000, signal)
+            if (signal.aborted) return false
+            const reNav = await guard.navigateLockedTab(
+              VT_OFFICIAL_URLS.geminiApiKeys(projectId),
+              signal
+            )
+            if (!reNav.ok) break
+          }
+          const gStart = Date.now()
+          while (!signal.aborted && Date.now() - gStart < 10_000) {
+            await abortableSleep(800, signal)
+            const gReady = guard.assertReadyForAction({
+              requireOfficialConsole: true,
+              expectedProjectId: projectId
+            })
+            if (!gReady.ok) {
+              pauseTask(gReady.reason, gReady.detail)
+              return false
+            }
+            gemPrimarySnap = await inspectGeminiApiKeysPage(gReady.wc)
+            recordObservedEmail(gemPrimarySnap.loggedInEmail)
+            if (
+              gemPrimarySnap.needMfa ||
+              gemPrimarySnap.needLogin ||
+              gemPrimarySnap.needTos ||
+              gemPrimarySnap.accessDenied ||
+              gemPrimarySnap.billingRestricted ||
+              gemPrimarySnap.createButtonState !== 'not_found'
+            ) {
+              break
+            }
+          }
+          if (gemPrimarySnap && gemPrimarySnap.createButtonState === 'enabled') break
+          if (
+            !gemPrimarySnap ||
+            gemPrimarySnap.needMfa ||
+            gemPrimarySnap.needLogin ||
+            gemPrimarySnap.needTos ||
+            gemPrimarySnap.accessDenied ||
+            gemPrimarySnap.billingRestricted
+          ) {
+            break
+          }
+        }
+
+        if (signal.aborted) return false
+        if (gemPrimarySnap?.needMfa) {
+          pauseTask('mfa_required')
+          return false
+        }
+        if (gemPrimarySnap?.needLogin) {
+          pauseTask('login_required')
+          return false
+        }
+        if (gemPrimarySnap?.needTos) {
+          pauseTask('tos_acceptance_required')
+          return false
+        }
+        if (gemPrimarySnap?.billingRestricted) {
+          pauseTask('billing_restricted')
+          return false
+        }
+
+        if (gemPrimarySnap && gemPrimarySnap.createButtonState === 'enabled') {
+          const clickReady = guard.assertReadyForAction({
+            requireOfficialConsole: true,
+            expectedProjectId: projectId
+          })
+          if (!clickReady.ok) {
+            pauseTask(clickReady.reason, clickReady.detail)
+            return false
+          }
+          submittedKeyDisplayName = null
+          updateTask({ writeCommitted: true })
+          const gemClick = await clickCreateApiKeyOnce(clickReady.wc)
+          if (gemClick.ok) {
+            pushTimeline(
+              'create_key',
+              'ok',
+              '已在「Gemini 平台 → API 密钥」一键提交创建，正在前往凭证列表核对并跳转复制页…'
+            )
+            await abortableSleep(2500, signal)
+            return runReadbackVerification(signal, true)
+          }
+          updateTask({ writeCommitted: false })
+        }
+
+        pushTimeline(
+          'create_key',
+          'info',
+          `Gemini 平台「创建 API 密钥」当前不可用（${gemPrimarySnap?.createButtonState || '未知'}），自动切换至「API 和服务 → 凭证」兜底创建…`
+        )
+      }
+
+      // 切回 /apis/credentials 走兜底创建
+      const navBack = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+      if (!navBack.ok) {
+        pauseTask(navBack.reason, navBack.detail)
+        return false
+      }
+      await abortableSleep(1400, signal)
+    }
+
+    const credWriteCheck = guard.assertReadyForAction({
+      requireOfficialConsole: true,
+      expectedProjectId: projectId
+    })
+    if (!credWriteCheck.ok) {
+      pauseTask(credWriteCheck.reason, credWriteCheck.detail)
+      return false
+    }
+
     const displayName = buildKeyDisplayName(currentTask.loggedInEmail)
     submittedKeyDisplayName = displayName
 
@@ -1633,7 +2040,7 @@ export function createVtApiModule(deps: {
       `正在凭证页创建「${displayName}」（限制：Agent Platform API · 绑定：${expectedSa}）…`
     )
 
-    const created = await createVertexApiKeyViaCredentialsOnce(preSnapCheck.wc, {
+    const created = await createVertexApiKeyViaCredentialsOnce(credWriteCheck.wc, {
       projectId,
       targetServiceAccount: expectedSa,
       displayName

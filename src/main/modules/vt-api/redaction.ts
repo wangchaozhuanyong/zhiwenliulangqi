@@ -148,6 +148,8 @@ export const VT_OFFICIAL_URLS = {
     `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   projectIam: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  projectSettings: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/settings?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   orgIam: (organizationId: string): string =>
     `https://console.cloud.google.com/iam-admin/iam?organizationId=${encodeURIComponent(organizationId)}&hl=zh-CN`
 } as const

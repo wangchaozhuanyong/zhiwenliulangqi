@@ -125,6 +125,11 @@ const CONSOLE_IDENTITY_AND_AUTH_JS = `
   };
 `
 
+export interface ProjectHealthHint {
+  status: 'active' | 'violated' | 'pending_delete'
+  reason?: string
+}
+
 export interface ProjectDiscoverySnapshot {
   href: string
   loggedInEmail: string | null
@@ -135,7 +140,24 @@ export interface ProjectDiscoverySnapshot {
   accessDenied: boolean
   currentProjectId: string | null
   projects: VtApiProjectOption[]
+  projectHealthHints: Record<string, ProjectHealthHint>
   loading: boolean
+}
+
+export interface ProjectShutdownOutcome {
+  ok: boolean
+  alreadyPendingDelete?: boolean
+  reason?: 'not_found' | 'ambiguous' | 'disabled' | 'permission_denied' | 'error'
+  detail?: string
+}
+
+export interface EnableAllApisOutcome {
+  ok: boolean
+  state: 'already_all_enabled' | 'enabled_all_now' | 'card_not_present' | 'error'
+  enabledCount?: number
+  disabledCount?: number
+  reason?: 'billing_restricted' | 'permission_denied' | 'timeout' | 'error'
+  detail?: string
 }
 
 export interface ProjectBillingInspectionSnapshot {
@@ -266,10 +288,16 @@ export interface EphemeralKeyReadOutcome {
 
 export interface GeminiApiKeysPageSnapshot {
   href: string
+  loggedInEmail: string | null
   needLogin: boolean
   needMfa: boolean
+  needTos: boolean
   accessDenied: boolean
   billingRestricted: boolean
+  projectViolated: boolean
+  violationReason: string
+  pendingDelete: boolean
+  hasEnableApisCard: boolean
   loading: boolean
   createButtonState: 'enabled' | 'disabled_by_policy' | 'disabled_other' | 'ambiguous' | 'not_found'
   policyBlocked: boolean
@@ -313,6 +341,7 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       accessDenied: false,
       currentProjectId: null,
       projects: [],
+      projectHealthHints: {},
       loading: false
     }
   }
@@ -334,11 +363,30 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
     );
 
     const found = new Map();
+    const healthHints = {};
     const pidRe = /^(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,30}[a-z0-9]$/;
     const pNumRe = /^\\d{8,16}$/;
     const reservedSlugs = new Set([
       'billing', 'welcome', 'iam-admin', 'agent-platform', 'vertex-ai', 'projectselector2', 'cloud-resource-manager'
     ]);
+
+    const recordRowHealth = (pid, rowEl) => {
+      if (!pid || !rowEl) return;
+      const ariaBlob = [...rowEl.querySelectorAll('[aria-label], [title], [mattooltip], [data-tooltip]')]
+        .map((n) => [n.getAttribute('aria-label') || '', n.getAttribute('title') || '', n.getAttribute('mattooltip') || '', n.getAttribute('data-tooltip') || ''].join(' '))
+        .join(' ');
+      const blob = ((rowEl.innerText || rowEl.textContent || '') + ' ' + ariaBlob).replace(/\\s+/g, ' ').trim();
+      if (/待删除|等待删除|即將刪除|计划删除|計劃刪除|pending\\s*delet|scheduled\\s*for\\s*deletion|marked\\s*for\\s*deletion/i.test(blob)) {
+        healthHints[pid] = { status: 'pending_delete', reason: '项目处于待删除状态' };
+      } else if (
+        /违反.*(?:政策|条款|服务条款|规定)|違反.*(?:政策|條款)|已暂停|已暫停|已挂起|已停用|suspended|policy\\s*violation|violat(?:ed|ing|ion)\\s*(?:google|cloud|terms|policy)|terms\\s*of\\s*service\\s*violation|appeal\\s*suspension|提交申诉/i.test(
+          blob
+        )
+      ) {
+        const m = blob.match(/(?:违反[^。；\\n]{0,40}|已暂停[^。；\\n]{0,30}|suspended[^.\\n]{0,40}|policy\\s*violation[^.\\n]{0,40})/i);
+        healthHints[pid] = { status: 'violated', reason: (m ? m[0] : '项目已暂停或违反政策').trim().slice(0, 80) };
+      }
+    };
 
     const pushProj = (pid, name, num) => {
       if (!pid || !pidRe.test(pid) || reservedSlugs.has(pid)) return;
@@ -382,14 +430,20 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
             name = cell;
           }
         }
-        if (pid) pushProj(pid, name || pid, num);
+        if (pid) {
+          pushProj(pid, name || pid, num);
+          recordRowHealth(pid, row);
+        }
       }
       // 顺带扫行内带 ?project= 的链接
       for (const a of row.querySelectorAll('a[href*="project="]')) {
         try {
           const u = new URL(a.getAttribute('href') || '', location.origin);
           const p = u.searchParams.get('project');
-          if (p) pushProj(p, (a.textContent || '').replace(/\\s+/g, ' ').trim() || p, '');
+          if (p) {
+            pushProj(p, (a.textContent || '').replace(/\\s+/g, ' ').trim() || p, '');
+            recordRowHealth(p, row);
+          }
         } catch {}
       }
     }
@@ -442,12 +496,22 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       accessDenied,
       currentProjectId: currentPid,
       projects: list.slice(0, 120),
+      projectHealthHints: healthHints,
       loading
     };
   })()`)) as ProjectDiscoverySnapshot
 
   const urlPid = extractProjectIdFromUrl(raw.href)
   const cleanProjects = (raw.projects || []).filter((p) => isValidProjectId(p.projectId))
+  const cleanHints: Record<string, ProjectHealthHint> = {}
+  for (const [k, v] of Object.entries(raw.projectHealthHints || {})) {
+    if (isValidProjectId(k) && v && (v.status === 'active' || v.status === 'violated' || v.status === 'pending_delete')) {
+      cleanHints[k] = {
+        status: v.status,
+        ...(v.reason ? { reason: redactSensitiveText(v.reason).slice(0, 100) } : {})
+      }
+    }
+  }
   return {
     ...raw,
     loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null,
@@ -457,7 +521,8 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
         : null,
     currentProjectId:
       raw.currentProjectId && isValidProjectId(raw.currentProjectId) ? raw.currentProjectId : urlPid,
-    projects: cleanProjects
+    projects: cleanProjects,
+    projectHealthHints: cleanHints
   }
 }
 
@@ -767,15 +832,21 @@ export async function clickEnableVertexApiOnce(wc: WebContents): Promise<ClickAc
   })()`)) as ClickActionOutcome
 }
 
-/** Step 4 & Step 5 只读探测：检查 Gemini 平台 API 密钥页状态并读取非敏感密钥行列表（严禁读取任何 AIza 明文） */
+/** Step 4 & Step 5 只读探测：检查 Gemini 平台 API 密钥页状态、项目违规/暂停横幅、启用 API 卡片并读取非敏感密钥行列表（严禁读取任何 AIza 明文） */
 export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiApiKeysPageSnapshot> {
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
       needLogin: false,
       needMfa: false,
+      needTos: false,
       accessDenied: false,
       billingRestricted: false,
+      projectViolated: false,
+      violationReason: '',
+      pendingDelete: false,
+      hasEnableApisCard: false,
       loading: false,
       createButtonState: 'not_found',
       policyBlocked: false,
@@ -786,18 +857,13 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
 
   const constraint = JSON.stringify(VT_API_CONSTRAINT_NAME)
   const raw = (await wc.executeJavaScript(`(() => {
+    ${CONSOLE_IDENTITY_AND_AUTH_JS}
     const href = location.href || '';
-    const lowerHref = href.toLowerCase();
     const bodyText = (document.body?.innerText || '').slice(0, 18000);
     const lowerBody = bodyText.toLowerCase();
     const constraintName = ${constraint}.toLowerCase();
-
-    const needMfa =
-      lowerHref.includes('/signin/challenge/') ||
-      /2-step verification|两步验证|兩步驟驗證/.test(lowerBody);
-    const needLogin =
-      !needMfa &&
-      (lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin'));
+    const { loggedInEmail } = readLoggedInIdentity();
+    const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
 
     const accessDenied =
       /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问/.test(lowerBody);
@@ -809,6 +875,31 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+
+    // 检测顶部红/橙色项目违规/暂停横幅与待删除状态（严格排除正常组织策略说明文字）
+    const alertBanners = [
+      ...document.querySelectorAll(
+        '[role="alert"], cfc-notification-bar, .cfc-notification-bar, cfc-callout, .cfc-message-bar, [class*="suspension"], [class*="violation"]'
+      )
+    ]
+      .filter(isVisible)
+      .map((el) => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+      .filter(Boolean);
+    const bannerBlob = alertBanners.join(' | ');
+    const violationRe =
+      /(?:此项目|该项目|项目|專案|project)\\s*(?:已暂停|已暫停|已挂起|已被暂停|已被停用|is\\s*suspended|has\\s*been\\s*suspended|was\\s*suspended)|suspended\\s+due\\s+to|违反了?\\s*(?:google\\s*cloud\\s*)?(?:服务条款|政策|使用条款|计划政策)|違反了?\\s*(?:google\\s*cloud\\s*)?(?:服務條款|政策)|violat(?:ed|ing|ion)\\s+(?:our\\s+|the\\s+|google\\s*cloud\\s*)?(?:terms\\s*of\\s*service|acceptable\\s*use|polic)|提交申诉|请求复审|appeal\\s+(?:this\\s+)?(?:decision|suspension)/i;
+    const pendingDeleteRe =
+      /(?:此项目|该项目|项目|project)\\s*(?:计划于|已安排|待删除|等待删除|is\\s*scheduled\\s*to\\s*be\\s*deleted|is\\s*pending\\s*deletion|marked\\s*for\\s*deletion)|恢复此项目|restore\\s*this\\s*project/i;
+
+    const pendingDelete = pendingDeleteRe.test(bannerBlob) || pendingDeleteRe.test(bodyText);
+    const bannerViolMatch = bannerBlob.match(violationRe);
+    const bodyViolMatch = !bannerViolMatch ? bodyText.match(violationRe) : null;
+    const projectViolated = Boolean(bannerViolMatch || bodyViolMatch);
+    const violationReason = bannerViolMatch
+      ? bannerBlob.slice(0, 140)
+      : bodyViolMatch
+        ? bodyViolMatch[0].slice(0, 120)
+        : '';
     const textWithoutIcons = (el) => {
       const parts = [];
       const walk = (node) => {
@@ -941,9 +1032,18 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       });
     }
 
+    const hasEnableApisCard = buttons.some(
+      (el) =>
+        !el.closest('nav, header, [role="navigation"]') &&
+        /^(?:启用\\s*api|啟用\\s*api|enable\\s*apis?)$/i.test(labelOf(el))
+    );
+
     const loading =
       createBtns.length === 0 &&
       keys.length === 0 &&
+      !hasEnableApisCard &&
+      !projectViolated &&
+      !pendingDelete &&
       !policyBlocked &&
       !accessDenied &&
       !billingRestricted &&
@@ -951,10 +1051,16 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
 
     return {
       href,
+      loggedInEmail,
       needLogin,
       needMfa,
+      needTos,
       accessDenied,
       billingRestricted,
+      projectViolated,
+      violationReason,
+      pendingDelete,
+      hasEnableApisCard,
       loading,
       createButtonState,
       policyBlocked,
@@ -966,6 +1072,8 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
   // 主进程侧二次强制脱敏清洗
   return {
     ...raw,
+    loggedInEmail: isValidUserEmail(raw.loggedInEmail) ? raw.loggedInEmail.trim().toLowerCase() : null,
+    violationReason: redactSensitiveText(raw.violationReason || '').slice(0, 140),
     keys: (raw.keys || []).map((k) => ({
       ...k,
       displayName: redactSensitiveText(k.displayName),
@@ -2809,19 +2917,395 @@ export async function clickCreateApiKeyOnce(wc: WebContents): Promise<ClickActio
     }
     target.click();
 
-    // 若点击后弹出二次确认对话框（含「创建 / Create」提交按钮），单次确认提交
-    await sleep(900);
-    const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
-    if (dialogs.length === 1) {
-      const dialogConfirmBtns = [...dialogs[0].querySelectorAll('button')]
-        .filter(isVisible)
-        .filter((el) => /^(?:创建|建立|create|确认|confirm)$/i.test(labelOf(el)));
-      if (dialogConfirmBtns.length === 1 && !dialogConfirmBtns[0].disabled) {
-        dialogConfirmBtns[0].click();
+    // 若点击后弹出二次确认对话框（含「创建 / Create」提交按钮），单次确认提交；若直接弹出「API 密钥已创建」则等待稳定后返回
+    for (let w = 0; w < 10; w += 1) {
+      await sleep(450);
+      const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+      if (dialogs.length === 1) {
+        const dlgText = dialogs[0].innerText || '';
+        if (/api\\s*密钥已创建|api\\s*金鑰已建立|api\\s*key\\s*created/i.test(dlgText)) {
+          break;
+        }
+        const dialogConfirmBtns = [...dialogs[0].querySelectorAll('button')]
+          .filter(isVisible)
+          .filter((el) => /^(?:创建|建立|create|确认|confirm)$/i.test(labelOf(el)));
+        if (dialogConfirmBtns.length === 1 && !dialogConfirmBtns[0].disabled) {
+          dialogConfirmBtns[0].click();
+          await sleep(1200);
+          break;
+        }
       }
     }
     return { ok: true };
   })()`)) as ClickActionOutcome
+}
+
+/**
+ * Step 2 清理原语：在用户确认后，前往项目设置页（/iam-admin/settings?project=<pid>）输入完整项目 ID 关闭删除该违规项目
+ * 严格防护：
+ * 1. 绝不误点顶部结算横幅的「关闭」按钮；
+ * 2. 必须弹出确认弹窗且弹窗正文中明确包含目标 projectId，才填入 projectId 并单次点击关闭确认。
+ */
+export async function shutDownProjectOnce(
+  wc: WebContents,
+  projectId: string
+): Promise<ProjectShutdownOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
+  if (!isValidProjectId(projectId)) return { ok: false, reason: 'error', detail: '项目 ID 非法' }
+  const pidLit = JSON.stringify(projectId.trim())
+
+  return (await wc.executeJavaScript(`(async () => {
+    const targetPid = ${pidLit};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
+    const labelOf = (el) => {
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
+    };
+    const setInputVal = (input, val) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      input.focus();
+      if (setter) setter.call(input, val);
+      else input.value = val;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // 等待项目设置页主体渲染
+    for (let w = 0; w < 12; w += 1) {
+      const txt = document.body?.innerText || '';
+      if (txt.includes(targetPid) || /项目设置|專案設定|project\\s*settings|待删除|pending\\s*deletion/i.test(txt)) break;
+      await sleep(400);
+    }
+
+    const bodyText = (document.body?.innerText || '').slice(0, 14000);
+    if (/待删除|计划于|pending\\s*deletion|scheduled\\s*to\\s*be\\s*deleted|恢复此项目|restore/i.test(bodyText)) {
+      return { ok: true, alreadyPendingDelete: true, detail: '项目 ' + targetPid + ' 已处于待删除状态' };
+    }
+    if (/you do not have sufficient permissions|permission denied|您没有足够的权限|无权访问/i.test(bodyText)) {
+      return { ok: false, reason: 'permission_denied', detail: '当前账号无权关闭删除项目 ' + targetPid };
+    }
+
+    // 定位页面工具栏的「关闭 / Shut down」按钮（严禁误点顶部结算通知横幅里的「关闭」）
+    const allBtns = [...document.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+    const dedupBtns = allBtns.filter((b) => !allBtns.some((o) => o !== b && o.contains(b)));
+    const isInBanner = (el) => {
+      if (el.closest('cfc-notification-bar, .cfc-notification-bar, [role="alert"], .cfc-message-bar, cfc-callout, header, nav, [role="navigation"]')) {
+        return true;
+      }
+      const pText = (el.parentElement?.parentElement?.innerText || '').slice(0, 260);
+      return /结算账号|产生费用|learn\\s*more|查看费用|billing\\s*account/i.test(pText);
+    };
+    const shutdownBtns = dedupBtns.filter((el) => {
+      if (isInBanner(el)) return false;
+      return /^(?:关闭|關閉|停用|删除项目|刪除專案|shut\\s*down|delete\\s*project)$/i.test(labelOf(el));
+    });
+
+    if (shutdownBtns.length === 0) {
+      return { ok: false, reason: 'not_found', detail: '项目 ' + targetPid + ' 设置页未找到「关闭 / Shut down」按钮' };
+    }
+    const targetBtn =
+      shutdownBtns.find((el) => Boolean(el.closest('cfc-action-bar, .cfc-action-bar, [class*="action-bar"], [class*="toolbar"]'))) ||
+      shutdownBtns[0];
+    if (isDisabled(targetBtn)) {
+      return { ok: false, reason: 'disabled', detail: '项目 ' + targetPid + ' 的「关闭」按钮不可点击（可能缺少项目 Owner 权限）' };
+    }
+
+    targetBtn.scrollIntoView?.({ block: 'center' });
+    targetBtn.click();
+
+    // 等待二次确认弹窗并严格校验弹窗中包含目标 targetPid
+    let dlg = null;
+    for (let w = 0; w < 12; w += 1) {
+      await sleep(350);
+      const dlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+      dlg = dlgs.find((d) => (d.innerText || '').includes(targetPid)) || null;
+      if (dlg) break;
+    }
+    if (!dlg) {
+      return { ok: false, reason: 'not_found', detail: '点击「关闭」后未弹出包含项目 ID ' + targetPid + ' 的删除确认弹窗' };
+    }
+
+    const input = [...dlg.querySelectorAll('input[type="text"], input:not([type])')].filter(isVisible)[0];
+    if (!input) {
+      return { ok: false, reason: 'not_found', detail: '删除确认弹窗中未找到项目 ID 输入框' };
+    }
+    setInputVal(input, targetPid);
+    await sleep(450);
+
+    // 确认按钮解锁后单次点击关闭/删除
+    let confirmBtn = null;
+    for (let w = 0; w < 8; w += 1) {
+      const cBtns = [...dlg.querySelectorAll('button')]
+        .filter(isVisible)
+        .filter((b) => /^(?:关闭|關閉|停用|删除|刪除|确认关闭|shut\\s*down|delete|confirm)$/i.test(labelOf(b)));
+      confirmBtn = cBtns.find((b) => !isDisabled(b)) || null;
+      if (confirmBtn) break;
+      await sleep(300);
+    }
+    if (!confirmBtn) {
+      return { ok: false, reason: 'disabled', detail: '填入项目 ID ' + targetPid + ' 后确认关闭按钮仍不可点击' };
+    }
+    confirmBtn.click();
+
+    // 等待弹窗关闭或出现待删除提示（最多 10 秒）
+    for (let w = 0; w < 22; w += 1) {
+      await sleep(450);
+      const openDlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
+      if (openDlgs.length === 0) return { ok: true, detail: '已提交关闭删除违规项目 ' + targetPid };
+      const errTxt = [...openDlgs[0].querySelectorAll('mat-error, [role="alert"], .cfc-error-message')]
+        .filter(isVisible)
+        .map((e) => (e.innerText || '').trim())
+        .filter(Boolean)
+        .join(' | ');
+      if (errTxt) {
+        return { ok: false, reason: 'error', detail: '删除项目 ' + targetPid + ' 失败：' + errTxt.slice(0, 140) };
+      }
+    }
+    return { ok: true, detail: '已提交关闭删除违规项目 ' + targetPid };
+  })()`)) as ProjectShutdownOutcome
+}
+
+/**
+ * Step 3B 原语：在「Gemini 平台 → API 密钥」页面打开「启用 API」弹窗，检查所有平台 API 状态：
+ * - 若老号全部已启用（未启用数 = 0 或按钮禁用）：点「取消」关闭弹窗直接通过；
+ * - 若新号存在任意未启用 API：点击弹窗右下角「启用」一键全部启用，并轮询等待全部启用完成。
+ */
+export async function ensureGeminiPlatformAllApisEnabledOnce(
+  wc: WebContents
+): Promise<EnableAllApisOutcome> {
+  if (wc.isDestroyed()) return { ok: false, state: 'error', reason: 'error', detail: '标签页已销毁' }
+
+  return (await wc.executeJavaScript(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const textWithoutIcons = (el) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const v = (node.nodeValue || '').trim();
+          if (v) parts.push(v);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (
+          node.matches &&
+          node.matches('mat-icon, .material-icons, .google-material-icons, .google-symbols, .material-symbols-outlined, svg')
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(el);
+      return parts.join(' ').replace(/\\s+/g, ' ').trim();
+    };
+    const labelOf = (el) => {
+      const clean = textWithoutIcons(el);
+      const rawText = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+      const aria = ((el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+      const title = ((el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      if (clean) return clean;
+      if (aria || title) return aria || title;
+      return rawText;
+    };
+    const findButtons = (root = document) => {
+      const list = [...root.querySelectorAll('button, a[role="button"], [role="button"]')].filter(isVisible);
+      return list.filter((b) => !list.some((o) => o !== b && o.contains(b)));
+    };
+
+    // 1. 查找下方卡片里的「启用 API / Enable APIs」入口按钮
+    let cardBtn = null;
+    for (let w = 0; w < 10; w += 1) {
+      cardBtn =
+        findButtons().find(
+          (el) =>
+            !el.closest('nav, header, [role="navigation"]') &&
+            /^(?:启用\\s*api|啟用\\s*api|enable\\s*apis?)$/i.test(labelOf(el))
+        ) || null;
+      if (cardBtn) break;
+      await sleep(400);
+    }
+    if (!cardBtn) {
+      return { ok: true, state: 'card_not_present', detail: '当前页未展示「启用 API」卡片，将回退核对 Vertex AI API 状态' };
+    }
+    if (isDisabled(cardBtn)) {
+      return { ok: true, state: 'already_all_enabled', enabledCount: 0, disabledCount: 0, detail: '「启用 API」卡片入口已就绪' };
+    }
+
+    cardBtn.scrollIntoView?.({ block: 'center' });
+    await sleep(200);
+    cardBtn.click();
+
+    // 2. 等待「启用 API」弹窗挂载并加载出各 API 的「已启用 / 未启用」状态列表
+    const findApiDialog = () =>
+      [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
+        .filter(isVisible)
+        .find((d) => /启用\\s*api|啟用\\s*api|enable\\s*api/i.test(d.innerText || '')) || null;
+
+    const countApiStatuses = (dlg) => {
+      const txt = dlg.innerText || '';
+      const disabledHits = txt.match(/未启用|未啟用|not\\s*enabled/gi) || [];
+      const enabledHits = txt.match(/已启用|已啟用|\\benabled\\b/gi) || [];
+      return { disabledCount: disabledHits.length, enabledCount: enabledHits.length };
+    };
+
+    let dlg = null;
+    let counts = { disabledCount: 0, enabledCount: 0 };
+    for (let w = 0; w < 18; w += 1) {
+      await sleep(400);
+      dlg = findApiDialog();
+      if (dlg) {
+        counts = countApiStatuses(dlg);
+        if (counts.disabledCount > 0 || counts.enabledCount > 0) break;
+      }
+    }
+    if (!dlg) {
+      return { ok: true, state: 'card_not_present', detail: '点击「启用 API」后未检测到清单弹窗，转单 API 核验' };
+    }
+
+    const closeModal = async (modal) => {
+      const closeBtn = findButtons(modal).find((b) =>
+        /^(?:取消|关闭|關閉|完成|cancel|close|done)$/i.test(labelOf(b))
+      );
+      if (closeBtn && !isDisabled(closeBtn)) {
+        closeBtn.click();
+        await sleep(500);
+      } else {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await sleep(400);
+      }
+    };
+
+    const modalEnableBtn = findButtons(dlg).find((b) =>
+      /^(?:启用|啟用|全部启用|全部啟用|enable|enable\\s*all)$/i.test(labelOf(b))
+    );
+
+    // 3. 若老号全部 API 均已启用（未启用数 = 0 或「启用」按钮禁用），直接关弹窗返回
+    if (counts.disabledCount === 0 || !modalEnableBtn || isDisabled(modalEnableBtn)) {
+      await closeModal(dlg);
+      return {
+        ok: true,
+        state: 'already_all_enabled',
+        enabledCount: counts.enabledCount,
+        disabledCount: 0,
+        detail: 'Gemini 平台清单内全部 ' + counts.enabledCount + ' 项 API 均已启用'
+      };
+    }
+
+    // 4. 新号或存在未启用项：单次点击弹窗右下角「启用」全部启用，并等待完成（最多 55 秒）
+    const initialDisabled = counts.disabledCount;
+    modalEnableBtn.scrollIntoView?.({ block: 'center' });
+    modalEnableBtn.click();
+
+    for (let w = 0; w < 46; w += 1) {
+      await sleep(1200);
+      const curDlg = findApiDialog();
+      if (!curDlg) {
+        return {
+          ok: true,
+          state: 'enabled_all_now',
+          enabledCount: counts.enabledCount + initialDisabled,
+          disabledCount: 0,
+          detail: '已一键全部启用 Gemini 平台缺失的 ' + initialDisabled + ' 项 API'
+        };
+      }
+      const dlgText = curDlg.innerText || '';
+      if (/billing\\s*must\\s*be\\s*enabled|enable\\s*billing|需要启用结算|必须启用结算|结算账号已停用/i.test(dlgText)) {
+        await closeModal(curDlg);
+        return { ok: false, state: 'error', reason: 'billing_restricted', detail: '一键启用全部 API 提示结算受限，请先核查结算状态' };
+      }
+      if (/permission\\s*denied|does\\s*not\\s*have\\s*permission|没有足够的权限|无权/i.test(dlgText)) {
+        await closeModal(curDlg);
+        return { ok: false, state: 'error', reason: 'permission_denied', detail: '当前账号缺少启用项目 API 的权限' };
+      }
+      const nowCounts = countApiStatuses(curDlg);
+      const nowEnableBtn = findButtons(curDlg).find((b) =>
+        /^(?:启用|啟用|全部启用|全部啟用|enable|enable\\s*all)$/i.test(labelOf(b))
+      );
+      if (nowCounts.disabledCount === 0 && nowCounts.enabledCount > 0) {
+        await closeModal(curDlg);
+        return {
+          ok: true,
+          state: 'enabled_all_now',
+          enabledCount: nowCounts.enabledCount,
+          disabledCount: 0,
+          detail: '已一键全部启用 Gemini 平台缺失的 ' + initialDisabled + ' 项 API（共 ' + nowCounts.enabledCount + ' 项已启用）'
+        };
+      }
+      if (!nowEnableBtn && /完成|done|关闭|close/i.test(findButtons(curDlg).map(labelOf).join(' '))) {
+        await closeModal(curDlg);
+        return {
+          ok: true,
+          state: 'enabled_all_now',
+          enabledCount: nowCounts.enabledCount,
+          disabledCount: nowCounts.disabledCount,
+          detail: '一键全部启用 API 已提交完成'
+        };
+      }
+    }
+
+    const stillDlg = findApiDialog();
+    if (stillDlg) await closeModal(stillDlg);
+    return {
+      ok: false,
+      state: 'error',
+      reason: 'timeout',
+      detail: '等待一键全部启用 API 超时（55 秒），请稍候点「继续」复检'
+    };
+  })()`)) as EnableAllApisOutcome
 }
 
 /** Step 6 交付原语：在右侧 Google 原生密钥页打开该新密钥的原生详情/复制弹窗（绝不读取密钥明文） */
