@@ -152,6 +152,10 @@ export function createVtApiModule(deps: {
   let submittedKeyDisplayName: string | null = null
   let runningLoop = false
   let pendingCancelAfterWrite = false
+  let orgPolicyUpdatedAt: number | null = null
+
+  const isOrgPolicyRecentlyUpdated = (): boolean =>
+    Boolean(orgPolicyUpdatedAt && Date.now() - orgPolicyUpdatedAt < 180_000)
 
   function cloneState(s: VtApiTaskState | null): VtApiTaskState | null {
     if (!s) return null
@@ -1070,6 +1074,7 @@ export function createVtApiModule(deps: {
         return 'paused'
       }
 
+      orgPolicyUpdatedAt = Date.now()
       pushTimeline(
         'handle_policy',
         'ok',
@@ -1535,7 +1540,10 @@ export function createVtApiModule(deps: {
   }
 
   /** Step 5A：走「API 和服务 → 凭证 → 创建凭据 → API 密钥」，选 Agent Platform API 并绑定 vertex-express，单次提交后回读凭证列表 */
-  async function runStepCreateAndReadback(signal: AbortSignal): Promise<boolean> {
+  async function runStepCreateAndReadback(
+    signal: AbortSignal,
+    policyPropRetry = 0
+  ): Promise<boolean> {
     if (!currentTask?.projectId) return false
     const projectId = currentTask.projectId
     const expectedSa = expectedVertexExpressSa(projectId)
@@ -1659,6 +1667,21 @@ export function createVtApiModule(deps: {
       }
 
       if (created.outcome === 'policy_blocked') {
+        if (isOrgPolicyRecentlyUpdated() && !currentTask.writeCommitted && policyPropRetry < 5) {
+          const nextAttempt = policyPropRetry + 1
+          pushTimeline(
+            'create_key',
+            'info',
+            `组织策略刚生效，Google API 密钥服务仍在后台同步缓存，15 秒后自动复试（第 ${nextAttempt}/5 次）…`
+          )
+          updateTask({
+            statusMessage: `等待 Google 组织策略同步到 API 密钥服务（第 ${nextAttempt}/5 次自动复试）…`
+          })
+          await abortableSleep(15_000, signal)
+          if (signal.aborted) return false
+          await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+          return runStepCreateAndReadback(signal, nextAttempt)
+        }
         const blockInfo = buildPolicyBlockInfo(projectId, created.detail)
         pauseTask(
           'policy_admin_required',
@@ -1699,25 +1722,46 @@ export function createVtApiModule(deps: {
         let gemPolicyBlocked = false
         if (navGem.ok) {
           let gemSnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
-          const gStart = Date.now()
-          while (!signal.aborted && Date.now() - gStart < 10_000) {
-            await abortableSleep(850, signal)
-            const gReady = guard.assertReadyForAction({
-              requireOfficialConsole: true,
-              expectedProjectId: projectId
-            })
-            if (!gReady.ok) {
-              pauseTask(gReady.reason, gReady.detail)
-              return false
+          const maxGemRounds = isOrgPolicyRecentlyUpdated() ? 4 : 1
+          for (let gemRound = 0; gemRound < maxGemRounds && !signal.aborted; gemRound += 1) {
+            if (gemRound > 0) {
+              pushTimeline(
+                'create_key',
+                'info',
+                `组织策略刚放行，等待 Gemini 平台按钮解锁中（15 秒后刷新，第 ${gemRound}/${maxGemRounds - 1} 次）…`
+              )
+              updateTask({
+                statusMessage: `等待 Google 组织策略同步解锁「创建 API 密钥」（第 ${gemRound}/${maxGemRounds - 1} 次刷新）…`
+              })
+              await abortableSleep(15_000, signal)
+              if (signal.aborted) return false
+              const reNavGem = await guard.navigateLockedTab(VT_OFFICIAL_URLS.geminiApiKeys(projectId), signal)
+              if (!reNavGem.ok) break
             }
-            gemSnap = await inspectGeminiApiKeysPage(gReady.wc)
-            if (
-              gemSnap.needMfa ||
-              gemSnap.needLogin ||
-              gemSnap.accessDenied ||
-              gemSnap.billingRestricted ||
-              gemSnap.createButtonState !== 'not_found'
-            ) {
+            const gStart = Date.now()
+            while (!signal.aborted && Date.now() - gStart < 10_000) {
+              await abortableSleep(850, signal)
+              const gReady = guard.assertReadyForAction({
+                requireOfficialConsole: true,
+                expectedProjectId: projectId
+              })
+              if (!gReady.ok) {
+                pauseTask(gReady.reason, gReady.detail)
+                return false
+              }
+              gemSnap = await inspectGeminiApiKeysPage(gReady.wc)
+              if (
+                gemSnap.needMfa ||
+                gemSnap.needLogin ||
+                gemSnap.accessDenied ||
+                gemSnap.billingRestricted ||
+                gemSnap.createButtonState !== 'not_found'
+              ) {
+                break
+              }
+            }
+            if (gemSnap && gemSnap.createButtonState === 'enabled') break
+            if (!gemSnap || gemSnap.needMfa || gemSnap.needLogin || gemSnap.accessDenied || gemSnap.billingRestricted) {
               break
             }
           }
@@ -1819,6 +1863,39 @@ export function createVtApiModule(deps: {
                       return runReadbackVerification(signal, true)
                     }
                     if (retryCreated.outcome === 'policy_blocked') {
+                      if (retryCreated.writeSubmitted) {
+                        const navV2 = await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+                        if (navV2.ok) {
+                          await abortableSleep(1200, signal)
+                          const chk2 = guard.assertReadyForAction({
+                            requireOfficialConsole: true,
+                            expectedProjectId: projectId
+                          })
+                          if (chk2.ok) {
+                            const after2 = await inspectApisCredentialsPage(chk2.wc)
+                            const baseIds2 = new Set(baselineKeys.map((k) => k.resourceId).filter(Boolean))
+                            const created2 = after2.keys.some(
+                              (k) => (k.resourceId && !baseIds2.has(k.resourceId)) || k.displayName === displayName
+                            )
+                            if (!created2) updateTask({ writeCommitted: false })
+                          }
+                        }
+                      }
+                      if (isOrgPolicyRecentlyUpdated() && !currentTask.writeCommitted && policyPropRetry < 5) {
+                        const nextAttempt = policyPropRetry + 1
+                        pushTimeline(
+                          'create_key',
+                          'info',
+                          `已创建 ${expectedSa}，等待组织策略同步到 API 密钥服务（15 秒后自动复试，第 ${nextAttempt}/5 次）…`
+                        )
+                        updateTask({
+                          statusMessage: `等待 Google 组织策略同步到 API 密钥服务（第 ${nextAttempt}/5 次自动复试）…`
+                        })
+                        await abortableSleep(15_000, signal)
+                        if (signal.aborted) return false
+                        await guard.navigateLockedTab(VT_OFFICIAL_URLS.apisCredentials(projectId), signal)
+                        return runStepCreateAndReadback(signal, nextAttempt)
+                      }
                       const blockInfo = buildPolicyBlockInfo(projectId, retryCreated.detail)
                       pauseTask('policy_admin_required', blockInfo.diagnostic, { policyBlockInfo: blockInfo })
                       return false
@@ -1980,6 +2057,7 @@ export function createVtApiModule(deps: {
 
     baselineKeys = []
     submittedKeyDisplayName = null
+    orgPolicyUpdatedAt = null
     const taskId = `vt-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`
     currentTask = {
       taskId,

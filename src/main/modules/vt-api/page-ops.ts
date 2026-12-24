@@ -2163,7 +2163,7 @@ export async function applyOrgPolicyServiceAppendOnce(
       return editIcon ? editIcon.closest('button, a, [role="button"]') || editIcon : null;
     };
 
-    // 检测点击 ✏️ 后弹出的完整参数编辑侧滑抽屉 / 弹窗（保留包含底部「保存/关闭」脚部的完整面板，不截取到内层 <form>）
+    // 检测点击 ✏️ 后弹出的完整参数编辑侧滑抽屉 / 弹窗（严格排除主页面「政策来源」与「新建规则」面板，不截取到内层 <form>）
     const findParamEditorOverlay = () => {
       const cands = [
         ...document.querySelectorAll(
@@ -2175,11 +2175,18 @@ export async function applyOrgPolicyServiceAppendOnce(
         if (el.querySelector('[role="tooltip"]') && !el.querySelector('input, textarea, mat-radio-button, cfc-radio-button')) return false;
         const txt = (el.innerText || '').trim();
         if (!txt || txt.length < 4) return false;
-        if (/政策来源|policy\\s*source|继承父资源的政策|override\\s*parent/i.test(txt)) return false;
+        if (/政策来源|policy\\s*source|继承父资源的政策|override\\s*parent|新建规则|new\\s*rule|添加条件|add\\s*condition|添加规则|add\\s*a?\\s*rule/i.test(txt)) {
+          return false;
+        }
         const hasControls = Boolean(
           el.querySelector('input, textarea, mat-radio-button, cfc-radio-button, [role="radio"], button')
         );
-        return hasControls && /allowedservices|修改参数值|参数|參數|parameter|用户定义|自定义|自訂|custom|默认|預設|default|值|value/i.test(txt);
+        if (!hasControls) return false;
+        const inOverlay = Boolean(el.closest('.cdk-overlay-container, mat-dialog-container, [role="dialog"]'));
+        if (inOverlay) {
+          return /allowedservices|修改参数值|编辑参数|edit\\s*parameter|用户指定的值|用户定义|自定义|自訂|custom|默认|預設|default|添加一个值/i.test(txt);
+        }
+        return /修改参数值|编辑参数|edit\\s*parameter|用户指定的值|user[- ]?specified|添加一个值/i.test(txt);
       });
       const leaves = cands.filter((c) => !cands.some((o) => o !== c && c.contains(o)));
       return leaves[leaves.length - 1] || null;
