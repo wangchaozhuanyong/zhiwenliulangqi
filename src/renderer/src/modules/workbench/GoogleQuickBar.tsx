@@ -147,7 +147,8 @@ export default function GoogleQuickBar(): React.JSX.Element {
   const shouldJumpAfterCookieSync = Boolean(
     !activeUrlLower ||
       activeUrlLower === 'about:blank' ||
-      activeUrlLower.includes('accounts.google.com')
+      activeUrlLower.includes('accounts.google.com') ||
+      activeUrlLower.includes('accounts.cloud.google.com')
   )
 
   useEffect(() => {
@@ -176,7 +177,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
     const unsub = window.api.cloudDock.antiLeak.onCookiesSynced((res) => {
       if (res.ok) {
         message.success(res.hint || `已自动同步 ${res.importedCount} 条登录 Cookie 回工作台`, 5)
-        if (activeSession && res.sessionId === activeSession.id) {
+        if (activeSession && res.sessionId === activeSession.id && res.importedCount > 0) {
           if (shouldJumpAfterCookieSync) {
             void navigate(GOOGLE_QUICK_URLS.gcpBilling)
           } else {
@@ -293,18 +294,19 @@ export default function GoogleQuickBar(): React.JSX.Element {
   }
 
   /** 若右侧当前标签页是真实网页（如 Azure / GCP / AI Studio），打开外置浏览器时直接带过去继续操作；
-   * 若当前落在 Google v3/signin/rejected 死页，则自动解包 continue= 目标页，避免外置 Chrome 打开后仍停在拦截页 */
+   * 若当前落在 Google v3/signin/rejected 或 accounts.cloud.google.com 登录拦截页，则自动解包 continue/continueUrl */
   const resolveActiveHttpUrl = (): string[] | undefined => {
     const cur = tabs.find((tab) => tab.id === activeTabId)?.url ?? ''
     if (!/^https?:\/\//i.test(cur)) return undefined
     try {
       const parsed = new URL(cur)
-      const isRejected =
-        (parsed.hostname.toLowerCase() === 'accounts.google.com' &&
-          parsed.pathname.toLowerCase().includes('/signin/rejected')) ||
+      const host = parsed.hostname.toLowerCase()
+      const isRejectedOrCloudSignup =
+        (host === 'accounts.google.com' && parsed.pathname.toLowerCase().includes('/signin/rejected')) ||
+        host === 'accounts.cloud.google.com' ||
         cur.toLowerCase().includes('disallowed_useragent')
-      if (isRejected) {
-        const cont = parsed.searchParams.get('continue')
+      if (isRejectedOrCloudSignup) {
+        const cont = parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
         if (cont && /^https?:\/\//i.test(cont)) return [cont]
         return undefined
       }
@@ -330,11 +332,11 @@ export default function GoogleQuickBar(): React.JSX.Element {
           : '当前直连（绑代理后自动切换）'
         const pushHint =
           res.pushedCookieCount && res.pushedCookieCount > 0
-            ? `已自动同步右侧 ${res.pushedCookieCount} 条 Cookie · `
-            : ''
-        const actionWord = res.reusedExisting ? '已同步到已打开的' : '已启动'
+            ? `已同步 ${res.pushedCookieCount} 条非 Google Cookie（Google 登录态独立防互踢）· `
+            : 'Google 登录态与右侧彼此独立防互踢 · '
+        const actionWord = res.reusedExisting ? '已切换到已打开的' : '已启动并置顶'
         message.success(
-          `${actionWord} ${res.engineName || 'C++ 指纹内核'}（${pushHint}独立指纹种子 #${res.fingerprintSeedInt} · ${proxyHint}）。关窗或点「同步登录态」也会自动回传！`,
+          `${actionWord} ${res.engineName || 'C++ 指纹内核'}（${pushHint}独立指纹种子 #${res.fingerprintSeedInt} · ${proxyHint}）。登录完请关闭外置窗口自动回传！`,
           7
         )
       } else if (res.needKernelSetup) {
@@ -365,11 +367,11 @@ export default function GoogleQuickBar(): React.JSX.Element {
           : '当前未绑代理'
         const pushHint =
           res.pushedCookieCount && res.pushedCookieCount > 0
-            ? `已自动带入右侧 ${res.pushedCookieCount} 条登录 Cookie · `
-            : ''
-        const actionWord = res.reusedExisting ? '已同步到已打开的' : '已启动'
+            ? `已带入 ${res.pushedCookieCount} 条非 Google Cookie（Google 登录态独立防互踢）· `
+            : 'Google 登录态独立隔离，不会导致右侧原号掉线 · '
+        const actionWord = res.reusedExisting ? '已切换到已打开的' : '已启动并置顶'
         message.success(
-          `${actionWord}「${res.engineName || '正版 Chrome'}」（${pushHint}${proxyHint}）。操作完关闭窗口或点「同步登录态」即可自动回传工作台！`,
+          `${actionWord}「${res.engineName || '正版 Chrome'}」（${pushHint}${proxyHint}）。登录完关闭该 Chrome 窗口会自动安全回传工作台！`,
           7
         )
       } else if (res.needKernelSetup) {
@@ -390,10 +392,12 @@ export default function GoogleQuickBar(): React.JSX.Element {
       const res = await syncExternalCookies(activeSession.id)
       if (res.ok) {
         message.success(res.hint || `已同步 ${res.importedCount} 条 Cookie`, 5)
-        if (shouldJumpAfterCookieSync) {
-          await navigate(GOOGLE_QUICK_URLS.gcpBilling)
-        } else {
-          await reload()
+        if (res.importedCount > 0) {
+          if (shouldJumpAfterCookieSync) {
+            await navigate(GOOGLE_QUICK_URLS.gcpBilling)
+          } else {
+            await reload()
+          }
         }
       } else {
         message.warning(res.error || '同步失败', 6)
@@ -631,7 +635,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
                 background: 'var(--cd-purple-soft)'
               }}
               disabled={launchingFp}
-              title="高危起号 / 首次绑卡专用：自动带入右侧已登录 Cookie 并用 C++ 指纹内核打开当前页面（独立硬件指纹 + 共享本地代理桥，关闭或点同步登录态自动回传）"
+              title="高危起号 / 首次绑卡专用：用独立隔离的 C++ 指纹内核打开当前页面（独立硬件指纹 + 共享本地代理桥；为防 Google 跨内核互踢掉线，Google 需独立登录，关窗自动回传）"
               onClick={() => void handleLaunchFingerprintKernel()}
             >
               <span>{launchingFp ? '启动中...' : '🧬 C++指纹内核'}</span>
@@ -644,7 +648,7 @@ export default function GoogleQuickBar(): React.JSX.Element {
               className="cd-btn cd-btn-primary"
               style={{ height: 24, padding: '0 8px', fontSize: 11 }}
               disabled={launchingLogin}
-              title="用本机正版 Chrome 隔离打开：自动带入右侧已登录 Cookie，也可用于绕过 Google 登录校验，关闭或点同步登录态自动回传工作台"
+              title="用本机正版 Chrome 独立隔离登录 Google（不会克隆破坏右侧已有 Google 登录态，自动置顶窗口；登录完关闭该 Chrome 即自动回传工作台）"
               onClick={() => void handleGoogleSafeLogin()}
             >
               <span>{launchingLogin ? '启动中...' : '🔑 正版Chrome登录'}</span>

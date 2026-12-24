@@ -265,6 +265,25 @@ interface ActiveExternalInstance {
   lastSnapshotAt: number
 }
 
+/**
+ * macOS 下以独立 `--user-data-dir` 启动第二份正版 Chrome / FingerprintChromium 时，
+ * 系统常把新窗口压在主窗口背后。通过 AppKit NSRunningApplication 按精确 PID 置顶，
+ * 无需辅助功能权限，也不会误激活用户日常正在用的那份 Chrome。
+ */
+function activateProcessWindowOnMac(pid: number | undefined): void {
+  if (process.platform !== 'darwin' || !pid || !Number.isInteger(pid) || pid <= 0) return
+  const script = `ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); if (a) { a.activateWithOptions(3); }`
+  const runOnce = (): void => {
+    try {
+      execFile('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 2500 }, () => undefined)
+    } catch {
+      // 忽略置顶失败
+    }
+  }
+  setTimeout(runOnce, 350)
+  setTimeout(runOnce, 1100)
+}
+
 function isGoogleDomain(host: string): boolean {
   const h = host.toLowerCase()
   return (
@@ -509,6 +528,13 @@ async function withBrowserCdp<T>(
  * 并按需打开目标网址、关闭占位空白页。若外置浏览器已有 Google 登录态而右侧尚未登录 Google，
  * 自动跳过 Google 域覆盖，避免反向冲掉外置已有登录态。
  */
+/**
+ * 通过浏览器级 CDP 将右侧工作台的非 Google Cookie 同步推送到外置浏览器，并在写入后打开目标 URL。
+ * 安全红线：严禁将右侧 Electron 活跃的 Google 登录 Cookie（SID / 1PSIDTS / SIDCC / OSID）克隆进
+ * 不同大版本的正版 Chrome / C++ 指纹内核——Google 2025+ DBSC 与 SIDTS/SIDCC 防重放风控一旦检测到
+ * 两个不同版本内核并发重放同一份 SID，会立刻在服务端吊销该 Session，导致右侧原已登录账号一起掉线！
+ * 因此此处强制 `skipGoogleDomains: true`，仅同步微软云 Azure 等非 Google 站点登录态。
+ */
 async function pushCookiesAndOpenUrlsViaBrowserCdp(opts: {
   port: number
   workbenchCookies: Electron.Cookie[]
@@ -519,28 +545,8 @@ async function pushCookiesAndOpenUrlsViaBrowserCdp(opts: {
   return await withBrowserCdp(
     port,
     async (send) => {
-      // 1. 先检查外置浏览器现有 Cookie，防止空 Google 态覆盖外置已登录态
-      let skipGoogleDomains = false
-      try {
-        const wbGoogleAuthCount = workbenchCookies.filter(
-          (c) => Boolean(c.domain) && isGoogleDomain(c.domain!) && GOOGLE_AUTH_COOKIE_NAMES.has(c.name) && c.value.length > 0
-        ).length
-        if (wbGoogleAuthCount === 0) {
-          const existingRes = await send('Storage.getCookies', {})
-          const existingRaw = Array.isArray(existingRes.cookies)
-            ? (existingRes.cookies as CdpRawCookie[])
-            : []
-          const existingNorm = normalizeCdpCookies(existingRaw)
-          if (countGoogleAuthCookies(existingNorm) > 0) {
-            skipGoogleDomains = true
-          }
-        }
-      } catch {
-        // 读取失败时不阻塞写入
-      }
-
-      // 2. 分批写入（50 条/批），单批遇异常条目时自动降级逐条写入，保证 1 条怪异 Cookie 不连累整批
-      const params = convertElectronCookiesToCdp(workbenchCookies, { skipGoogleDomains })
+      // 1. 强制跳过 Google 域 Cookie，杜绝跨版本内核重放触发 Google 服务端吊销右侧原登录态
+      const params = convertElectronCookiesToCdp(workbenchCookies, { skipGoogleDomains: true })
       let pushedCount = 0
       const CHUNK_SIZE = 50
       for (let i = 0; i < params.length; i += CHUNK_SIZE) {
@@ -1341,7 +1347,8 @@ export function createAntiLeakModule(deps: {
   /** 将标准化后的明文 Cookie 写入目标账号的 Electron 隔离分区并立即落盘 */
   async function writeCookiesToSessionPartition(
     sessionId: string,
-    cookies: NormalizedTransferCookie[]
+    cookies: NormalizedTransferCookie[],
+    opts?: { skipGoogleDomains?: boolean }
   ): Promise<{ importedCount: number; googleCookieCount: number; googleAuthCount: number; skippedCount: number }> {
     const targetSession = session.fromPartition(partitionFor(sessionId))
     let importedCount = 0
@@ -1351,6 +1358,10 @@ export function createAntiLeakModule(deps: {
 
     for (const c of cookies) {
       if (!c.name || !c.domain) {
+        skippedCount += 1
+        continue
+      }
+      if (opts?.skipGoogleDomains && isGoogleDomain(c.domain)) {
         skippedCount += 1
         continue
       }
@@ -1510,8 +1521,46 @@ export function createAntiLeakModule(deps: {
         }
       }
 
+      // 回传反向保护锁：若右侧工作台原本已登录 Google，而外置浏览器里没有有效 Google 登录态（0 条核心凭证），
+      // 严禁把外置的空/已退出 Google Cookie 覆盖写回工作台导致原账号掉线！
+      let existingWbGoogleAuthCount = 0
+      try {
+        const wbExisting = await session.fromPartition(partitionFor(sessionId)).cookies.get({})
+        existingWbGoogleAuthCount = wbExisting.filter(
+          (c) =>
+            Boolean(c.domain) &&
+            isGoogleDomain(c.domain!) &&
+            GOOGLE_AUTH_COOKIE_NAMES.has(c.name) &&
+            c.value.length > 0
+        ).length
+      } catch {
+        existingWbGoogleAuthCount = 0
+      }
+
+      const extGoogleAuthCount = countGoogleAuthCookies(extracted)
+      const protectWorkbenchGoogle = existingWbGoogleAuthCount > 0 && extGoogleAuthCount === 0
+      const hasLiveExternal = (activeExternalInstances.get(sessionId) ?? []).some(
+        (x) => x.child.exitCode === null && !x.child.killed
+      )
+
       const { importedCount, googleCookieCount, googleAuthCount, skippedCount } =
-        await writeCookiesToSessionPartition(sessionId, extracted)
+        await writeCookiesToSessionPartition(sessionId, extracted, {
+          skipGoogleDomains: protectWorkbenchGoogle
+        })
+
+      if (protectWorkbenchGoogle) {
+        return {
+          ok: true,
+          sessionId,
+          importedCount,
+          googleCookieCount: 0,
+          skippedCount,
+          hint:
+            importedCount > 0
+              ? `外置窗口未登录 Google，已自动保护右侧原有 Google 登录态不被覆盖（仅同步 ${importedCount} 条非 Google 站点 Cookie）`
+              : '外置窗口尚未登录 Google，已自动保护右侧原有 Google 登录态（未做覆盖）'
+        }
+      }
 
       if (importedCount === 0) {
         return {
@@ -1524,6 +1573,11 @@ export function createAntiLeakModule(deps: {
         }
       }
 
+      const closeTip =
+        googleAuthCount > 0 && hasLiveExternal
+          ? '（同步完建议关闭外置窗口，避免双端同时在线触发 Google 互踢）'
+          : ''
+
       return {
         ok: true,
         sessionId,
@@ -1532,7 +1586,7 @@ export function createAntiLeakModule(deps: {
         skippedCount,
         hint:
           googleAuthCount > 0
-            ? `同步成功 [${sourceLabel}]：写入 ${importedCount} 条 Cookie（含 ${googleAuthCount} 条 Google 核心登录态），正在自动进入免登页面`
+            ? `同步成功 [${sourceLabel}]：写入 ${importedCount} 条 Cookie（含 ${googleAuthCount} 条 Google 核心登录态），正在自动进入免登页面${closeTip}`
             : googleCookieCount > 0
               ? `已同步 ${importedCount} 条 Cookie（含 ${googleCookieCount} 条 Google 站点记录，但未检测到已登录凭证 SID/SAPISID，请确认外置浏览器中已完成密码登录）`
               : `已同步 ${importedCount} 条 Cookie，但尚未检测到 Google 登录态，请确认已在外置浏览器中完成登录`
@@ -1747,13 +1801,14 @@ export function createAntiLeakModule(deps: {
 
     const env = getSessionEnv(sessionId)
 
-    // 先读取右侧工作台当前账号隔离分区的全部 Cookie，准备在页面加载前同步推送到外置浏览器
-    let workbenchCookies: Electron.Cookie[] = []
+    // 仅读取右侧工作台的非 Google Cookie（如微软云 Azure），严禁跨内核克隆 Google 核心登录态以防触发 Google 互踢吊销
+    let nonGoogleWorkbenchCookies: Electron.Cookie[] = []
     try {
       const targetSes = session.fromPartition(partitionFor(sessionId))
-      workbenchCookies = await targetSes.cookies.get({})
+      const allWb = await targetSes.cookies.get({})
+      nonGoogleWorkbenchCookies = allWb.filter((c) => Boolean(c.domain) && !isGoogleDomain(c.domain!))
     } catch {
-      workbenchCookies = []
+      nonGoogleWorkbenchCookies = []
     }
 
     const defaultUrls =
@@ -1768,13 +1823,21 @@ export function createAntiLeakModule(deps: {
             if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return null
             try {
               const parsed = new URL(raw)
-              const isRejected =
-                (parsed.hostname.toLowerCase() === 'accounts.google.com' &&
-                  parsed.pathname.toLowerCase().includes('/signin/rejected')) ||
+              const host = parsed.hostname.toLowerCase()
+              const path = parsed.pathname.toLowerCase()
+              const isRejectedOrCloudSignup =
+                (host === 'accounts.google.com' && path.includes('/signin/rejected')) ||
+                host === 'accounts.cloud.google.com' ||
                 raw.toLowerCase().includes('disallowed_useragent')
-              if (isRejected) {
-                const cont = parsed.searchParams.get('continue')
-                return cont && /^https?:\/\//i.test(cont) ? cont : null
+              if (isRejectedOrCloudSignup) {
+                const cont =
+                  parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
+                if (cont && /^https?:\/\//i.test(cont)) {
+                  return mode === 'google_login'
+                    ? `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(cont)}`
+                    : cont
+                }
+                return null
               }
               return raw
             } catch {
@@ -1785,18 +1848,18 @@ export function createAntiLeakModule(deps: {
       : []
     const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : defaultUrls
 
-    // 若同一账号同一内核的外置窗口当前仍在运行，直接复用其 CDP 端口同步右侧最新 Cookie 并打开目标页，
-    // 避免重复拉起同目录进程导致新 --remote-debugging-port 失效
+    // 若同一账号同一内核的外置窗口当前仍在运行，直接复用其 CDP 端口同步非 Google Cookie 并打开目标页，同时置顶该窗口
     const liveSameProfile = (activeExternalInstances.get(sessionId) ?? []).find(
       (x) => x.profileDir === profileDir && x.child.exitCode === null && !x.child.killed
     )
     if (liveSameProfile) {
       const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
         port: liveSameProfile.cdpPort,
-        workbenchCookies,
+        workbenchCookies: nonGoogleWorkbenchCookies,
         urlsToOpen: urls,
         closeInitialBlank: false
       })
+      activateProcessWindowOnMac(liveSameProfile.child.pid)
       if (pushed) {
         let localProxyPort: number | undefined
         if (proxy || killSwitchEnabled) {
@@ -1854,9 +1917,9 @@ export function createAntiLeakModule(deps: {
       )
     }
 
-    // 当右侧工作台已有 Cookie 时，先以 about:blank 冷启动外置浏览器，等 CDP 就绪（~250ms）
-    // 注入完右侧全部登录 Cookie 后再跳转目标 URL，确保首次打开页面即处于已登录状态！
-    const shouldPreloadCookies = workbenchCookies.length > 0
+    // 当右侧工作台有非 Google Cookie（如 Azure）需要带入时，先以 about:blank 冷启动再注入并打开目标页；
+    // 否则直接带 URL 启动，速度更快且零空白页闪烁
+    const shouldPreloadCookies = nonGoogleWorkbenchCookies.length > 0
     if (shouldPreloadCookies) {
       args.push('about:blank')
     } else {
@@ -1864,12 +1927,13 @@ export function createAntiLeakModule(deps: {
     }
 
     try {
-      // C++ 指纹内核与正版 Chrome 均支持双向同步：启动时自动带入右侧登录态，运行期/关闭时自动回传
+      // 仅安全单向同步（外置登录完关闭或点同步回工作台；不对 Google 做跨内核反向克隆以防互踢）
       const autoSyncOnExit = true
       const child = spawn(binaryPath, args, {
         detached: false,
         stdio: 'ignore'
       })
+      activateProcessWindowOnMac(child.pid)
 
       const launchedAt = Date.now()
       const inst: ActiveExternalInstance = {
@@ -1889,13 +1953,14 @@ export function createAntiLeakModule(deps: {
       if (shouldPreloadCookies) {
         const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
           port: cdpPort,
-          workbenchCookies,
+          workbenchCookies: nonGoogleWorkbenchCookies,
           urlsToOpen: urls,
           closeInitialBlank: true
         })
         if (pushed) {
           pushedCookieCount = pushed.pushedCount
         }
+        activateProcessWindowOnMac(child.pid)
       }
 
       // 每 3.5 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS）
