@@ -108,10 +108,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
 
-  // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，支持可选写备注与绑定工作台一键保存
+  // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，默认自动绑定当前工作台窗口（切换窗口时自动跟随，手动改选/清除则尊重当前选择）
   const [instantInput, setInstantInput] = useState('')
   const [instantNote, setInstantNote] = useState('')
-  const [instantSessionId, setInstantSessionId] = useState<string | null>(null)
+  const [instantSessionOverride, setInstantSessionOverride] = useState<{
+    forActiveId: string | null
+    value: string | null
+  } | null>(null)
   const [instantResult, setInstantResult] = useState<{
     sourceInput: string
     ok: boolean
@@ -317,6 +320,9 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   const openAddSingle = (): void => {
     resetSingleForm()
+    setBindSessionId(
+      activeSessionId && sessions.some((s) => s.id === activeSessionId) ? activeSessionId : null
+    )
     setFormMode('single')
   }
 
@@ -418,11 +424,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }
 
-  const resolvedInstantSessionId = useMemo(
-    () =>
-      instantSessionId && sessions.some((s) => s.id === instantSessionId) ? instantSessionId : null,
-    [instantSessionId, sessions]
-  )
+  const resolvedInstantSessionId = useMemo(() => {
+    const candidate =
+      instantSessionOverride && instantSessionOverride.forActiveId === activeSessionId
+        ? instantSessionOverride.value
+        : activeSessionId
+    return candidate && sessions.some((s) => s.id === candidate) ? candidate : null
+  }, [instantSessionOverride, activeSessionId, sessions])
 
   const handleSaveInstantToVault = async (): Promise<void> => {
     if (!activeInstant?.ok) return
@@ -451,7 +459,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
       message.success('已加密保存到下方 2FA 列表')
       setInstantInput('')
       setInstantNote('')
-      setInstantSessionId(null)
+      setInstantSessionOverride(null)
       setPage(1)
     } finally {
       setSavingInstant(false)
@@ -725,7 +733,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                   onClick={() => {
                     setInstantInput('')
                     setInstantNote('')
-                    setInstantSessionId(null)
+                    setInstantSessionOverride(null)
                   }}
                 >
                   清空
@@ -810,7 +818,12 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       allowClear
                       showSearch
                       value={resolvedInstantSessionId ?? undefined}
-                      onChange={(val) => setInstantSessionId(val ?? null)}
+                      onChange={(val) =>
+                        setInstantSessionOverride({
+                          forActiveId: activeSessionId,
+                          value: val ?? null
+                        })
+                      }
                       placeholder="可选 · 搜索工作台/邮箱..."
                       options={sessionOptions}
                       filterOption={(input, option) =>
