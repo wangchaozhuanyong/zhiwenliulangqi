@@ -1,4 +1,5 @@
 import { isUpdatePreparing, canCompleteUpdateRestore } from '../updatePreparation'
+import { registerWebPopupWindow } from '../appearance'
 // 浏览器 Tab 管理器：主进程持有全部 WebContentsView；分区与会话 id 由创建方传入
 // （registry 按一会话一分区注入 persist:sess-<id>，本模块不拼分区字符串）。
 // 本模块不含任何 IPC（命令通道与状态推送由 ipc.ts 装配，见步骤 3）；
@@ -1141,6 +1142,37 @@ export function createTabManager(
     return newTab(opts.getHomepageUrl() || undefined, windowId, paneId)
   }
 
+  const WEB_PAGE_CANVAS_BG = '#ffffff'
+
+  /**
+   * 计算 WebContentsView 画布底色（严格对齐 Chrome / Safari 标准）：
+   * - 空白页（about:blank）与加载失败错误卡：跟随软件亮暗主题兜底底色；
+   * - 真实网页（http/https/blob 等）：恒用标准纯白画布 `#ffffff`，彻底杜绝深色模式下
+   *   Google Payments（pay.google.com）等未显式设置 body 背景的页面出现「黑底黑字」看不清的问题；
+   *   原生深色模式网页会自行绘制深色背景，不受任何影响。
+   */
+  function resolveTabCanvasBackground(
+    tab: TabEntry,
+    fallbackBg: string,
+    pendingUrl?: string
+  ): string {
+    if (tab.loadError) return fallbackBg
+    const candidateUrl =
+      pendingUrl ??
+      (!tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() || tab.url : tab.url)
+    if (!candidateUrl || candidateUrl === BLANK_URL || candidateUrl.startsWith('chrome-error://')) {
+      return fallbackBg
+    }
+    return WEB_PAGE_CANVAS_BG
+  }
+
+  function syncTabCanvasBackground(tab: TabEntry, pendingUrl?: string): void {
+    if (tab.view.webContents.isDestroyed()) return
+    tab.view.setBackgroundColor(
+      resolveTabCanvasBackground(tab, opts.getFallbackBackground(), pendingUrl)
+    )
+  }
+
   function newTab(
     url?: string,
     windowId: string = WINDOW_ID_MAIN,
@@ -1165,15 +1197,15 @@ export function createTabManager(
       // 只设分区，不设 preload/nodeIntegration/contextIsolation（网页内容不可信）
       webPreferences: { partition: opts.partition }
     })
-    // 页面加载前兜底底色（= --content 单源 shared/browser.ts），防透明闪烁
-    view.setBackgroundColor(opts.getFallbackBackground())
+    const target = url ?? BLANK_URL
+    // 空白页随软件主题兜底底色防刺眼；真实网页始终用标准纯白画布防深色模式下黑底黑字
+    view.setBackgroundColor(target === BLANK_URL ? opts.getFallbackBackground() : WEB_PAGE_CANVAS_BG)
     // 子视图自身保持直角，仅由 BottomRoundedContainer 裁切底部两角
     try {
       view.setBorderRadius(0)
     } catch {
       // 忽略
     }
-    const target = url ?? BLANK_URL
     const tab: TabEntry = {
       id,
       view,
@@ -1204,10 +1236,11 @@ export function createTabManager(
         if (noDragAppliedNavSeq === seqAtCall) noDragAppliedNavSeq = -1
       })
     }
-    wc.on('did-start-navigation', (_ev, _navUrl, isInPlace, isMainFrame) => {
+    wc.on('did-start-navigation', (_ev, navUrl, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
         noDragNavSeq += 1
         noDragAppliedNavSeq = -1
+        syncTabCanvasBackground(tab, navUrl)
       }
     })
     wc.on('dom-ready', ensureWebpageNoDrag)
@@ -1266,6 +1299,7 @@ export function createTabManager(
     })
     wc.on('did-navigate', (_event, navigatedUrl) => {
       tab.url = navigatedUrl
+      syncTabCanvasBackground(tab, navigatedUrl)
       emitVisit('visit', tab)
       emitChange()
     })
@@ -1302,6 +1336,7 @@ export function createTabManager(
         description: errorDescription,
         url: validatedURL || tab.url
       }
+      syncTabCanvasBackground(tab)
     })
     // 页内查找计数回执：windowId 取 Tab 归属宿主窗口，ipc 层据此定向推送 find-result
     wc.on('found-in-page', (_event, result) => {
@@ -1505,6 +1540,10 @@ export function createTabManager(
         popupWindowsByWindow.set(ownerWindowId, winSet)
       }
       winSet.add(childWin)
+      registerWebPopupWindow(childWin)
+      if (!childWin.isDestroyed()) {
+        childWin.setBackgroundColor(WEB_PAGE_CANVAS_BG)
+      }
 
       const childWc = childWin.webContents
       lastFocusedFillWcByWindow.set(ownerWindowId, childWc)
@@ -1569,6 +1608,7 @@ export function createTabManager(
               ...pos,
               minWidth: 360,
               minHeight: 420,
+              backgroundColor: WEB_PAGE_CANVAS_BG,
               autoHideMenuBar: true,
               ...(validNestedParent ? { parent: validNestedParent } : {}),
               webPreferences: {
@@ -2789,7 +2829,11 @@ export function createTabManager(
   }
 
   function applyFallbackBackground(color: string): void {
-    for (const tab of tabs.values()) tab.view.setBackgroundColor(color)
+    for (const tab of tabs.values()) {
+      if (!tab.view.webContents.isDestroyed()) {
+        tab.view.setBackgroundColor(resolveTabCanvasBackground(tab, color))
+      }
+    }
     // 亮暗切换也需更新底角下的壳层底图；矩形未变时 ResizeObserver 不会重新上报。
     // 有布局槽位的窗口逐窗格重排版（圆角随全屏槽位现算）
     for (const windowId of layoutByWindow.keys()) applyRectToActive(windowId)
