@@ -11,10 +11,21 @@ export function VtProjectPickerSheet({
   context: WorkspacePickerContext
 }): React.JSX.Element {
   const t = useT()
+  const isVtSa = context.vtProjectPurpose === 'vt-sa'
   const projects = useMemo(() => context.vtProjects ?? [], [context.vtProjects])
+  const isProjectUnavailable = (status?: 'active' | 'violated' | 'pending_delete'): boolean =>
+    status === 'violated' || status === 'pending_delete'
+  const selectableProjects = useMemo(
+    () => projects.filter((p) => !isProjectUnavailable(p.healthStatus)),
+    [projects]
+  )
+  const excludedCount = projects.length - selectableProjects.length
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string>(
-    () => projects.find((p) => p.isCurrent)?.projectId ?? projects[0]?.projectId ?? ''
+    () =>
+      selectableProjects.find((p) => p.isCurrent)?.projectId ??
+      selectableProjects[0]?.projectId ??
+      ''
   )
   const [submitting, setSubmitting] = useState(false)
 
@@ -25,12 +36,18 @@ export function VtProjectPickerSheet({
       (p) =>
         p.projectId.toLowerCase().includes(q) ||
         p.name.toLowerCase().includes(q) ||
-        (p.projectNumber || '').includes(q)
+        (p.projectNumber || '').includes(q) ||
+        (p.healthReason || '').toLowerCase().includes(q)
     )
   }, [projects, query])
 
+  const canSubmit =
+    Boolean(selectedId) &&
+    !submitting &&
+    selectableProjects.some((p) => p.projectId === selectedId)
+
   const submit = (): void => {
-    if (!selectedId || submitting) return
+    if (!canSubmit) return
     setSubmitting(true)
     void window.api.dialog
       .workspacePickerPick({
@@ -39,6 +56,13 @@ export function VtProjectPickerSheet({
       })
       .catch(() => setSubmitting(false))
   }
+
+  const titleText = isVtSa
+    ? t('vtSa.dialogs.projectPickerTitle')
+    : t('vtApi.dialogs.projectPickerTitle')
+  const descText = isVtSa
+    ? t('vtSa.dialogs.projectPickerDesc', { account: context.sessionName ?? '' })
+    : t('vtApi.dialogs.projectPickerDesc', { account: context.sessionName ?? '' })
 
   return (
     <div
@@ -49,10 +73,10 @@ export function VtProjectPickerSheet({
     >
       <header>
         <h1 id="vt-proj-title" className="picker-title" style={{ margin: 0, fontSize: 14 }}>
-          {t('vtApi.dialogs.projectPickerTitle')}
+          {titleText}
         </h1>
         <p style={{ margin: '6px 0 0', fontSize: 12, opacity: 0.78, lineHeight: 1.45 }}>
-          {t('vtApi.dialogs.projectPickerDesc', { account: context.sessionName ?? '' })}
+          {descText}
         </p>
         {context.vtLoggedInEmail && (
           <div
@@ -73,6 +97,21 @@ export function VtProjectPickerSheet({
             <span>Google 登录邮箱：{context.vtLoggedInEmail}</span>
           </div>
         )}
+        {excludedCount > 0 && (
+          <div
+            style={{
+              marginTop: 6,
+              padding: '4px 8px',
+              borderRadius: 6,
+              background: 'rgba(245,158,11,0.14)',
+              border: '1px solid rgba(245,158,11,0.35)',
+              color: '#fbbf24',
+              fontSize: 11.5
+            }}
+          >
+            {t('vtApi.dialogs.projectPickerFilteredNotice', { count: String(excludedCount) })}
+          </div>
+        )}
       </header>
 
       <input
@@ -87,7 +126,7 @@ export function VtProjectPickerSheet({
 
       <div
         role="listbox"
-        aria-label={t('vtApi.dialogs.projectPickerTitle')}
+        aria-label={titleText}
         style={{
           flex: 1,
           minHeight: 0,
@@ -101,15 +140,21 @@ export function VtProjectPickerSheet({
         }}
       >
         {filtered.map((proj) => {
-          const active = selectedId === proj.projectId
+          const disabled = isProjectUnavailable(proj.healthStatus)
+          const active = !disabled && selectedId === proj.projectId
           return (
             <button
               key={proj.projectId}
               type="button"
               role="option"
               aria-selected={active}
-              onClick={() => setSelectedId(proj.projectId)}
+              aria-disabled={disabled}
+              disabled={disabled}
+              onClick={() => {
+                if (!disabled) setSelectedId(proj.projectId)
+              }}
               onDoubleClick={() => {
+                if (disabled) return
                 setSelectedId(proj.projectId)
                 if (!submitting) {
                   setSubmitting(true)
@@ -123,39 +168,98 @@ export function VtProjectPickerSheet({
               }}
               style={{
                 textAlign: 'left',
-                border: active ? '1px solid #3b82f6' : '1px solid transparent',
-                background: active ? 'rgba(59,130,246,0.16)' : 'transparent',
+                border: disabled
+                  ? '1px dashed rgba(245,158,11,0.34)'
+                  : active
+                    ? '1px solid #3b82f6'
+                    : '1px solid transparent',
+                background: disabled
+                  ? 'rgba(245,158,11,0.06)'
+                  : active
+                    ? 'rgba(59,130,246,0.16)'
+                    : 'transparent',
                 color: 'inherit',
+                opacity: disabled ? 0.6 : 1,
                 borderRadius: 6,
                 padding: '7px 10px',
-                cursor: 'pointer',
+                cursor: disabled ? 'not-allowed' : 'pointer',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 2
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <strong style={{ fontSize: 12.5, fontFamily: 'SF Mono, Menlo, monospace' }}>
+                <strong
+                  style={{
+                    fontSize: 12.5,
+                    fontFamily: 'SF Mono, Menlo, monospace',
+                    textDecoration: disabled ? 'line-through' : 'none'
+                  }}
+                >
                   {proj.projectId}
                 </strong>
-                {proj.isCurrent && (
-                  <span
-                    style={{
-                      fontSize: 10.5,
-                      padding: '1px 6px',
-                      borderRadius: 999,
-                      background: 'rgba(59,130,246,0.22)',
-                      color: '#60a5fa'
-                    }}
-                  >
-                    {t('vtApi.dialogs.projectPickerCurrentBadge')}
-                  </span>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  {proj.healthStatus === 'pending_delete' ? (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: 'rgba(245,158,11,0.22)',
+                        color: '#fbbf24'
+                      }}
+                    >
+                      {t('vtApi.dialogs.projectPickerPendingDeleteBadge')}
+                    </span>
+                  ) : proj.healthStatus === 'violated' ? (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: 'rgba(239,68,68,0.22)',
+                        color: '#f87171'
+                      }}
+                    >
+                      {t('vtApi.dialogs.projectPickerViolatedBadge')}
+                    </span>
+                  ) : proj.healthStatus === 'active' ? (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: 'rgba(34,197,94,0.2)',
+                        color: '#4ade80'
+                      }}
+                    >
+                      {t('vtApi.dialogs.projectPickerHealthyBadge')}
+                    </span>
+                  ) : null}
+                  {!disabled && proj.isCurrent && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: 'rgba(59,130,246,0.22)',
+                        color: '#60a5fa'
+                      }}
+                    >
+                      {t('vtApi.dialogs.projectPickerCurrentBadge')}
+                    </span>
+                  )}
+                </div>
               </div>
               <div style={{ fontSize: 11.5, opacity: 0.72 }}>
                 {proj.name}
                 {proj.projectNumber ? ` · #${proj.projectNumber}` : ''}
               </div>
+              {disabled && proj.healthReason && (
+                <div style={{ fontSize: 11, color: '#fbbf24', opacity: 0.92 }}>
+                  {proj.healthReason}
+                </div>
+              )}
             </button>
           )
         })}
@@ -168,7 +272,7 @@ export function VtProjectPickerSheet({
         <button
           type="button"
           className="picker-btn picker-btn-primary"
-          disabled={!selectedId || submitting}
+          disabled={!canSubmit}
           onClick={submit}
         >
           {t('vtApi.dialogs.projectPickerConfirm')}

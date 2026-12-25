@@ -58,6 +58,9 @@ export const vtSa: Dictionary['vtSa'] = {
     ambiguous_control: 'Multiple matching controls detected. Paused to prevent unintended clicks.'
   },
   dialogs: {
+    projectPickerTitle: 'Select Google Cloud Project for Vertex Service Account JSON',
+    projectPickerDesc:
+      'Account "{account}" has multiple healthy projects. Choose the target project by real Project ID:',
     enableApiTitle: 'Enable Vertex AI API',
     enableApiMessage: 'Project "{projectId}" has not enabled Vertex AI API (aiplatform.googleapis.com).',
     enableApiDetail:

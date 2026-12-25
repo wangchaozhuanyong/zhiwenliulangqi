@@ -79,6 +79,10 @@ export interface VtApiProjectOption {
   projectNumber?: string
   /** 当前页面 URL 或控制台顶部选择器对应的项目 */
   isCurrent?: boolean
+  /** 项目健康状态：active=正常可用；violated=已暂停/停用/违规；pending_delete=待删除 */
+  healthStatus?: 'active' | 'violated' | 'pending_delete'
+  /** 异常状态原因简述（供选择框警示展示） */
+  healthReason?: string
 }
 
 export interface VtApiPolicyChangeSummary {

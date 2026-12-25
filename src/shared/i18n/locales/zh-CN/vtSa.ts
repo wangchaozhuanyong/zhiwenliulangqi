@@ -56,6 +56,8 @@ export const vtSa = {
     ambiguous_control: '页面匹配到多个同名操作控件，为防误点已暂停，请人工核对后继续。'
   },
   dialogs: {
+    projectPickerTitle: '选择要生成 Vertex 服务账号 JSON 的 Google Cloud 项目',
+    projectPickerDesc: '账号「{account}」下检测到多个可用健康项目，请选择目标项目（以真实项目 ID 为准）：',
     enableApiTitle: '启用 Vertex AI API 确认',
     enableApiMessage: '项目「{projectId}」尚未启用 Vertex AI API（aiplatform.googleapis.com）。',
     enableApiDetail:

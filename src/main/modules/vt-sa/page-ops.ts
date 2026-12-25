@@ -15,10 +15,13 @@ export interface BillingProjectEntry {
   name: string
   billingLinked: boolean
   pendingDelete: boolean
+  violated?: boolean
+  violationReason?: string
 }
 
 export interface BillingProjectsPageSnapshot {
   href: string
+  loggedInEmail: string | null
   needLogin: boolean
   needMfa: boolean
   accessDenied: boolean
@@ -825,6 +828,7 @@ export async function inspectBillingProjectsPage(
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
       needLogin: false,
       needMfa: false,
       accessDenied: false,
@@ -898,7 +902,21 @@ export async function inspectBillingProjectsPage(
 
       const rowText = cells.join(' | ');
       const lowerRow = rowText.toLowerCase();
-      const pendingDelete = /pending deletion|待删除|待刪除|正在删除|scheduled for deletion/.test(lowerRow);
+      const pendingDelete =
+        /(?:已被?(?:标记为|標記為|安排)?)?待[删刪]除|正在[删刪]除|pending deletion|scheduled for deletion|marked for deletion/.test(
+          lowerRow
+        );
+      const nonBillingRow = rowText.replace(
+        /已停用[结結][算帳账][账帳]?[号號]?|[结結][算帳账][账帳]?[号號]?已停用|未[启啟]用[结結][算帳账]|billing\\s+is\\s+disabled/gi,
+        ''
+      );
+      const violMatch = !pendingDelete
+        ? nonBillingRow.match(
+            /(?:违反[^。；|]{0,36}|違反[^。；|]{0,36}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁)[^。；|]{0,24}|suspended[^.|]{0,36}|policy\\s*violation[^.|]{0,36})/i
+          )
+        : null;
+      const violated = Boolean(violMatch);
+      const violationReason = violMatch ? violMatch[0].trim().slice(0, 80) : '';
       const explicitlyDisabled =
         /billing is disabled|未启用结算|未啟用帳單|已停用结算|结算已停用|已停用帳單|no billing account|无结算账号/.test(
           lowerRow
@@ -914,13 +932,26 @@ export async function inspectBillingProjectsPage(
           projectId: pid,
           name: (name || pid).slice(0, 80),
           billingLinked,
-          pendingDelete
+          pendingDelete,
+          violated,
+          ...(violationReason ? { violationReason } : {})
         });
+      }
+    }
+
+    const emailRe = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i;
+    let loggedInEmail = null;
+    for (const el of document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], [aria-label*="Google"][aria-label*="@"]')) {
+      const m = (el.getAttribute('aria-label') || '').match(emailRe);
+      if (m && !m[0].toLowerCase().endsWith('.gserviceaccount.com')) {
+        loggedInEmail = m[0].toLowerCase();
+        break;
       }
     }
 
     return {
       href,
+      loggedInEmail,
       needLogin,
       needMfa,
       accessDenied,

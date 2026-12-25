@@ -396,10 +396,15 @@ export function showUpdateDetailsWindow(
   })
 }
 
-/** VT API 自动化：多项目原生选择 Sheet（仅主进程任务域直调，不经渲染层 show 通道，不隐藏右区浏览视图） */
+/** VT API / VT SA 自动化：多项目原生选择 Sheet（仅主进程任务域直调，不经渲染层 show 通道，不隐藏右区浏览视图） */
 export function showVtProjectPickerSheet(
   parent: BrowserWindow,
-  data: { accountName: string; loggedInEmail?: string | null; projects: VtApiProjectOption[] },
+  data: {
+    purpose?: 'vt-api' | 'vt-sa'
+    accountName: string
+    loggedInEmail?: string | null
+    projects: VtApiProjectOption[]
+  },
   deps: { getResolvedTheme: () => ResolvedTheme }
 ): Promise<WorkspacePickerResult> {
   if (pending || managedImport || parent.isDestroyed() || data.projects.length === 0) {
@@ -410,6 +415,7 @@ export function showVtProjectPickerSheet(
     const context: WorkspacePickerContext = {
       requestId,
       kind: 'vt-project-select',
+      vtProjectPurpose: data.purpose ?? 'vt-api',
       sessionName: data.accountName,
       vtLoggedInEmail: data.loggedInEmail ?? null,
       options: [],
@@ -652,7 +658,13 @@ export function registerWorkspacePickerIpc(deps: {
       if (event.senderFrame !== event.sender.mainFrame) throw invalidParams()
       const projectId = typeof payload.vtProjectId === 'string' ? payload.vtProjectId.trim() : ''
       const allowed = pending.context.vtProjects ?? []
-      if (!projectId || !allowed.some((p) => p.projectId === projectId)) {
+      const matched = allowed.find((p) => p.projectId === projectId)
+      if (
+        !projectId ||
+        !matched ||
+        matched.healthStatus === 'violated' ||
+        matched.healthStatus === 'pending_delete'
+      ) {
         throw invalidParams()
       }
       result = { status: 'vt-project-picked', projectId }
@@ -891,7 +903,9 @@ function openSheet(
       context.kind === 'app-update'
         ? t('updates.detailsTitle')
         : context.kind === 'vt-project-select'
-          ? t('vtApi.dialogs.projectPickerTitle')
+          ? context.vtProjectPurpose === 'vt-sa'
+            ? t('vtSa.dialogs.projectPickerTitle')
+            : t('vtApi.dialogs.projectPickerTitle')
           : context.kind === 'vt-policy-confirm'
             ? t('vtApi.dialogs.policySheetTitle')
             : context.kind === 'vt-sa-role-confirm'

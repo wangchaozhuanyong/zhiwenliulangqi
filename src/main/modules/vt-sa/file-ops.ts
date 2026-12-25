@@ -3,7 +3,7 @@
 
 import { createPrivateKey, createSign, randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { access, chmod, constants, link, mkdir, open, readFile, stat, unlink } from 'node:fs/promises'
+import { access, chmod, constants, link, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { promisify } from 'node:util'
 import {
@@ -80,7 +80,7 @@ export const VT_SA_OFFICIAL_URLS = {
     `https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`
 } as const
 
-/** 为全自动批处理生成按账号隔离的桌面输出目录（安全清洗目录名，防路径穿越） */
+/** 为自动导出生成按邮箱隔离的桌面输出目录段（安全清洗目录名，保留 @ 与 .，防路径穿越） */
 export function sanitizeAccountDirSegment(accountName: string, fallbackId: string): string {
   const noCtrl = Array.from((accountName || '').trim())
     .filter((ch) => ch.charCodeAt(0) >= 32)
@@ -89,17 +89,47 @@ export function sanitizeAccountDirSegment(accountName: string, fallbackId: strin
     .replace(/[/\\:*?"<>|]+/g, '_')
     .replace(/\.{2,}/g, '_')
     .replace(/^\.+|\.+$/g, '')
-    .slice(0, 64)
+    .slice(0, 120)
   return cleaned || fallbackId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'account'
+}
+
+const FULL_EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i
+const EMBEDDED_EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i
+
+/** 优先解析账号真实邮箱作为 Vertex-JSON 子文件夹名（控制台实时邮箱 > 账号库邮箱 > 账号名内邮箱 > 账号名/会话ID） */
+export function resolveExportEmailLabel(opts: {
+  observedEmail?: string | null
+  metaEmail?: string | null
+  accountName?: string | null
+  sessionId: string
+}): string {
+  const candidates = [opts.observedEmail, opts.metaEmail, opts.accountName]
+  for (const raw of candidates) {
+    const clean = (raw || '').trim().toLowerCase()
+    if (clean && FULL_EMAIL_RE.test(clean)) return clean
+  }
+  for (const raw of candidates) {
+    const m = (raw || '').match(EMBEDDED_EMAIL_RE)
+    if (m) return m[0].toLowerCase()
+  }
+  return (opts.accountName || '').trim() || opts.sessionId
+}
+
+export function getAutoOutputDirPath(
+  desktopDir: string,
+  folderLabel: string,
+  sessionId: string
+): string {
+  const root = join(desktopDir, 'Vertex-JSON')
+  return join(root, sanitizeAccountDirSegment(folderLabel, sessionId))
 }
 
 export async function ensureAutoOutputDir(
   desktopDir: string,
-  accountName: string,
+  folderLabel: string,
   sessionId: string
 ): Promise<string> {
-  const root = join(desktopDir, 'Vertex-JSON')
-  const folder = join(root, sanitizeAccountDirSegment(accountName, sessionId))
+  const folder = getAutoOutputDirPath(desktopDir, folderLabel, sessionId)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') {
     await chmod(folder, 0o700).catch(() => undefined)
@@ -107,17 +137,62 @@ export async function ensureAutoOutputDir(
   return folder
 }
 
-/** 在指定输出目录中分配唯一、无覆盖冲突的 JSON 目标路径（用于零弹窗全自动下载） */
-export async function prepareAutoUniqueTargetPath(
+/**
+ * 若桌面 Vertex-JSON/<邮箱> 文件夹中已存在历史导出文件，在最新 JSON 核验通过后清理旧内容，
+ * 确保重复邮箱文件夹直接覆盖并仅保留本次最新导出（绝不删动本次暂存 tempPath，且严格限定在 Vertex-JSON 直属子目录内）。
+ */
+export async function clearExistingEmailFolderContents(
+  desktopDir: string,
   outputDir: string,
-  indexOneBased: number,
-  projectId: string,
-  saId: string
+  keepTempPath?: string | null
+): Promise<{ removedPaths: string[] }> {
+  const expectedRoot = normalize(join(desktopDir, 'Vertex-JSON'))
+  const cleanDir = normalize(outputDir)
+  if (dirname(cleanDir) !== expectedRoot) {
+    return { removedPaths: [] }
+  }
+  const keepName = keepTempPath ? basename(keepTempPath) : ''
+  const removedPaths: string[] = []
+  let entries: string[]
+  try {
+    entries = await readdir(cleanDir)
+  } catch {
+    return { removedPaths }
+  }
+  for (const entry of entries) {
+    if (!entry || entry === keepName) continue
+    const fullPath = join(cleanDir, entry)
+    try {
+      await rm(fullPath, { recursive: true, force: true })
+      removedPaths.push(normalize(fullPath))
+    } catch {
+      // 单条旧文件清理失败不阻断本次新文件落盘
+    }
+  }
+  return { removedPaths }
+}
+
+/** 在指定输出目录中分配自动导出 JSON 目标路径（支持直接覆盖最新文件或分配唯一文件名） */
+export async function prepareAutoTargetPath(
+  outputDir: string,
+  opts: {
+    indexOneBased?: number
+    projectId: string
+    saId: string
+    allowOverwrite?: boolean
+  }
 ): Promise<TargetPathPreparation | { ok: false; error: string }> {
-  const prefix = String(indexOneBased).padStart(2, '0')
-  const safePid = projectId.replace(/[^a-zA-Z0-9._-]/g, '_')
-  const safeSa = saId.replace(/[^a-zA-Z0-9._-]/g, '_')
-  const baseName = `${prefix}-${safePid}-${safeSa}`
+  const safePid = opts.projectId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const safeSa = opts.saId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const prefix =
+    typeof opts.indexOneBased === 'number' && opts.indexOneBased > 0
+      ? `${String(opts.indexOneBased).padStart(2, '0')}-`
+      : ''
+  const baseName = `${prefix}${safePid}-${safeSa}`
+
+  if (opts.allowOverwrite) {
+    return prepareVerifiedTargetPath(join(outputDir, `${baseName}.json`), { allowOverwrite: true })
+  }
 
   for (let suffix = 0; suffix < 30; suffix += 1) {
     const candidateName =
@@ -135,6 +210,21 @@ export async function prepareAutoUniqueTargetPath(
     }
   }
   return { ok: false, error: '无法在输出目录分配不冲突的 JSON 文件名' }
+}
+
+/** 兼容旧调用签名：在指定输出目录中分配唯一、无覆盖冲突的 JSON 目标路径 */
+export async function prepareAutoUniqueTargetPath(
+  outputDir: string,
+  indexOneBased: number,
+  projectId: string,
+  saId: string
+): Promise<TargetPathPreparation | { ok: false; error: string }> {
+  return prepareAutoTargetPath(outputDir, {
+    indexOneBased,
+    projectId,
+    saId,
+    allowOverwrite: false
+  })
 }
 
 export function sanitizeVtSaRecord(rec: VtSaCredentialRecord): VtSaCredentialRecord {
@@ -180,9 +270,10 @@ export interface TargetPathPreparation {
   tempPath: string
 }
 
-/** 校验用户通过原生保存框选定的目标路径：绝对路径、.json 后缀、目录可写、无覆盖冲突 */
+/** 校验目标路径：绝对路径、.json 后缀、目录可写；默认拒绝覆盖，自动导出模式可显式允许覆盖 */
 export async function prepareVerifiedTargetPath(
-  rawPath: string
+  rawPath: string,
+  opts?: { allowOverwrite?: boolean }
 ): Promise<TargetPathPreparation | { ok: false; error: string }> {
   if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) {
     return { ok: false, error: '保存路径非法' }
@@ -206,12 +297,14 @@ export async function prepareVerifiedTargetPath(
     return { ok: false, error: '所选保存目录不存在或当前用户无写入权限' }
   }
 
-  // 严格拒绝覆盖已有文件（防覆盖用户已有凭证）
-  try {
-    await access(normalized, constants.F_OK)
-    return { ok: false, error: `目标文件已存在（${basename(normalized)}），为避免覆盖请选择新的文件名` }
-  } catch {
-    // ENOENT 正常，目标尚不存在
+  // 非覆盖模式严格拒绝覆盖已有文件
+  if (!opts?.allowOverwrite) {
+    try {
+      await access(normalized, constants.F_OK)
+      return { ok: false, error: `目标文件已存在（${basename(normalized)}），为避免覆盖请选择新的文件名` }
+    } catch {
+      // ENOENT 正常，目标尚不存在
+    }
   }
 
   const token = randomBytes(6).toString('hex')
@@ -318,40 +411,63 @@ export async function validateDownloadedSaJson(
   }
 }
 
-/** 以不覆盖、仅当前用户可读写（POSIX 0600 / Windows 当前用户 ACL）的方式原子提交最终 JSON 文件 */
+/** 以仅当前用户可读写（POSIX 0600 / Windows 当前用户 ACL）的方式原子提交最终 JSON 文件（可选允许覆盖最新） */
 export async function commitSaJsonAtomically(
   tempPath: string,
-  finalPath: string
+  finalPath: string,
+  opts?: { allowOverwrite?: boolean }
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     if (process.platform !== 'win32') {
       await chmod(tempPath, 0o600).catch(() => undefined)
     }
 
-    try {
-      // link 为原子操作且目标已存在时会直接以 EEXIST 失败，天然不覆盖已有文件
-      await link(tempPath, finalPath)
-      await unlink(tempPath).catch(() => undefined)
-    } catch (linkErr) {
-      const code = (linkErr as { code?: string })?.code
-      if (code === 'EEXIST') {
-        await unlink(tempPath).catch(() => undefined)
-        return { ok: false, error: '目标路径已存在同名文件，已拒绝覆盖并清理临时文件' }
-      }
-      // 跨卷或文件系统不支持 hardlink 时，使用 O_CREAT | O_EXCL 独占创建写入
-      const bytes = await readFile(tempPath)
-      const handle = await open(
-        finalPath,
-        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
-        0o600
-      )
+    if (opts?.allowOverwrite) {
       try {
-        await handle.writeFile(bytes)
-        await handle.sync().catch(() => undefined)
-      } finally {
-        await handle.close()
+        await rename(tempPath, finalPath)
+      } catch {
+        // 跨卷或 Windows 目标已存在占用时回退删除后覆盖写入
+        await unlink(finalPath).catch(() => undefined)
+        const bytes = await readFile(tempPath)
+        const handle = await open(
+          finalPath,
+          constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY,
+          0o600
+        )
+        try {
+          await handle.writeFile(bytes)
+          await handle.sync().catch(() => undefined)
+        } finally {
+          await handle.close()
+        }
+        await unlink(tempPath).catch(() => undefined)
       }
-      await unlink(tempPath).catch(() => undefined)
+    } else {
+      try {
+        // link 为原子操作且目标已存在时会直接以 EEXIST 失败，天然不覆盖已有文件
+        await link(tempPath, finalPath)
+        await unlink(tempPath).catch(() => undefined)
+      } catch (linkErr) {
+        const code = (linkErr as { code?: string })?.code
+        if (code === 'EEXIST') {
+          await unlink(tempPath).catch(() => undefined)
+          return { ok: false, error: '目标路径已存在同名文件，已拒绝覆盖并清理临时文件' }
+        }
+        // 跨卷或文件系统不支持 hardlink 时，使用 O_CREAT | O_EXCL 独占创建写入
+        const bytes = await readFile(tempPath)
+        const handle = await open(
+          finalPath,
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+          0o600
+        )
+        try {
+          await handle.writeFile(bytes)
+          await handle.sync().catch(() => undefined)
+        } finally {
+          await handle.close()
+        }
+        await unlink(tempPath).catch(() => undefined)
+      }
     }
 
     if (process.platform !== 'win32') {
@@ -654,6 +770,10 @@ export async function runSingleVertexCallTest(opts: {
         // keep raw text
       }
       const cat = classifyVertexError(apiRes.status, errDetail)
+      const isPolicyReject = /terms of use and policies|acceptable use|policy/i.test(errDetail)
+      const policyHint = isPolicyReject
+        ? '（Google 政策/风控拦截，非 JSON 格式或 IAM 问题：可改测 gemini-2.5-flash、换干净美区 IP，或核查项目/账号是否受风控）'
+        : ''
       return {
         model,
         region,
@@ -662,7 +782,7 @@ export async function runSingleVertexCallTest(opts: {
         returnedText: false,
         passed: false,
         category: cat,
-        summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 200)}`,
+        summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 180)}${policyHint}`,
         testedAt: Date.now()
       }
     }

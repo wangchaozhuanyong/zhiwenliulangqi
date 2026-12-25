@@ -73,6 +73,10 @@ export const vtApi = {
     projectPickerDesc: '账号「{account}」下检测到多个可访问项目或当前位于总览页，请以真实项目 ID 为准：',
     projectPickerSearchPlaceholder: '搜索项目名称或项目 ID…',
     projectPickerCurrentBadge: '当前页',
+    projectPickerHealthyBadge: '正常',
+    projectPickerViolatedBadge: '⚠️ 已暂停/异常',
+    projectPickerPendingDeleteBadge: '⚠️ 待删除',
+    projectPickerFilteredNotice: '已自动排除 {count} 个异常或待删除项目（下方置灰不可选）',
     projectPickerConfirm: '确认项目并继续',
     policySheetTitle: '确认组织策略变更（仅绑定当前项目）',
     policySheetDesc:

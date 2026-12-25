@@ -375,16 +375,34 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       const ariaBlob = [...rowEl.querySelectorAll('[aria-label], [title], [mattooltip], [data-tooltip]')]
         .map((n) => [n.getAttribute('aria-label') || '', n.getAttribute('title') || '', n.getAttribute('mattooltip') || '', n.getAttribute('data-tooltip') || ''].join(' '))
         .join(' ');
-      const blob = ((rowEl.innerText || rowEl.textContent || '') + ' ' + ariaBlob).replace(/\\s+/g, ' ').trim();
-      if (/待删除|等待删除|即將刪除|计划删除|計劃刪除|pending\\s*delet|scheduled\\s*for\\s*deletion|marked\\s*for\\s*deletion/i.test(blob)) {
-        healthHints[pid] = { status: 'pending_delete', reason: '项目处于待删除状态' };
-      } else if (
-        /违反.*(?:政策|条款|服务条款|规定)|違反.*(?:政策|條款)|已暂停|已暫停|已挂起|已停用|suspended|policy\\s*violation|violat(?:ed|ing|ion)\\s*(?:google|cloud|terms|policy)|terms\\s*of\\s*service\\s*violation|appeal\\s*suspension|提交申诉/i.test(
-          blob
-        )
-      ) {
-        const m = blob.match(/(?:违反[^。；\\n]{0,40}|已暂停[^。；\\n]{0,30}|suspended[^.\\n]{0,40}|policy\\s*violation[^.\\n]{0,40})/i);
-        healthHints[pid] = { status: 'violated', reason: (m ? m[0] : '项目已暂停或违反政策').trim().slice(0, 80) };
+      const primaryBlob = ((rowEl.innerText || '') + ' ' + ariaBlob).replace(/\\s+/g, ' ').trim();
+      const fallbackBlob = ((rowEl.textContent || '') + ' ' + ariaBlob).replace(/\\s+/g, ' ').trim();
+      const checkBlob = primaryBlob && primaryBlob !== fallbackBlob ? primaryBlob + ' | ' + fallbackBlob : primaryBlob || fallbackBlob;
+      const extractBlob = primaryBlob || fallbackBlob;
+      const pendingDeleteRe =
+        /(?:已被?|已)?(?:标记为|標記為|安排|计划|計劃|等待)?待[删刪]除|即将[删刪]除|即將刪除|正在[删刪]除|计划[删刪]除|計劃刪除|pending\\s*delet(?:ion|e)?|scheduled\\s*for\\s*deletion|marked\\s*for\\s*deletion|delete[_\\s-]*requested/i;
+      const violatedRe =
+        /违反.*(?:政策|条款|服务条款|规定)|違反.*(?:政策|條款|服務條款|規定)|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)|suspended|policy\\s*violation|violat(?:ed|ing|ion)\\s*(?:google|cloud|terms|policy)|terms\\s*of\\s*service\\s*violation|appeal\\s*suspension|提交申诉|提交申訴/i;
+      if (pendingDeleteRe.test(checkBlob)) {
+        const pm =
+          extractBlob.match(
+            /(?:已被?(?:标记为|標記為|安排)?待[删刪]除|待[删刪]除|等待[删刪]除|pending\\s*deletion|marked\\s*for\\s*deletion|scheduled\\s*for\\s*deletion)[^。；\\n]{0,24}/i
+          ) ||
+          checkBlob.match(
+            /(?:已被?(?:标记为|標記為|安排)?待[删刪]除|待[删刪]除|等待[删刪]除|pending\\s*deletion|marked\\s*for\\s*deletion|scheduled\\s*for\\s*deletion)[^。；\\n]{0,24}/i
+          );
+        healthHints[pid] = {
+          status: 'pending_delete',
+          reason: (pm ? pm[0] : '项目处于待删除状态').trim().slice(0, 80)
+        };
+      } else if (violatedRe.test(checkBlob)) {
+        const reasonRe =
+          /(?:违反[^。；\\n]{0,40}|違反[^。；\\n]{0,40}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)[^。；\\n]{0,30}|suspended[^.\\n]{0,40}|policy\\s*violation[^.\\n]{0,40})/i;
+        const m = extractBlob.match(reasonRe) || checkBlob.match(reasonRe);
+        healthHints[pid] = {
+          status: 'violated',
+          reason: (m ? m[0] : '项目已暂停或违反政策').trim().slice(0, 80)
+        };
       }
     };
 
@@ -425,7 +443,8 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
             !/^\\d+$/.test(cell) &&
             !/^[-—–]+$/.test(cell) &&
             !/^(?:myr|usd|rm|a\\$|\\$)[0-9.,]+$/i.test(cell) &&
-            !/^\\d{4}年\\d{1,2}月\\d{1,2}日$/.test(cell)
+            !/^\\d{4}年\\d{1,2}月\\d{1,2}日$/.test(cell) &&
+            !/^(?:已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉|标记|標記)|待[删刪]除|pending\\s*delet|suspended)/i.test(cell)
           ) {
             name = cell;
           }
@@ -887,9 +906,9 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       .filter(Boolean);
     const bannerBlob = alertBanners.join(' | ');
     const violationRe =
-      /(?:此项目|该项目|项目|專案|project)\\s*(?:已暂停|已暫停|已挂起|已被暂停|已被停用|is\\s*suspended|has\\s*been\\s*suspended|was\\s*suspended)|suspended\\s+due\\s+to|违反了?\\s*(?:google\\s*cloud\\s*)?(?:服务条款|政策|使用条款|计划政策)|違反了?\\s*(?:google\\s*cloud\\s*)?(?:服務條款|政策)|violat(?:ed|ing|ion)\\s+(?:our\\s+|the\\s+|google\\s*cloud\\s*)?(?:terms\\s*of\\s*service|acceptable\\s*use|polic)|提交申诉|请求复审|appeal\\s+(?:this\\s+)?(?:decision|suspension)/i;
+      /(?:此项目|该项目|项目|專案|project)\\s*(?:已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁)|is\\s*suspended|has\\s*been\\s*suspended|was\\s*suspended)|suspended\\s+due\\s+to|违反了?\\s*(?:google\\s*cloud\\s*)?(?:服务条款|政策|使用条款|计划政策)|違反了?\\s*(?:google\\s*cloud\\s*)?(?:服務條款|政策)|violat(?:ed|ing|ion)\\s+(?:our\\s+|the\\s+|google\\s*cloud\\s*)?(?:terms\\s*of\\s*service|acceptable\\s*use|polic)|提交申诉|提交申訴|请求复审|appeal\\s+(?:this\\s+)?(?:decision|suspension)/i;
     const pendingDeleteRe =
-      /(?:此项目|该项目|项目|project)\\s*(?:计划于|已安排|待删除|等待删除|is\\s*scheduled\\s*to\\s*be\\s*deleted|is\\s*pending\\s*deletion|marked\\s*for\\s*deletion)|恢复此项目|restore\\s*this\\s*project/i;
+      /(?:此项目|该项目|项目|專案|project)\\s*(?:计划于|已安排|已被?(?:标记为|標記為)?待[删刪]除|等待[删刪]除|is\\s*scheduled\\s*to\\s*be\\s*deleted|is\\s*pending\\s*deletion|marked\\s*for\\s*deletion)|恢复此项目|恢復此專案|restore\\s*this\\s*project/i;
 
     const pendingDelete = pendingDeleteRe.test(bannerBlob) || pendingDeleteRe.test(bodyText);
     const bannerViolMatch = bannerBlob.match(violationRe);
@@ -3018,7 +3037,7 @@ export async function shutDownProjectOnce(
     }
 
     const bodyText = (document.body?.innerText || '').slice(0, 14000);
-    if (/待删除|计划于|pending\\s*deletion|scheduled\\s*to\\s*be\\s*deleted|恢复此项目|restore/i.test(bodyText)) {
+    if (/(?:已被?(?:标记为|標記為|安排)?)?待[删刪]除|计划于|pending\\s*deletion|scheduled\\s*to\\s*be\\s*deleted|marked\\s*for\\s*deletion|恢复此项目|恢復此專案|restore\\s*this\\s*project/i.test(bodyText)) {
       return { ok: true, alreadyPendingDelete: true, detail: '项目 ' + targetPid + ' 已处于待删除状态' };
     }
     if (/you do not have sufficient permissions|permission denied|您没有足够的权限|无权访问/i.test(bodyText)) {
@@ -3037,7 +3056,7 @@ export async function shutDownProjectOnce(
     };
     const shutdownBtns = dedupBtns.filter((el) => {
       if (isInBanner(el)) return false;
-      return /^(?:关闭|關閉|停用|删除项目|刪除專案|shut\\s*down|delete\\s*project)$/i.test(labelOf(el));
+      return /^(?:关闭|關閉|关闭项目|關閉專案|停用|删除项目|刪除專案|shut\\s*down|delete\\s*project)$/i.test(labelOf(el));
     });
 
     if (shutdownBtns.length === 0) {
@@ -3091,7 +3110,7 @@ export async function shutDownProjectOnce(
     for (let w = 0; w < 22; w += 1) {
       await sleep(450);
       const openDlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(isVisible);
-      if (openDlgs.length === 0) return { ok: true, detail: '已提交关闭删除违规项目 ' + targetPid };
+      if (openDlgs.length === 0) return { ok: true, detail: '已提交关闭删除异常项目 ' + targetPid };
       const errTxt = [...openDlgs[0].querySelectorAll('mat-error, [role="alert"], .cfc-error-message')]
         .filter(isVisible)
         .map((e) => (e.innerText || '').trim())

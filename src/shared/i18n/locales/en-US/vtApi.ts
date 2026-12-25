@@ -86,6 +86,10 @@ export const vtApi: Dictionary['vtApi'] = {
       'Account "{account}" has multiple accessible projects or is on an overview page. Choose by real Project ID:',
     projectPickerSearchPlaceholder: 'Filter by project name or project ID…',
     projectPickerCurrentBadge: 'Current',
+    projectPickerHealthyBadge: 'Active',
+    projectPickerViolatedBadge: '⚠️ Suspended',
+    projectPickerPendingDeleteBadge: '⚠️ Pending deletion',
+    projectPickerFilteredNotice: 'Auto-excluded {count} suspended or pending-deletion project(s) (disabled below)',
     projectPickerConfirm: 'Confirm Project',
     policySheetTitle: 'Confirm Org Policy Change (Project-Scoped)',
     policySheetDesc:

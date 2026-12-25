@@ -9,7 +9,7 @@
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { access, constants } from 'node:fs/promises'
-import { dirname, join, normalize } from 'node:path'
+import { dirname, normalize } from 'node:path'
 import {
   VT_SA_CHANNELS,
   VT_SA_CONSTRAINT_LEGACY,
@@ -55,7 +55,8 @@ import {
   inspectProjectIamPage,
   inspectProjectsOnConsole,
   inspectVertexApiLibrary,
-  openProjectSwitcherReadOnly
+  openProjectSwitcherReadOnly,
+  shutDownProjectOnce
 } from '../vt-api/page-ops'
 import {
   extractProjectIdFromUrl,
@@ -66,14 +67,16 @@ import { VtApiSessionGuard } from '../vt-api/session-guard'
 import { registerCdpTaskDownloadClaim, type ActiveDownloadClaim } from './download-claim'
 import {
   buildServiceAccountEmail,
+  clearExistingEmailFolderContents,
   commitSaJsonAtomically,
   ensureAutoOutputDir,
   extractAccountIdFromEmail,
+  getAutoOutputDirPath,
   isServiceAccountEmailForProject,
   isValidServiceAccountId,
-  prepareAutoUniqueTargetPath,
-  prepareVerifiedTargetPath,
+  prepareAutoTargetPath,
   redactSaText,
+  resolveExportEmailLabel,
   runSingleVertexCallTest,
   safeCleanupTempFile,
   sanitizeVtSaRecord,
@@ -166,9 +169,54 @@ export function createVtSaModule(deps: {
   let fullKeySaEmails = new Set<string>()
   let newlyCreatedSaEmails = new Set<string>()
   let confirmedBillingProjects = new Set<string>()
+  let observedConsoleEmail: string | null = null
+  let outputDirResetDone = false
   let autoBatchTestCallsEnabled = true
   let runningLoop = false
   let pendingCancelAfterWrite = false
+
+  function recordObservedConsoleEmail(email: string | null | undefined): void {
+    if (!email || typeof email !== 'string') return
+    const clean = email.trim().toLowerCase()
+    if (!clean || !clean.includes('@') || clean.endsWith('.gserviceaccount.com')) return
+    observedConsoleEmail = clean
+    if (currentTask && !outputDirResetDone) {
+      const nextOutDir = getAutoOutputDirPath(
+        app.getPath('desktop'),
+        resolveCurrentExportEmailLabel(currentTask.sessionId, currentTask.accountName),
+        currentTask.sessionId
+      )
+      if (currentTask.outputDir !== nextOutDir) {
+        updateTask({ outputDir: nextOutDir })
+      }
+    }
+  }
+
+  function resolveCurrentExportEmailLabel(sessionId: string, accountName: string): string {
+    const metaEmail = deps.storage.getCached().accountMeta[sessionId]?.email
+    return resolveExportEmailLabel({
+      observedEmail: observedConsoleEmail,
+      metaEmail,
+      accountName,
+      sessionId
+    })
+  }
+
+  async function pruneRemovedPathsFromRecords(sessionId: string, removedPaths: string[]): Promise<void> {
+    if (removedPaths.length === 0) return
+    const removedSet = new Set(removedPaths.map((p) => normalize(p)))
+    let changed = false
+    await deps.storage.mutate((db) => {
+      const existing = Array.isArray(db.vtSaRecords[sessionId]) ? db.vtSaRecords[sessionId] : []
+      const kept = existing.filter((item) => !removedSet.has(normalize(item.filePath)))
+      if (kept.length !== existing.length) {
+        changed = true
+        if (kept.length === 0) delete db.vtSaRecords[sessionId]
+        else db.vtSaRecords[sessionId] = kept
+      }
+    })
+    if (changed) broadcastRecords()
+  }
 
   function cloneState(s: VtSaTaskState | null): VtSaTaskState | null {
     if (!s) return null
@@ -308,7 +356,96 @@ export function createVtSaModule(deps: {
     }
   }
 
-  /** Step 1b：项目识别与原生项目选择 Sheet */
+  /** 检出已暂停 / 停用 / 违规等无法使用的项目时，弹 1 次原生确认框供用户一键关闭删除或跳过过滤 */
+  async function handleViolatedProjectsCleanup(
+    violatedList: Array<{ projectId: string; name: string; reason: string }>,
+    signal: AbortSignal
+  ): Promise<{ ok: boolean; deletedIds: Set<string> }> {
+    const deletedIds = new Set<string>()
+    if (violatedList.length === 0) return { ok: true, deletedIds }
+    const mainWin = deps.getMainWindow()
+    if (!mainWin || mainWin.isDestroyed()) {
+      pauseTask('tab_closed', '主窗口不可用')
+      return { ok: false, deletedIds }
+    }
+    const listDetail = violatedList
+      .map((v, i) => `${i + 1}. ${v.name}（${v.projectId}）\n   状态：${v.reason}`)
+      .join('\n')
+    const confirmRes = await dialog.showMessageBox(mainWin, {
+      type: 'warning',
+      title: '检测到已暂停 / 异常的 Google Cloud 项目',
+      message: `自动巡检发现 ${violatedList.length} 个已暂停 / 停用 / 违规项目（无法正常使用），是否由脚本自动关闭删除？`,
+      detail: `${listDetail}\n\n说明：已处于「待删除」状态的项目无需再删，脚本已自动跳过。确认后脚本将自动打开上述异常项目设置页并填入项目 ID 执行关闭删除（Google 提供 30 天可恢复期），随后自动从健康项目继续生成 Vertex 服务账号 JSON。`,
+      buttons: ['自动删除以上异常项目并继续', '跳过删除，仅使用健康项目', '取消任务'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true
+    })
+
+    if (signal.aborted || !currentTask) return { ok: false, deletedIds }
+    if (confirmRes.response === 2) {
+      cancelCurrentTask('用户取消处理异常 Google Cloud 项目')
+      return { ok: false, deletedIds }
+    }
+
+    if (confirmRes.response === 0) {
+      for (let i = 0; i < violatedList.length; i += 1) {
+        if (signal.aborted || !currentTask) return { ok: false, deletedIds }
+        const vp = violatedList[i]
+        pushTimeline(
+          'lock_target',
+          'info',
+          `正在自动关闭删除异常项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+        )
+        updateTask({
+          statusMessage: `正在自动关闭删除异常项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+        })
+        const navSet = await guard.navigateLockedTab(
+          VT_OFFICIAL_URLS.projectSettings(vp.projectId),
+          signal
+        )
+        if (!navSet.ok) {
+          pushTimeline('lock_target', 'warn', `打开异常项目 ${vp.projectId} 设置页失败，跳过继续`)
+          continue
+        }
+        await abortableSleep(1500, signal)
+        if (signal.aborted || !currentTask) return { ok: false, deletedIds }
+        const delReady = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: vp.projectId
+        })
+        if (!delReady.ok) {
+          pauseTask(mapGuardReason(delReady.reason), delReady.detail)
+          return { ok: false, deletedIds }
+        }
+        const delRes = await shutDownProjectOnce(delReady.wc, vp.projectId)
+        if (delRes.ok) {
+          deletedIds.add(vp.projectId)
+          pushTimeline(
+            'lock_target',
+            'ok',
+            delRes.detail || `已自动关闭删除异常项目 ${vp.projectId}`
+          )
+        } else {
+          pushTimeline(
+            'lock_target',
+            'warn',
+            `异常项目 ${vp.projectId} 自动删除未完成（${delRes.detail || delRes.reason}），已过滤跳过`
+          )
+        }
+      }
+    } else {
+      pushTimeline(
+        'lock_target',
+        'info',
+        `已跳过删除 ${violatedList.length} 个异常项目，自动过滤并仅保留健康项目`
+      )
+    }
+
+    return { ok: true, deletedIds }
+  }
+
+  /** Step 1b：项目识别、自动过滤异常/待删除项目、可选清理异常项目及原生项目选择 Sheet */
   async function runStepSelectProject(signal: AbortSignal): Promise<boolean> {
     if (!currentTask) return false
     updateTask({
@@ -346,6 +483,7 @@ export function createVtSaModule(deps: {
       }
 
       discovery = await inspectProjectsOnConsole(ready.wc)
+      recordObservedConsoleEmail(discovery.loggedInEmail)
       if (discovery.needMfa) {
         pauseTask('mfa_required')
         return false
@@ -362,6 +500,7 @@ export function createVtSaModule(deps: {
           const readyAfter = guard.assertReadyForAction({ requireOfficialConsole: true })
           if (readyAfter.ok) {
             discovery = await inspectProjectsOnConsole(readyAfter.wc)
+            recordObservedConsoleEmail(discovery.loggedInEmail)
           }
         }
       }
@@ -378,7 +517,7 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    const projects = [...discovery.projects]
+    const projects = discovery.projects.map((p) => ({ ...p }))
     if (originPid && isValidProjectId(originPid)) {
       const hit = projects.find((p) => p.projectId === originPid)
       if (hit) {
@@ -393,20 +532,89 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    // 账单总览页或多项目时，始终弹出原生项目选择 Sheet，支持用户为 3 个项目逐一选定生成 JSON
-    const needPicker = isOriginBillingOverview || projects.length > 1 || !originPid
-    let chosenProject = projects.find((p) => p.projectId === originPid) ?? projects[0]
+    // 按控制台「状态」列识别待删除与已暂停/停用/违规项目
+    const pendingDeleteMap = new Map<string, string>()
+    const violatedMap = new Map<string, { projectId: string; name: string; reason: string }>()
+    for (const p of projects) {
+      const hint = discovery.projectHealthHints[p.projectId]
+      if (hint?.status === 'pending_delete') {
+        const reason = hint.reason || '项目处于待删除状态'
+        pendingDeleteMap.set(p.projectId, reason)
+        pushTimeline('lock_target', 'warn', `已自动跳过待删除项目：${p.projectId}（${reason}）`)
+      } else if (hint?.status === 'violated') {
+        const reason = hint.reason || '项目已暂停/停用或违反政策'
+        violatedMap.set(p.projectId, { projectId: p.projectId, name: p.name, reason })
+        pushTimeline('lock_target', 'warn', `检出异常项目：${p.name}（${p.projectId}）— ${reason}`)
+      }
+    }
 
-    if (needPicker) {
+    if (violatedMap.size > 0) {
+      const cleanup = await handleViolatedProjectsCleanup([...violatedMap.values()], signal)
+      if (!cleanup.ok || signal.aborted || !currentTask) return false
+      for (const delId of cleanup.deletedIds) {
+        pendingDeleteMap.set(delId, '已提交关闭删除（待删除）')
+        violatedMap.delete(delId)
+      }
+    }
+
+    const healthyProjects = projects
+      .filter((p) => !pendingDeleteMap.has(p.projectId) && !violatedMap.has(p.projectId))
+      .map((p) => ({ ...p, healthStatus: 'active' as const }))
+      .sort((a, b) => Number(Boolean(b.isCurrent)) - Number(Boolean(a.isCurrent)))
+
+    const excludedProjects = projects
+      .filter((p) => pendingDeleteMap.has(p.projectId) || violatedMap.has(p.projectId))
+      .map((p) => {
+        const pendingReason = pendingDeleteMap.get(p.projectId)
+        if (pendingReason) {
+          return {
+            ...p,
+            isCurrent: false,
+            healthStatus: 'pending_delete' as const,
+            healthReason: pendingReason
+          }
+        }
+        const viol = violatedMap.get(p.projectId)
+        return {
+          ...p,
+          isCurrent: false,
+          healthStatus: 'violated' as const,
+          healthReason: viol?.reason || '项目已暂停或不可用'
+        }
+      })
+
+    if (healthyProjects.length === 0) {
+      pauseTask(
+        'project_access_denied',
+        `当前账号下没有可用的健康项目（已过滤 ${violatedMap.size} 个异常/暂停项目、${pendingDeleteMap.size} 个待删除项目），请新建健康项目并关联结算后点「继续」`
+      )
+      return false
+    }
+
+    let chosenProject = healthyProjects.find((p) => p.projectId === originPid) ?? healthyProjects[0]
+
+    // 仅剩 1 个健康项目时免弹窗直接锁定；存在多个健康项目时再弹原生选择框（异常/待删除项置灰禁选并标明原因）
+    if (healthyProjects.length > 1) {
       const mainWin = deps.getMainWindow()
       if (!mainWin || mainWin.isDestroyed()) {
         pauseTask('tab_closed', '主窗口不可用')
         return false
       }
-      pushTimeline('lock_target', 'info', `发现 ${projects.length} 个可访问项目，等待原生窗口确认目标项目`)
+      pushTimeline(
+        'lock_target',
+        'info',
+        excludedProjects.length > 0
+          ? `发现 ${healthyProjects.length} 个健康项目（已自动排除 ${excludedProjects.length} 个异常/待删除项目），等待确认目标项目`
+          : `发现 ${healthyProjects.length} 个健康可访问项目，等待原生窗口确认目标项目`
+      )
       const picked = await showVtProjectPickerSheet(
         mainWin,
-        { accountName: currentTask.accountName, projects },
+        {
+          purpose: 'vt-sa',
+          accountName: currentTask.accountName,
+          loggedInEmail: discovery.loggedInEmail,
+          projects: [...healthyProjects, ...excludedProjects]
+        },
         { getResolvedTheme: deps.getResolvedTheme }
       )
       if (signal.aborted || !currentTask) return false
@@ -414,12 +622,18 @@ export function createVtSaModule(deps: {
         cancelCurrentTask('用户取消选择 Google Cloud 项目')
         return false
       }
-      const matched = projects.find((p) => p.projectId === picked.projectId)
+      const matched = healthyProjects.find((p) => p.projectId === picked.projectId)
       if (!matched) {
-        pauseTask('project_access_denied', '所选项目不在当前登录身份可访问列表中')
+        pauseTask('project_access_denied', '所选项目不可用或不在当前登录身份的健康项目列表中')
         return false
       }
       chosenProject = matched
+    } else if (excludedProjects.length > 0) {
+      pushTimeline(
+        'lock_target',
+        'ok',
+        `已自动过滤 ${excludedProjects.length} 个异常/待删除项目，仅剩 1 个健康项目，免弹窗锁定：${chosenProject.projectId}（${chosenProject.name}）`
+      )
     }
 
     pushTimeline('lock_target', 'ok', `已锁定真实项目：${chosenProject.projectId}（${chosenProject.name}）`)
@@ -448,10 +662,18 @@ export function createVtSaModule(deps: {
     })
 
     const fetchActiveProjects = async (): Promise<
-      | { ok: true; projects: Array<{ projectId: string; name: string; billingLinked: boolean }> }
+      | {
+          ok: true
+          projects: Array<{ projectId: string; name: string; billingLinked: boolean }>
+          violated: Array<{ projectId: string; name: string; reason: string }>
+          pendingDeleteIds: Set<string>
+        }
       | { ok: false }
     > => {
-      // 1. 优先读 /billing/projects（可直接识别结算是否关联与待删除态）
+      const pendingDeleteIds = new Set<string>()
+      const violatedMap = new Map<string, { projectId: string; name: string; reason: string }>()
+
+      // 1. 优先读 /billing/projects（可直接识别结算是否关联与待删除/异常态）
       let billingSnap = null as Awaited<ReturnType<typeof inspectBillingProjectsPage>> | null
       for (let attempt = 0; attempt <= READ_RETRY_LIMIT; attempt += 1) {
         if (signal.aborted) return { ok: false }
@@ -468,6 +690,7 @@ export function createVtSaModule(deps: {
           return { ok: false }
         }
         billingSnap = await inspectBillingProjectsPage(ready.wc)
+        recordObservedConsoleEmail(billingSnap.loggedInEmail)
         if (billingSnap.needMfa) {
           pauseTask('mfa_required')
           return { ok: false }
@@ -481,19 +704,48 @@ export function createVtSaModule(deps: {
         if (attempt < READ_RETRY_LIMIT) await abortableSleep(1600, signal)
       }
 
-      const activeFromBilling = (billingSnap?.projects ?? []).filter((p) => !p.pendingDelete)
+      const activeFromBilling: Array<{ projectId: string; name: string; billingLinked: boolean }> = []
+      for (const p of billingSnap?.projects ?? []) {
+        if (p.pendingDelete) {
+          pendingDeleteIds.add(p.projectId)
+          continue
+        }
+        if (p.violated) {
+          violatedMap.set(p.projectId, {
+            projectId: p.projectId,
+            name: p.name,
+            reason: p.violationReason || '项目已暂停/停用或违反政策'
+          })
+          continue
+        }
+        activeFromBilling.push({
+          projectId: p.projectId,
+          name: p.name,
+          billingLinked: p.billingLinked
+        })
+      }
       if (activeFromBilling.length >= targetCount) {
         // 优先排已绑定结算的项目
         activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
-        return { ok: true, projects: activeFromBilling }
+        return {
+          ok: true,
+          projects: activeFromBilling,
+          violated: [...violatedMap.values()],
+          pendingDeleteIds
+        }
       }
 
-      // 2. 兜底读 /cloud-resource-manager + 项目选择器，合并补全尚未出现在结算页的项目
+      // 2. 兜底读 /cloud-resource-manager + 项目选择器，合并补全尚未出现在结算页的健康项目，同时同步过滤异常/待删除项
       const navRm = await guard.navigateLockedTab(VT_OFFICIAL_URLS.resourceManager(), signal)
       if (!navRm.ok) {
         if (activeFromBilling.length > 0) {
           activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
-          return { ok: true, projects: activeFromBilling }
+          return {
+            ok: true,
+            projects: activeFromBilling,
+            violated: [...violatedMap.values()],
+            pendingDeleteIds
+          }
         }
         pauseTask(mapGuardReason(navRm.reason), navRm.detail)
         return { ok: false }
@@ -504,12 +756,18 @@ export function createVtSaModule(deps: {
       if (!readyRm.ok) {
         if (activeFromBilling.length > 0) {
           activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
-          return { ok: true, projects: activeFromBilling }
+          return {
+            ok: true,
+            projects: activeFromBilling,
+            violated: [...violatedMap.values()],
+            pendingDeleteIds
+          }
         }
         pauseTask(mapGuardReason(readyRm.reason), readyRm.detail)
         return { ok: false }
       }
       let rmSnap = await inspectProjectsOnConsole(readyRm.wc)
+      recordObservedConsoleEmail(rmSnap.loggedInEmail)
       if (rmSnap.needMfa) {
         pauseTask('mfa_required')
         return { ok: false }
@@ -523,7 +781,10 @@ export function createVtSaModule(deps: {
         if (opened) {
           await abortableSleep(1400, signal)
           const r2 = guard.assertReadyForAction({ requireOfficialConsole: true })
-          if (r2.ok) rmSnap = await inspectProjectsOnConsole(r2.wc)
+          if (r2.ok) {
+            rmSnap = await inspectProjectsOnConsole(r2.wc)
+            recordObservedConsoleEmail(rmSnap.loggedInEmail)
+          }
         }
       }
       const mergedMap = new Map<string, { projectId: string; name: string; billingLinked: boolean }>()
@@ -535,6 +796,21 @@ export function createVtSaModule(deps: {
         })
       }
       for (const p of rmSnap.projects) {
+        const hint = rmSnap.projectHealthHints[p.projectId]
+        if (hint?.status === 'pending_delete') {
+          pendingDeleteIds.add(p.projectId)
+          mergedMap.delete(p.projectId)
+          continue
+        }
+        if (hint?.status === 'violated') {
+          violatedMap.set(p.projectId, {
+            projectId: p.projectId,
+            name: p.name,
+            reason: hint.reason || '项目已暂停/停用或违反政策'
+          })
+          mergedMap.delete(p.projectId)
+          continue
+        }
         if (!mergedMap.has(p.projectId)) {
           mergedMap.set(p.projectId, {
             projectId: p.projectId,
@@ -548,16 +824,34 @@ export function createVtSaModule(deps: {
       )
       return {
         ok: true,
-        projects: mergedList
+        projects: mergedList,
+        violated: [...violatedMap.values()],
+        pendingDeleteIds
       }
     }
 
     const initial = await fetchActiveProjects()
     if (!initial.ok || signal.aborted || !currentTask) return false
 
+    if (initial.pendingDeleteIds.size > 0) {
+      pushTimeline(
+        'lock_target',
+        'warn',
+        `已自动跳过 ${initial.pendingDeleteIds.size} 个待删除项目（${[...initial.pendingDeleteIds].join(', ')}）`
+      )
+    }
+    if (initial.violated.length > 0) {
+      const cleanup = await handleViolatedProjectsCleanup(initial.violated, signal)
+      if (!cleanup.ok || signal.aborted || !currentTask) return false
+    }
+
     const planned = [...currentTask.plannedProjectIds]
     const seen = new Set(planned)
-    const knownAll = new Set(initial.projects.map((p) => p.projectId))
+    const knownAll = new Set([
+      ...initial.projects.map((p) => p.projectId),
+      ...initial.violated.map((v) => v.projectId),
+      ...initial.pendingDeleteIds
+    ])
 
     for (const p of initial.projects) {
       if (p.billingLinked) confirmedBillingProjects.add(p.projectId)
@@ -1546,67 +1840,41 @@ export function createVtSaModule(deps: {
     const keysUrl =
       currentTask.consoleKeysUrl || VT_SA_OFFICIAL_URLS.serviceAccountKeys(projectId, saEmail)
 
-    // 4a. 单项目模式弹出原生保存框；全自动模式直接分配 ~/Desktop/Vertex-JSON/<账号>/ 下的不冲突路径
+    // 4a. 单项目与全自动批量模式统一零弹窗自动导出到 ~/Desktop/Vertex-JSON/<邮箱>/，重复邮箱文件夹将在新文件核验通过后覆盖保留最新
     const isAuto = currentTask.mode === 'auto_batch'
-    let targetPrep: Awaited<ReturnType<typeof prepareVerifiedTargetPath>>
+    const desktopDir = app.getPath('desktop')
+    const exportEmailLabel = resolveCurrentExportEmailLabel(
+      currentTask.sessionId,
+      currentTask.accountName
+    )
+    const outDir =
+      outputDirResetDone && currentTask.outputDir
+        ? currentTask.outputDir
+        : await ensureAutoOutputDir(desktopDir, exportEmailLabel, currentTask.sessionId)
+    if (currentTask.outputDir !== outDir) {
+      updateTask({ outputDir: outDir })
+    }
 
-    if (isAuto) {
-      let outDir = currentTask.outputDir
-      if (!outDir) {
-        outDir = await ensureAutoOutputDir(
-          app.getPath('desktop'),
-          currentTask.accountName,
-          currentTask.sessionId
-        )
-        updateTask({ outputDir: outDir })
-      }
-      targetPrep = await prepareAutoUniqueTargetPath(outDir, currentTask.currentIndex, projectId, saId)
-      if (!targetPrep.ok) {
-        pauseTask('file_validation_failed', targetPrep.error)
-        return false
-      }
-    } else {
-      updateTask({
-        status: 'awaiting_save_path',
-        currentStep: 'prepare_and_create',
-        pauseReason: null,
-        statusMessage: t('vtSa.status.awaiting_save_path')
-      })
-
-      const mainWin = deps.getMainWindow()
-      if (!mainWin || mainWin.isDestroyed()) {
-        pauseTask('tab_closed', '主窗口不可用')
-        return false
-      }
-
-      const defaultFileName = `${projectId}-${saId}.json`
-      const defaultDir = app.getPath('desktop')
-      const saveChoice = await dialog.showSaveDialog(mainWin, {
-        title: t('vtSa.dialogs.saveTitle'),
-        buttonLabel: t('vtSa.dialogs.saveButton'),
-        defaultPath: join(defaultDir, defaultFileName),
-        filters: [{ name: 'Google Service Account JSON', extensions: ['json'] }],
-        properties: ['createDirectory', 'showOverwriteConfirmation']
-      })
-
-      if (signal.aborted || !currentTask) return false
-      if (saveChoice.canceled || !saveChoice.filePath) {
-        cancelCurrentTask('用户取消选择 JSON 保存路径，未执行密钥创建')
-        return false
-      }
-
-      targetPrep = await prepareVerifiedTargetPath(saveChoice.filePath)
-      if (!targetPrep.ok) {
-        pauseTask('file_validation_failed', targetPrep.error)
-        return false
-      }
+    const targetPrep = await prepareAutoTargetPath(outDir, {
+      indexOneBased: isAuto ? currentTask.currentIndex : undefined,
+      projectId,
+      saId,
+      allowOverwrite: true
+    })
+    if (!targetPrep.ok) {
+      pauseTask('file_validation_failed', targetPrep.error)
+      return false
     }
 
     updateTask({
       targetFilePath: targetPrep.finalPath,
       targetFileName: targetPrep.fileName
     })
-    pushTimeline('prepare_and_create', 'info', `已确认保存路径：${targetPrep.fileName}（无覆盖冲突）`)
+    pushTimeline(
+      'prepare_and_create',
+      'info',
+      `已自动定位桌面导出路径：Vertex-JSON/${exportEmailLabel}/${targetPrep.fileName}`
+    )
 
     // 4b. 发起写入前再强校验一次锁定的标签页与官方控制台域
     const readyBeforeWrite = guard.assertReadyForAction({
@@ -1766,8 +2034,27 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    // 5c. 原子非覆盖提交到用户选定的真实绝对路径并收紧权限 0600
-    const committed = await commitSaJsonAtomically(downloadOutcome.tempPath, targetPrep.finalPath)
+    // 5c. 若桌面 Vertex-JSON/<邮箱> 文件夹存在旧文件，本次首个文件核验通过后先清理旧文件实现覆盖保留最新，再原子 0600 写入
+    if (!outputDirResetDone) {
+      const cleaned = await clearExistingEmailFolderContents(
+        desktopDir,
+        outDir,
+        downloadOutcome.tempPath
+      )
+      outputDirResetDone = true
+      if (cleaned.removedPaths.length > 0) {
+        await pruneRemovedPathsFromRecords(currentTask.sessionId, cleaned.removedPaths)
+        pushTimeline(
+          'verify_and_deliver',
+          'info',
+          `检测到重复邮箱文件夹，已覆盖清理旧文件（${cleaned.removedPaths.length} 项）并保留本次最新 JSON`
+        )
+      }
+    }
+
+    const committed = await commitSaJsonAtomically(downloadOutcome.tempPath, targetPrep.finalPath, {
+      allowOverwrite: true
+    })
     activeTempPath = null
     if (!committed.ok) {
       const msg = `文件核验通过但原子写入最终路径失败：${committed.error}`
@@ -1828,7 +2115,7 @@ export function createVtSaModule(deps: {
       credential: record,
       canResume: false,
       canRecheckReadback: false,
-      statusMessage: `已下载并通过校验：${record.fileName}（项目 ${record.projectId} · ${record.serviceAccountEmail}）`,
+      statusMessage: `已自动导出至 Vertex-JSON/${exportEmailLabel}/${record.fileName}（项目 ${record.projectId} · ${record.serviceAccountEmail}）`,
       finishedAt: Date.now()
     })
     guard.release()
@@ -2111,6 +2398,8 @@ export function createVtSaModule(deps: {
     fullKeySaEmails = new Set()
     newlyCreatedSaEmails = new Set()
     confirmedBillingProjects = new Set()
+    observedConsoleEmail = null
+    outputDirResetDone = false
     autoBatchTestCallsEnabled = autoTestCall
     pendingCancelAfterWrite = false
     disposeDownloadClaim()
@@ -2185,10 +2474,8 @@ export function createVtSaModule(deps: {
       return { ok: false, error: locked.error, state: cloneState(currentTask) }
     }
 
-    let outputDir: string | null = null
-    if (mode === 'auto_batch') {
-      outputDir = await ensureAutoOutputDir(app.getPath('desktop'), locked.accountName, sessionId)
-    }
+    const initialExportEmailLabel = resolveCurrentExportEmailLabel(sessionId, locked.accountName)
+    const outputDir = getAutoOutputDirPath(app.getPath('desktop'), initialExportEmailLabel, sessionId)
 
     updateTask({
       accountName: locked.accountName,
@@ -2199,9 +2486,7 @@ export function createVtSaModule(deps: {
     pushTimeline(
       'lock_target',
       'ok',
-      outputDir
-        ? `已锁定账号「${locked.accountName}」，JSON 将自动保存至 ${outputDir}`
-        : `已锁定账号「${locked.accountName}」的独立任务标签`
+      `已锁定账号「${locked.accountName}」，JSON 将自动导出至桌面 Vertex-JSON/${initialExportEmailLabel}/（重复则覆盖保留最新）`
     )
 
     void runPipelineFromCurrentState()

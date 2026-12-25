@@ -58,6 +58,8 @@ export const vtSa: Dictionary['vtSa'] = {
     ambiguous_control: '頁面匹配到多個同名操作控制項，為防誤點已暫停，請人工核對後繼續。'
   },
   dialogs: {
+    projectPickerTitle: '選擇要產生 Vertex 服務帳號 JSON 的 Google Cloud 專案',
+    projectPickerDesc: '帳號「{account}」下偵測到多個可用健康專案，請選擇目標專案（以真實專案 ID 為準）：',
     enableApiTitle: '啟用 Vertex AI API 確認',
     enableApiMessage: '專案「{projectId}」尚未啟用 Vertex AI API（aiplatform.googleapis.com）。',
     enableApiDetail:

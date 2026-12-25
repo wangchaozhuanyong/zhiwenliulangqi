@@ -292,6 +292,8 @@ export interface WorkspacePickerContext {
    * 现取回填，渲染层不传）；其余 kind 不使用
    */
   targetSessionId?: string
+  /** vt-project-select：触发场景（vt-api=创建 API Key，vt-sa=生成服务账号 JSON） */
+  vtProjectPurpose?: 'vt-api' | 'vt-sa'
   /** vt-project-select：主进程从当前账号 Google 控制台读取的可访问项目列表 */
   vtProjects?: VtApiProjectOption[]
   /** vt-project-select：从 Google Cloud 右上角核对到的实际登录邮箱 */

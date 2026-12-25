@@ -75,6 +75,10 @@ export const vtApi: Dictionary['vtApi'] = {
     projectPickerDesc: '帳號「{account}」下偵測到多個可存取專案或目前位於總覽頁，請以真實專案 ID 為準：',
     projectPickerSearchPlaceholder: '搜尋專案名稱或專案 ID…',
     projectPickerCurrentBadge: '目前頁面',
+    projectPickerHealthyBadge: '正常',
+    projectPickerViolatedBadge: '⚠️ 已暫停/異常',
+    projectPickerPendingDeleteBadge: '⚠️ 待刪除',
+    projectPickerFilteredNotice: '已自動排除 {count} 個異常或待刪除專案（下方置灰不可選）',
     projectPickerConfirm: '確認專案並繼續',
     policySheetTitle: '確認組織策略變更（僅綁定目前專案）',
     policySheetDesc:
