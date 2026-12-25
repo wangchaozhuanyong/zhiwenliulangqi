@@ -956,7 +956,7 @@ async function fillWithAdapter(
           frame: focusedActive.frame,
           useActive: true,
           candidateIndex: -1,
-          replaceExisting: false
+          replaceExisting: true
         }
       }
     }
@@ -983,7 +983,7 @@ async function fillWithAdapter(
             frame: bestItem.frame,
             useActive: false,
             candidateIndex: bestItem.probe.bestIndex,
-            replaceExisting: false
+            replaceExisting: true
           }
         }
       }
@@ -1004,7 +1004,7 @@ async function fillWithAdapter(
             frame: anyActive.frame,
             useActive: true,
             candidateIndex: -1,
-            replaceExisting: false
+            replaceExisting: true
           }
         }
       }
@@ -1016,7 +1016,7 @@ async function fillWithAdapter(
         frame: soleNonSearchNonEmail.frame,
         useActive: false,
         candidateIndex: soleNonSearchNonEmail.index,
-        replaceExisting: false
+        replaceExisting: true
       }
     }
   } else {

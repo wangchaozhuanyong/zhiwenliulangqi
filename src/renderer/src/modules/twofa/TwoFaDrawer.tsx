@@ -349,7 +349,9 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const openAddSingle = (): void => {
     resetSingleForm()
     setBindSessionId(
-      activeSessionId && sessions.some((s) => s.id === activeSessionId) ? activeSessionId : null
+      effectiveSessionId && sessions.some((s) => s.id === effectiveSessionId)
+        ? effectiveSessionId
+        : null
     )
     setFormMode('single')
   }
@@ -463,11 +465,24 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   const resolvedInstantSessionId = useMemo(() => {
     const candidate =
-      instantSessionOverride && instantSessionOverride.forActiveId === activeSessionId
+      instantSessionOverride && instantSessionOverride.forActiveId === effectiveSessionId
         ? instantSessionOverride.value
-        : activeSessionId
+        : effectiveSessionId
     return candidate && sessions.some((s) => s.id === candidate) ? candidate : null
-  }, [instantSessionOverride, activeSessionId, sessions])
+  }, [instantSessionOverride, effectiveSessionId, sessions])
+
+  const handleQuickBindItemToCurrent = async (itemId: string): Promise<void> => {
+    if (!itemId || !effectiveSessionId) return
+    const targetItem = items.find((x) => x.id === itemId)
+    if (!targetItem) return
+    const res = await updateTwoFa({ id: itemId, sessionId: effectiveSessionId })
+    if (!res.ok) {
+      message.error(res.error || '绑定失败')
+      return
+    }
+    const winName = sessionNameMap.get(effectiveSessionId) ?? effectiveSessionId
+    message.success(`已将「${getCardDisplayTitle(targetItem)}」绑定到当前窗口「${winName}」并置顶`)
+  }
 
   const handleSaveInstantToVault = async (): Promise<void> => {
     if (!activeInstant?.ok) return
@@ -683,10 +698,26 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }
 
-  const currentWindowCount = useMemo(
-    () => (effectiveSessionId ? items.filter((x) => x.sessionId === effectiveSessionId).length : 0),
+  const effectiveSessionName = effectiveSessionId
+    ? (sessionNameMap.get(effectiveSessionId) ?? effectiveSessionId)
+    : ''
+  const currentBoundItems = useMemo(
+    () => (effectiveSessionId ? items.filter((x) => x.sessionId === effectiveSessionId) : []),
     [items, effectiveSessionId]
   )
+  const bindableCandidateItems = useMemo(() => {
+    if (!effectiveSessionId) return []
+    const others = items.filter((x) => x.sessionId !== effectiveSessionId)
+    // 未绑定条目优先排在最前，方便用户一眼选中绑定到当前窗口
+    return [...others].sort((a, b) => {
+      const aUnbound = !a.sessionId ? 0 : 1
+      const bUnbound = !b.sessionId ? 0 : 1
+      if (aUnbound !== bUnbound) return aUnbound - bUnbound
+      return b.createdAt - a.createdAt
+    })
+  }, [items, effectiveSessionId])
+
+  const currentWindowCount = currentBoundItems.length
   const pinnedCount = useMemo(() => items.filter((x) => x.pinned).length, [items])
 
   const filteredItems = useMemo(() => {
@@ -872,6 +903,164 @@ export default function TwoFaDrawer(): React.JSX.Element {
         )}
       </div>
 
+      {/* 📌 当前右侧窗口专属 2FA 置顶区（有绑定时永远排在最顶部一键填入；未绑定时明确提示并支持 1 秒绑定） */}
+      {formMode === 'closed' && effectiveSessionId && (
+        <div
+          style={{
+            margin: '8px 10px 2px',
+            padding: '8px 10px',
+            borderRadius: 8,
+            border:
+              currentBoundItems.length > 0
+                ? '1px solid rgba(16, 185, 129, 0.45)'
+                : '1px solid rgba(245, 158, 11, 0.4)',
+            background:
+              currentBoundItems.length > 0 ? 'var(--cd-green-soft)' : 'var(--cd-amber-soft)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6
+          }}
+        >
+          {currentBoundItems.length > 0 ? (
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  color: 'var(--cd-green)'
+                }}
+              >
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  📌 本窗口专属 2FA · {effectiveSessionName}
+                </span>
+                {currentBoundItems.length > 1 && (
+                  <span className="cd-num" style={{ flexShrink: 0 }}>
+                    {currentBoundItems.length}条
+                  </span>
+                )}
+              </div>
+              {currentBoundItems.map((item) => {
+                const { code, remainingMs } = getDisplayOtp(item)
+                const isCopied = copiedId === item.id
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      background: 'var(--cd-bg-surface)',
+                      border: '1px solid rgba(16, 185, 129, 0.22)'
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className={`cd-twofa-code-btn compact cd-mono ${isCopied ? 'copied' : ''}`}
+                      style={{ fontSize: 18, padding: '0 2px' }}
+                      title={`${getCardDisplayTitle(item)} · 点击复制`}
+                      onClick={() => void handleCopyCode(item)}
+                    >
+                      {formatOtpCode(code)}
+                    </button>
+                    <div className="cd-twofa-code-right">
+                      <CountdownRing
+                        sec={Math.max(1, Math.ceil(remainingMs / 1000))}
+                        periodSec={Math.max(1, item.period)}
+                      />
+                      <button
+                        type="button"
+                        className={`cd-twofa-act-btn compact ${isCopied ? 'copied' : ''}`}
+                        onClick={() => void handleCopyCode(item)}
+                      >
+                        {isCopied ? '✓' : '复制'}
+                      </button>
+                      <button
+                        type="button"
+                        className="cd-twofa-act-btn compact primary"
+                        style={{ padding: '0 9px', fontWeight: 700 }}
+                        title={`一键填入「${effectiveSessionName}」的验证码输入框`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void executeFillActive(item, effectiveSessionId)}
+                      >
+                        ⚡ 填入
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </>
+          ) : (
+            <>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: 'var(--cd-amber)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap'
+                }}
+                title={`当前窗口 ${effectiveSessionName} 尚未绑定 2FA`}
+              >
+                ⚠️ 本窗口（{effectiveSessionName}）尚未绑定 2FA
+              </div>
+              <div style={{ fontSize: 10.5, color: 'var(--cd-text-sec)', lineHeight: 1.45 }}>
+                下方列表显示的是其他账号或未绑定的密钥；可直接新建，或一键把下方已有 2FA 绑到本窗口：
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 24, padding: '0 8px', fontSize: 11, flexShrink: 0 }}
+                  onClick={openAddSingle}
+                >
+                  + 绑定新密钥
+                </button>
+                {bindableCandidateItems.length > 0 && (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) void handleQuickBindItemToCurrent(e.target.value)
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 120,
+                      height: 24,
+                      padding: '0 6px',
+                      borderRadius: 5,
+                      border: '1px solid var(--cd-border-strong)',
+                      background: 'var(--cd-bg-surface)',
+                      color: 'var(--cd-text)',
+                      fontSize: 11,
+                      cursor: 'pointer'
+                    }}
+                    title="从下方已有 2FA 中选一条直接绑定到当前窗口"
+                  >
+                    <option value="">🔗 选已有 2FA 绑到本窗…</option>
+                    {bindableCandidateItems.map((cand) => {
+                      const prevName = cand.sessionId ? sessionNameMap.get(cand.sessionId) : null
+                      return (
+                        <option key={cand.id} value={cand.id}>
+                          {getCardDisplayTitle(cand)}
+                          {prevName ? `（现绑 ${prevName}）` : '（未绑定）'}
+                        </option>
+                      )
+                    })}
+                  </select>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* 顶部即时查码区：全宽 2 行舒展粘贴框 + 单行不折行出码与保存卡片 */}
       {formMode === 'closed' && (
         <div className="cd-twofa-instant">
@@ -976,7 +1165,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       value={resolvedInstantSessionId ?? undefined}
                       onChange={(val) =>
                         setInstantSessionOverride({
-                          forActiveId: activeSessionId,
+                          forActiveId: effectiveSessionId,
                           value: val ?? null
                         })
                       }
@@ -1296,7 +1485,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
           pagedItems.map((item) => {
             const { code, remainingMs } = getDisplayOtp(item)
             const displayTitle = getCardDisplayTitle(item)
-            const isCurrentBound = Boolean(activeSessionId && item.sessionId === activeSessionId)
+            const isCurrentBound = Boolean(effectiveSessionId && item.sessionId === effectiveSessionId)
             const boundSessionName = item.sessionId ? sessionNameMap.get(item.sessionId) : null
             const isCopied = copiedId === item.id
             const isConfirmingDel = confirmDeleteId === item.id
@@ -1312,7 +1501,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
                     <span className="cd-twofa-remark" title={displayTitle}>
                       {displayTitle}
                     </span>
-                    {isCurrentBound && <span className="cd-badge cd-badge-green">当前</span>}
+                    {isCurrentBound && <span className="cd-badge cd-badge-green">本窗口</span>}
                     {!isCurrentBound && boundSessionName && (
                       <span
                         className="cd-twofa-bound-tag"
@@ -1320,6 +1509,17 @@ export default function TwoFaDrawer(): React.JSX.Element {
                       >
                         {boundSessionName}
                       </span>
+                    )}
+                    {!isCurrentBound && !boundSessionName && effectiveSessionId && (
+                      <button
+                        type="button"
+                        className="cd-btn"
+                        style={{ height: 18, padding: '0 5px', fontSize: 10, flexShrink: 0 }}
+                        title={`将此 2FA 绑定到当前窗口「${effectiveSessionName}」`}
+                        onClick={() => void handleQuickBindItemToCurrent(item.id)}
+                      >
+                        绑本窗
+                      </button>
                     )}
                   </div>
                   <div className="cd-twofa-card-tools">
