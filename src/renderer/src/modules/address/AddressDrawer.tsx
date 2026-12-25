@@ -184,6 +184,7 @@ export default function AddressDrawer(): React.JSX.Element {
   if (prevGeoSessionId !== targetGeoSessionId) {
     setPrevGeoSessionId(targetGeoSessionId)
     setIpGeo(null)
+    setManualPostalInput('')
     setAddrSourceLabel(null)
     setAddrSourceType(null)
   }
@@ -211,17 +212,33 @@ export default function AddressDrawer(): React.JSX.Element {
       if (ipLoading) return
       setIpLoading(true)
       try {
-        const res = await generateAddressByIp({
-          preferredSessionId: targetGeoSessionId,
-          cachedGeo: forceRefreshIp ? null : ipGeo,
-          forceRefreshIp
-        })
+        const editedPostal = manualPostalInput.trim()
+        const useEditedPostal =
+          !forceRefreshIp && Boolean(ipGeo && editedPostal && editedPostal !== (ipGeo.postalCode || '').trim())
+        const res = await generateAddressByIp(
+          useEditedPostal
+            ? {
+                preferredSessionId: targetGeoSessionId,
+                manualPostalCode: editedPostal,
+                countryCode: selectedCountry || ipGeo?.countryCode || 'US',
+                cachedGeo: ipGeo
+              }
+            : {
+                preferredSessionId: targetGeoSessionId,
+                cachedGeo: forceRefreshIp ? null : ipGeo,
+                forceRefreshIp
+              }
+        )
         if (!res.ok || !res.profile) {
           message.warning(res.error || '按当前 IP 生成地址失败')
           return
         }
         setProfile(res.profile)
         if (res.geo) setIpGeo(res.geo)
+        const resolvedPostal = (res.geo?.postalCode || res.profile.postalCode || '').trim()
+        if (resolvedPostal) {
+          setManualPostalInput(resolvedPostal)
+        }
         setAddrSourceType(res.source ?? null)
         setAddrSourceLabel(res.sourceLabel ?? null)
         if (countries.some((c) => c.code === res.profile!.countryCode)) {
@@ -230,16 +247,27 @@ export default function AddressDrawer(): React.JSX.Element {
           if (res.profile.countryCode !== 'US') setTaxFreeOnly(false)
         }
         const geoPart = res.geo
-          ? `${res.geo.countryCode} · 邮编 ${res.geo.postalCode || res.profile.postalCode || '无'}`
-          : res.profile.postalCode
+          ? `${res.geo.countryCode} · 邮编 ${resolvedPostal || '无'}`
+          : resolvedPostal
         message.success(
-          `已按右侧出口 IP 生成地址（${geoPart} · ${res.sourceLabel || '已匹配'}）`
+          useEditedPostal
+            ? `已按修改后的邮编 ${resolvedPostal} 生成地址（${res.sourceLabel || '已匹配'}）`
+            : `已按右侧出口 IP 生成地址（${geoPart} · ${res.sourceLabel || '已匹配'}）`
         )
       } finally {
         setIpLoading(false)
       }
     },
-    [ipLoading, generateAddressByIp, targetGeoSessionId, ipGeo, countries, message]
+    [
+      ipLoading,
+      manualPostalInput,
+      ipGeo,
+      generateAddressByIp,
+      targetGeoSessionId,
+      selectedCountry,
+      countries,
+      message
+    ]
   )
 
   const handleGenerateByManualPostal = useCallback(async (): Promise<void> => {
@@ -680,7 +708,7 @@ export default function AddressDrawer(): React.JSX.Element {
                   {ipLoading
                     ? '⏳ 定位 IP 与真实街道中…'
                     : ipGeo
-                      ? `🎯 同邮编换条真实街道 (${ipGeo.postalCode || ipGeo.countryCode})`
+                      ? `🎯 同邮编换条真实街道 (${manualPostalInput.trim() || ipGeo.postalCode || ipGeo.countryCode})`
                       : '🎯 按当前 IP 生成真实地址'}
                 </button>
                 {ipGeo && (
