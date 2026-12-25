@@ -933,9 +933,9 @@ export default function SettingsView(): React.JSX.Element {
 
           <div className="cd-setting-row">
             <div>
-              <div style={{ fontWeight: 600 }}>正版 Chrome 启用严格 DNS 拦截（--host-resolver-rules）</div>
+              <div style={{ fontWeight: 600 }}>启用严格命令行 DNS 拦截（--host-resolver-rules）</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                默认关闭：彻底消除正版 Chrome 顶栏「不受支持的命令行标记」灰条（本地代理桥已走远端 DNS + 禁 QUIC + 禁 WebRTC UDP）；C++ 指纹内核始终强制开启严格 DNS 拦截
+                默认关闭：彻底消除 C++ 指纹内核与正版 Chrome 顶栏的「unsupported command-line flag」灰条提示（本地代理桥已走远端 DNS 解析 + 禁 DNS 预取 + 禁 QUIC + 禁 WebRTC UDP；修改后重开对应浏览器窗口生效）
               </div>
             </div>
             <Switch
@@ -944,8 +944,8 @@ export default function SettingsView(): React.JSX.Element {
                 void updateSettings({ strictDnsOnGenuineChrome: checked })
                 message.success(
                   checked
-                    ? '已开启：正版 Chrome 启动时附加 --host-resolver-rules（将出现顶部提醒条）'
-                    : '已关闭：正版 Chrome 顶栏保持纯净无灰条提示'
+                    ? '已开启：下次启动浏览器时附加 --host-resolver-rules（将出现顶部提醒条）'
+                    : '已关闭：下次启动浏览器时顶栏保持纯净无灰条提示'
                 )
               }}
             />

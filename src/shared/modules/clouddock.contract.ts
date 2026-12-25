@@ -171,7 +171,7 @@ export interface CloudDockSettings {
   defaultNewWindowManualProxyOnly?: boolean
   /** 默认浏览器内核：fingerprint = C++ 指纹内核（推荐防关联）；genuine_chrome = 本机正版 Chrome */
   defaultBrowserKernel?: BrowserKernelMode
-  /** 正版 Chrome 是否开启严格 DNS 拦截（--host-resolver-rules）；关闭可消除 Chrome 顶栏灰条提示（代理桥本身已走远端 DNS 解析 + 禁 QUIC + 禁 WebRTC UDP） */
+  /** 真内核（C++ 指纹内核 / 正版 Chrome）是否开启严格命令行 DNS 拦截（--host-resolver-rules）；默认关闭以消除顶栏灰条提示（代理桥本身已走远端 DNS 解析 + 禁 DNS 预取 + 禁 QUIC + 禁 WebRTC UDP） */
   strictDnsOnGenuineChrome?: boolean
   killSwitchEnabled: boolean
   blockWebRtcLeak: boolean

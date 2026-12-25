@@ -3411,8 +3411,10 @@ export function createAntiLeakModule(deps: {
         '--proxy-bypass-list=<-loopback>',
         '--disable-quic'
       )
-      // C++ 指纹内核默认开启严格 DNS 拦截；正版 Chrome 默认关闭该参数以消除顶栏灰条提示（可在设置中按需开启严格 DNS）
-      if (isFpKernel || db.settings.strictDnsOnGenuineChrome) {
+      // 默认统一关闭 --host-resolver-rules，彻底消除 C++ 指纹内核与正版 Chrome 顶栏的「不受支持的命令行标记」灰条提示
+      // （本机代理桥已走 SOCKS5 RFC 1928 / HTTP CONNECT 远端 DNS 解析，并叠加 --dns-prefetch-disable + 禁 QUIC + 禁 WebRTC UDP 防泄漏；
+      //  如需叠加命令行级严格 DNS 拦截，可在设置页手动开启）
+      if (db.settings.strictDnsOnGenuineChrome) {
         args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1')
       } else {
         args.push('--dns-prefetch-disable')
