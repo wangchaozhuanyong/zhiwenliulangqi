@@ -48,7 +48,6 @@ import {
   type ToggleTranslateExternalPageResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
-import { loadSnapshot } from '../../store'
 import {
   closeCdpTab,
   connectCdpPage,
@@ -1406,15 +1405,15 @@ export function createAntiLeakModule(deps: {
         } catch {
           // ignore
         }
-      }, 1000)
+      }, 1800)
       const killTimer = setTimeout(() => {
         try {
           if (inst.child.exitCode === null && !inst.child.killed) inst.child.kill('SIGKILL')
         } catch {
           // ignore
         }
-      }, 2100)
-      const giveUpTimer = setTimeout(finish, 2600)
+      }, 2900)
+      const giveUpTimer = setTimeout(finish, 3400)
     })
   }
 
@@ -3039,66 +3038,60 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    // 启动网址解析优先级：
+    // 启动网址解析优先级（彻底移除旧版 sessions.json 残留标签回放，避免已关闭的十几个历史标签每次重开反复复活并打满渲染线程）：
     // 1. 显式传入的 payload.urls（例如快捷网页 / 自动化打开指定页）
-    // 2. 该账号专属 accountMeta.startupUrls（新建/编辑环境时填写的网址，[] 表示显式留空仅开空白页）
-    // 3. 兼容旧数据：若账号从未写入 startupUrls 字段，回退读取 sessions.json 里该账号保存的 tabs 网址
-    // 4. 全局设置 defaultStartupUrls（留空 = 不强开网站）
-    const metaStartup = db.accountMeta[sessionId]?.startupUrls
-    let accountDefaultUrls: string[]
-    if (Array.isArray(metaStartup)) {
-      accountDefaultUrls = metaStartup.filter(
-        (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
-      )
-    } else {
-      let legacyTabUrls: string[] = []
-      try {
-        const snap = await loadSnapshot()
-        const sess = snap.sessions.find((s) => s.id === sessionId)
-        if (sess && Array.isArray(sess.tabs) && sess.tabs.length > 0) {
-          legacyTabUrls = sess.tabs
-            .map((t) => (typeof t?.url === 'string' ? t.url.trim() : ''))
-            .filter((u) => /^https?:\/\//i.test(u))
-        }
-      } catch {
-        legacyTabUrls = []
+    // 2. 该账号专属 accountMeta.startupUrls（新建/编辑环境时显式填写的网址，[] 表示仅开空白页）
+    // 3. 全局设置 defaultStartupUrls（留空 = 不自动打开网站，仅开新标签页）
+    const dedupeHttpUrls = (rawList: unknown): string[] => {
+      if (!Array.isArray(rawList)) return []
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (const item of rawList) {
+        if (typeof item !== 'string') continue
+        const clean = item.trim()
+        if (!/^https?:\/\//i.test(clean)) continue
+        const key = clean.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push(clean)
       }
-      accountDefaultUrls =
-        legacyTabUrls.length > 0
-          ? legacyTabUrls
-          : Array.isArray(db.settings.defaultStartupUrls)
-            ? db.settings.defaultStartupUrls.filter(
-                (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
-              )
-            : []
+      return out
     }
-    const sanitizedInputUrls = Array.isArray(payload.urls)
-      ? payload.urls
-          .map((raw) => {
-            if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return null
-            try {
-              const parsed = new URL(raw)
-              const host = parsed.hostname.toLowerCase()
-              const path = parsed.pathname.toLowerCase()
-              const isRejectedOrCloudSignup =
-                (host === 'accounts.google.com' && path.includes('/signin/rejected')) ||
-                host === 'accounts.cloud.google.com' ||
-                raw.toLowerCase().includes('disallowed_useragent')
-              if (isRejectedOrCloudSignup) {
-                const cont =
-                  parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
-                if (cont && /^https?:\/\//i.test(cont)) {
-                  return cont
+
+    const metaStartup = db.accountMeta[sessionId]?.startupUrls
+    const accountDefaultUrls = Array.isArray(metaStartup)
+      ? dedupeHttpUrls(metaStartup)
+      : dedupeHttpUrls(db.settings.defaultStartupUrls)
+
+    const sanitizedInputUrls = dedupeHttpUrls(
+      Array.isArray(payload.urls)
+        ? payload.urls
+            .map((raw) => {
+              if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return null
+              try {
+                const parsed = new URL(raw)
+                const host = parsed.hostname.toLowerCase()
+                const path = parsed.pathname.toLowerCase()
+                const isRejectedOrCloudSignup =
+                  (host === 'accounts.google.com' && path.includes('/signin/rejected')) ||
+                  host === 'accounts.cloud.google.com' ||
+                  raw.toLowerCase().includes('disallowed_useragent')
+                if (isRejectedOrCloudSignup) {
+                  const cont =
+                    parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
+                  if (cont && /^https?:\/\//i.test(cont)) {
+                    return cont
+                  }
+                  return null
                 }
+                return raw
+              } catch {
                 return null
               }
-              return raw
-            } catch {
-              return null
-            }
-          })
-          .filter((u): u is string => Boolean(u))
-      : []
+            })
+            .filter((u): u is string => Boolean(u))
+        : []
+    )
     const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : accountDefaultUrls
 
     const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
@@ -3178,6 +3171,7 @@ export function createAntiLeakModule(deps: {
       `--lang=${env.locale}`,
       '--no-first-run',
       '--no-default-browser-check',
+      '--hide-crash-restore-bubble',
       '--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,DeviceBoundSessionsFederatedRegistration,PersistDeviceBoundSessions'
     ]
 

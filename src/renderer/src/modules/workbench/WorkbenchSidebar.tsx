@@ -155,11 +155,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
     setNoteInput(target.note || '')
     setEmailInput(meta?.email || '')
     setBankCardInput(meta?.bankCard || '')
-    const initialStartup = Array.isArray(meta?.startupUrls)
-      ? meta.startupUrls
-      : Array.isArray(target.tabs)
-        ? target.tabs.map((t) => t.url).filter((u) => /^https?:\/\//i.test(u))
-        : []
+    const initialStartup = Array.isArray(meta?.startupUrls) ? meta.startupUrls : []
     setEditStartupUrlsInput(initialStartup.join('\n'))
     setKernelModeInput(meta?.kernelMode ?? '')
   }, [])
