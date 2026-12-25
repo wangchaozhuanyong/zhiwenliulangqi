@@ -66,6 +66,7 @@ import {
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
+  type SplitDockState,
   type StorageDiagnosticsSnapshot,
   type SyncExternalCookiesResult,
   type TelegramConnectionOverride,
@@ -164,11 +165,15 @@ export interface CloudDockPreloadApi {
     focusExternal: (sessionId: string) => Promise<boolean>
     openUrlInExternal: (payload: OpenUrlInExternalPayload) => Promise<OpenUrlInExternalResult>
     arrangeWindows: (mode: ArrangeExternalWindowsMode) => Promise<ArrangeExternalWindowsResult>
+    setSplitDock: (enabled: boolean, preferredSessionId?: string) => Promise<SplitDockState>
+    getSplitDock: () => Promise<SplitDockState>
+    snapRightBrowser: (sessionId?: string) => Promise<boolean>
     migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
     syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
     importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
     onCookiesSynced: (callback: (result: SyncExternalCookiesResult) => void) => () => void
     onRunningChanged: (callback: (items: RunningBrowserWindowInfo[]) => void) => () => void
+    onSplitDockChanged: (callback: (state: SplitDockState) => void) => () => void
   }
   billing: {
     listLatest: () => Promise<Record<string, BillingSnapshot>>
@@ -358,6 +363,11 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       openUrlInExternal: (payload) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.openUrlInExternal, payload),
       arrangeWindows: (mode) => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.arrangeWindows, mode),
+      setSplitDock: (enabled, preferredSessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.setSplitDock, { enabled, preferredSessionId }),
+      getSplitDock: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.getSplitDock),
+      snapRightBrowser: (sessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.snapRightBrowser, sessionId),
       migrateLegacyCookies: (sessionId) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.migrateLegacyCookies, sessionId),
       syncExternalCookies: (sessionId) =>
@@ -377,6 +387,13 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(ANTI_LEAK_CHANNELS.runningChanged, listener)
         return () => ipcRenderer.removeListener(ANTI_LEAK_CHANNELS.runningChanged, listener)
+      },
+      onSplitDockChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, state: SplitDockState): void => {
+          callback(state)
+        }
+        ipcRenderer.on(ANTI_LEAK_CHANNELS.splitDockChanged, listener)
+        return () => ipcRenderer.removeListener(ANTI_LEAK_CHANNELS.splitDockChanged, listener)
       }
     },
     billing: {

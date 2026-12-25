@@ -973,10 +973,13 @@ app.whenReady().then(async () => {
     onRenamed: (id: string, name: string): void => {
       independentWindows.setTitleForSession(id, name)
     },
-    // 克隆：分区数据复制全在 registry 内完成（关闭源 webContents 收尾活库 → 排除缓存
-    // 目录递归复制 → 失败清目标残留上抛）；失败上抛即不落元数据，renderer 乐观态回滚
-    clonePartition: (srcId: string, dstId: string): Promise<void> =>
-      created.clonePartition(srcId, dstId),
+    // 克隆：同时复制旧分区数据与真内核 ExternalProfiles 目录 + 继承账号内核偏好（不复制银行卡/代理避免冲突）
+    clonePartition: async (srcId: string, dstId: string): Promise<void> => {
+      await created.clonePartition(srcId, dstId)
+      if (cloudDockRuntime) {
+        await cloudDockRuntime.cloneSessionProfiles(srcId, dstId)
+      }
+    },
     // 克隆恢复集取 settle 时点缓存（阶段 10）：closeSession 冲刷前置后 persistence 缓存
     // 即「关闭发起时刻的完整归并集」，clone 元数据复制不重读盘（关窗级联窗口期的落盘
     // 重写不再影响克隆产物）
@@ -1241,24 +1244,51 @@ app.whenReady().then(async () => {
   // （SIGTERM——终止 dev 实例的常规形态）不触发 before-quit，统一转 app.quit() 走本链
   let quitFlushStarted = false
   let quitFlushSettled = false
-  const quitThroughFlush = (): void => {
+  let quitFromSignal = false
+  const quitThroughFlush = (fromSignal = false): void => {
     // 在途去重：冲刷未落定期间的重复退出请求一律吞掉——放行判据是「已落定」而非
     // 「已启动」（审查 A：连按 Cmd+Q/连发 SIGTERM 的第二次若按启动标志放行，会截断
     // 在途写盘），落定后的统一 quit 才是唯一放行出口
     if (quitFlushStarted) return
     quitFlushStarted = true
-    void Promise.race([registry?.flushPendingReports() ?? Promise.resolve(), sleep(1000)])
-      .catch(() => undefined)
-      .then(() => {
-        quitFlushSettled = true
-        independentWindows.closeAll()
-        // 编辑窗显式关闭（截图编辑器增量步骤 3）：主窗 closed 级联在 app.quit 关全部
-        // 窗口时同样触达，此处先行一步——编辑态不持久化（用户裁决关窗即弃），无需等
-        // 待，只求退出路径不留孤儿窗
-        captureEditorWindowController?.dispose()
-        cloudDockRuntime?.dispose()
-        app.quit()
-      })
+    void (async () => {
+      const runningCount = cloudDockRuntime?.getRunningBrowserCount() ?? 0
+      if (!fromSignal && runningCount > 0) {
+        const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
+        const boxOpts: Electron.MessageBoxOptions = {
+          type: 'warning',
+          icon: dialogIconForDarwin(),
+          title: '确认退出主程序',
+          message: `当前仍有 ${runningCount} 个真内核浏览器正在运行`,
+          detail:
+            '退出主程序将安全关闭全部托管的真内核浏览器窗口并停止本地代理认证桥（所有账号的登录态会先安全落盘保存，下次打开自动恢复）。',
+          buttons: ['取消退出', '安全关闭并退出'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true
+        }
+        const res = await (parent
+          ? dialog.showMessageBox(parent, boxOpts)
+          : dialog.showMessageBox(boxOpts)
+        ).catch(() => ({ response: 0 }))
+        if (res.response !== 1) {
+          quitFlushStarted = false
+          return
+        }
+      }
+      await Promise.allSettled([
+        Promise.race([registry?.flushPendingReports() ?? Promise.resolve(), sleep(1000)]),
+        Promise.race([
+          cloudDockRuntime?.closeAllExternalBrowsers() ?? Promise.resolve(),
+          sleep(4500)
+        ])
+      ])
+      quitFlushSettled = true
+      independentWindows.closeAll()
+      captureEditorWindowController?.dispose()
+      cloudDockRuntime?.dispose()
+      app.quit()
+    })()
   }
   app.on('before-quit', (event) => {
     if (event.defaultPrevented) return
@@ -1269,9 +1299,10 @@ app.whenReady().then(async () => {
     }
     if (quitFlushSettled) return // 冲刷落定后的真正退出，放行
     event.preventDefault()
-    quitThroughFlush()
+    quitThroughFlush(quitFromSignal)
   })
   process.on('SIGTERM', () => {
+    quitFromSignal = true
     app.quit()
   })
 

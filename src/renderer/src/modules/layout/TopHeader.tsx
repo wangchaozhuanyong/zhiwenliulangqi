@@ -21,6 +21,13 @@ export default function TopHeader(): React.JSX.Element {
   const vtSaState = useCloudDockStore((s) => s.vtSaState)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
+  const splitDockActive = useCloudDockStore((s) => s.splitDockActive)
+  const setSplitDock = useCloudDockStore((s) => s.setSplitDock)
+  const snapRightBrowser = useCloudDockStore((s) => s.snapRightBrowser)
+  const twoFaDrawerOpen = useCloudDockStore((s) => s.twoFaDrawerOpen)
+  const toggleTwoFaDrawer = useCloudDockStore((s) => s.toggleTwoFaDrawer)
+  const addressDrawerOpen = useCloudDockStore((s) => s.addressDrawerOpen)
+  const toggleAddressDrawer = useCloudDockStore((s) => s.toggleAddressDrawer)
   const arrangeExternalWindows = useCloudDockStore((s) => s.arrangeExternalWindows)
   const closeAllExternalBrowsers = useCloudDockStore((s) => s.closeAllExternalBrowsers)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
@@ -115,6 +122,29 @@ export default function TopHeader(): React.JSX.Element {
     void setMode(resolvedTheme === 'dark' ? 'light' : 'dark')
   }
 
+  const handleToggleSplitDock = async (): Promise<void> => {
+    if (busyWindowOp) return
+    setBusyWindowOp(true)
+    try {
+      const next = !splitDockActive
+      await setSplitDock(next, activeId ?? undefined)
+      if (next) {
+        message.success('已开启左右分屏联动：单击左侧账号即可在右侧秒切或自动打开真内核浏览器')
+      }
+    } finally {
+      setBusyWindowOp(false)
+    }
+  }
+
+  const handleSnapRight = async (): Promise<void> => {
+    const ok = await snapRightBrowser(activeId ?? undefined)
+    if (ok) {
+      message.success('已将右侧真内核浏览器精准贴齐屏幕右半区')
+    } else {
+      message.info('当前暂无运行中的浏览器窗口，单击左侧任意账号即可直接启动')
+    }
+  }
+
   const activeVtApiRec = activeId && !vtApiState ? (vtApiRecords[activeId] ?? null) : null
   const activeVtSaList = activeId && !vtSaState ? (vtSaRecords[activeId] ?? []) : []
   const hasSavedCredsForActive =
@@ -125,6 +155,96 @@ export default function TopHeader(): React.JSX.Element {
       : activeVtSaList.length > 0
         ? `JSON×${activeVtSaList.length}`
         : 'VT Key'
+
+  if (splitDockActive && activeView === 'workbench') {
+    return (
+      <header className="cd-header cd-header-split">
+        <div className="cd-header-left" style={{ gap: 6 }}>
+          {windowTrafficControls && !isOsFullscreen && (
+            <span className="cd-traffic-pad" aria-hidden="true" />
+          )}
+          <span className="cd-brand-logo" style={{ width: 20, height: 20 }} aria-hidden="true">
+            <img src={brandLogoUrl} alt="" draggable={false} />
+          </span>
+          <span className="cd-brand-name" style={{ fontSize: 12, maxWidth: 90 }}>
+            分屏联动
+          </span>
+        </div>
+
+        <div className="cd-header-right" style={{ gap: 4 }}>
+          {runningBrowsers.length > 0 && (
+            <button
+              type="button"
+              className="cd-pill-btn"
+              style={{ height: 24, padding: '0 7px', fontSize: 11 }}
+              onClick={() => void handleSnapRight()}
+              title="将当前右侧真内核浏览器重新贴齐右侧区域"
+            >
+              📐 对齐
+            </button>
+          )}
+          <button
+            type="button"
+            className="cd-pill-btn"
+            style={{
+              height: 24,
+              padding: '0 7px',
+              fontSize: 11,
+              ...(twoFaDrawerOpen
+                ? {
+                    borderColor: 'var(--cd-brand)',
+                    color: 'var(--cd-brand)',
+                    background: 'var(--cd-brand-soft)'
+                  }
+                : {})
+            }}
+            onClick={toggleTwoFaDrawer}
+            title="展开/收起 2FA 验证码工具（可一键填入右侧正在操作的真内核浏览器）"
+          >
+            2FA
+          </button>
+          <button
+            type="button"
+            className="cd-pill-btn"
+            style={{
+              height: 24,
+              padding: '0 7px',
+              fontSize: 11,
+              ...(addressDrawerOpen
+                ? {
+                    borderColor: 'var(--cd-brand)',
+                    color: 'var(--cd-brand)',
+                    background: 'var(--cd-brand-soft)'
+                  }
+                : {})
+            }}
+            onClick={toggleAddressDrawer}
+            title="展开/收起多国地址生成器（可一键填入右侧真内核浏览器）"
+          >
+            地址
+          </button>
+          <button
+            type="button"
+            className="cd-pill-btn"
+            disabled={busyWindowOp}
+            style={{
+              height: 24,
+              padding: '0 8px',
+              fontSize: 11,
+              borderColor: 'var(--cd-brand)',
+              color: 'var(--cd-brand)',
+              background: 'var(--cd-brand-soft)',
+              fontWeight: 600
+            }}
+            onClick={() => void handleToggleSplitDock()}
+            title="退出分屏联动并恢复宽屏总览工作台（已打开的真内核浏览器不会关闭）"
+          >
+            ⤢ 宽屏
+          </button>
+        </div>
+      </header>
+    )
+  }
 
   return (
     <header className="cd-header">
@@ -142,6 +262,22 @@ export default function TopHeader(): React.JSX.Element {
       </div>
 
       <div className="cd-header-right">
+        <button
+          type="button"
+          className="cd-pill-btn"
+          disabled={busyWindowOp}
+          style={{
+            borderColor: 'var(--cd-brand)',
+            color: 'var(--cd-brand)',
+            background: 'var(--cd-brand-soft)',
+            fontWeight: 600
+          }}
+          onClick={() => void handleToggleSplitDock()}
+          title="开启左右分屏联动模式：主程序靠左停靠，点击左侧账号右侧秒切/自动打开真内核浏览器（体验等同左切右显且 100% 过 Google 风控）"
+        >
+          <span>📐 分屏联动</span>
+        </button>
+
         {hasSavedCredsForActive && (
           <button
             type="button"

@@ -56,6 +56,8 @@ import {
 } from './vault-crypto'
 
 const ORPHAN_PARTITION_DIR_RE = /^sess-[a-zA-Z0-9_-]{3,80}$/
+const EXTERNAL_PROFILE_DIR_RE = /^sess-[a-zA-Z0-9_-]{3,80}(?:-(?:fp|chrome))?$/
+const EXTERNAL_ORPHAN_PREFIX = 'ExternalProfiles/'
 const MAX_VAULT_FILE_BYTES = 20 * 1024 * 1024
 
 function formatVaultFilenameStamp(date = new Date()): string {
@@ -251,53 +253,83 @@ export function createCloudDockSettingsModule(deps: {
     // 严格以权威 sessions.json + 内存活跃会话为唯一保留集合；读取失败时直接抛错绝不误判孤儿
     const snap = await loadSnapshot()
     const sessions = Array.isArray(snap.sessions) ? snap.sessions : []
-    const activeDirNames = new Set<string>(sessions.map((s) => `sess-${s.id}`))
-    for (const liveId of deps.getLiveSessionIds?.() ?? []) {
-      if (liveId) activeDirNames.add(`sess-${liveId}`)
+    const activePartitionNames = new Set<string>(sessions.map((s) => `sess-${s.id}`))
+    const activeExternalNames = new Set<string>()
+    const registerActiveId = (id: string): void => {
+      if (!id) return
+      activePartitionNames.add(`sess-${id}`)
+      activeExternalNames.add(id)
+      activeExternalNames.add(`${id}-fp`)
+      activeExternalNames.add(`${id}-chrome`)
     }
-
-    const partitionsRoot = join(app.getPath('userData'), 'Partitions')
-    let entries
-    try {
-      entries = await readdir(partitionsRoot, { withFileTypes: true })
-    } catch {
-      return {
-        activeSessionCount: sessions.length,
-        activePartitionCount: 0,
-        activePartitionBytes: 0,
-        orphanPartitions: [],
-        orphanTotalBytes: 0,
-        scannedAt: Date.now()
-      }
-    }
+    for (const s of sessions) registerActiveId(s.id)
+    for (const liveId of deps.getLiveSessionIds?.() ?? []) registerActiveId(liveId)
 
     let activePartitionCount = 0
     let activePartitionBytes = 0
     const orphanPartitions: OrphanPartitionItem[] = []
     let orphanTotalBytes = 0
 
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
-      if (!ORPHAN_PARTITION_DIR_RE.test(entry.name)) continue
-      const fullPath = join(partitionsRoot, entry.name)
-      const sizeBytes = await measureDirBytes(fullPath)
-      if (activeDirNames.has(entry.name)) {
-        activePartitionCount += 1
-        activePartitionBytes += sizeBytes
-      } else {
-        let mtimeMs = 0
-        try {
-          mtimeMs = (await lstat(fullPath)).mtimeMs
-        } catch {
-          mtimeMs = 0
+    // 1. 扫描旧版 Electron Partitions 目录
+    const partitionsRoot = join(app.getPath('userData'), 'Partitions')
+    try {
+      const entries = await readdir(partitionsRoot, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        if (!ORPHAN_PARTITION_DIR_RE.test(entry.name)) continue
+        const fullPath = join(partitionsRoot, entry.name)
+        const sizeBytes = await measureDirBytes(fullPath)
+        if (activePartitionNames.has(entry.name)) {
+          activePartitionCount += 1
+          activePartitionBytes += sizeBytes
+        } else {
+          let mtimeMs = 0
+          try {
+            mtimeMs = (await lstat(fullPath)).mtimeMs
+          } catch {
+            mtimeMs = 0
+          }
+          orphanPartitions.push({
+            dirName: entry.name,
+            sizeBytes,
+            mtimeMs
+          })
+          orphanTotalBytes += sizeBytes
         }
-        orphanPartitions.push({
-          dirName: entry.name,
-          sizeBytes,
-          mtimeMs
-        })
-        orphanTotalBytes += sizeBytes
       }
+    } catch {
+      // Partitions 目录不存在时跳过
+    }
+
+    // 2. 扫描真内核浏览器 ExternalProfiles 目录（sess-xxx / sess-xxx-fp / sess-xxx-chrome）
+    const externalRoot = join(app.getPath('userData'), 'ExternalProfiles')
+    try {
+      const extEntries = await readdir(externalRoot, { withFileTypes: true })
+      for (const entry of extEntries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        if (!EXTERNAL_PROFILE_DIR_RE.test(entry.name)) continue
+        const fullPath = join(externalRoot, entry.name)
+        const sizeBytes = await measureDirBytes(fullPath)
+        if (activeExternalNames.has(entry.name)) {
+          activePartitionCount += 1
+          activePartitionBytes += sizeBytes
+        } else {
+          let mtimeMs = 0
+          try {
+            mtimeMs = (await lstat(fullPath)).mtimeMs
+          } catch {
+            mtimeMs = 0
+          }
+          orphanPartitions.push({
+            dirName: `${EXTERNAL_ORPHAN_PREFIX}${entry.name}`,
+            sizeBytes,
+            mtimeMs
+          })
+          orphanTotalBytes += sizeBytes
+        }
+      }
+    } catch {
+      // ExternalProfiles 目录不存在时跳过
     }
 
     orphanPartitions.sort((a, b) => b.sizeBytes - a.sizeBytes)
@@ -329,21 +361,38 @@ export function createCloudDockSettingsModule(deps: {
       // 删除前实时重扫权威会话集，不信任任何渲染层入参路径
       const before = await inspectPartitions()
       const partitionsRootResolved = resolve(join(app.getPath('userData'), 'Partitions'))
+      const externalRootResolved = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
       const snapFresh = await loadSnapshot()
-      const freshActive = new Set<string>(snapFresh.sessions.map((s) => `sess-${s.id}`))
-      for (const liveId of deps.getLiveSessionIds?.() ?? []) {
-        if (liveId) freshActive.add(`sess-${liveId}`)
+      const freshActivePartitions = new Set<string>()
+      const freshActiveExternals = new Set<string>()
+      const markFresh = (id: string): void => {
+        if (!id) return
+        freshActivePartitions.add(`sess-${id}`)
+        freshActiveExternals.add(id)
+        freshActiveExternals.add(`${id}-fp`)
+        freshActiveExternals.add(`${id}-chrome`)
       }
+      for (const s of snapFresh.sessions) markFresh(s.id)
+      for (const liveId of deps.getLiveSessionIds?.() ?? []) markFresh(liveId)
 
       let removedCount = 0
       let freedBytes = 0
       const failedDirNames: string[] = []
 
       for (const item of before.orphanPartitions) {
-        if (!ORPHAN_PARTITION_DIR_RE.test(item.dirName)) continue
-        if (freshActive.has(item.dirName)) continue
-        const target = resolve(join(partitionsRootResolved, item.dirName))
-        if (!target.startsWith(`${partitionsRootResolved}${sep}`)) continue
+        let target: string
+        if (item.dirName.startsWith(EXTERNAL_ORPHAN_PREFIX)) {
+          const subName = item.dirName.slice(EXTERNAL_ORPHAN_PREFIX.length)
+          if (!EXTERNAL_PROFILE_DIR_RE.test(subName)) continue
+          if (freshActiveExternals.has(subName)) continue
+          target = resolve(join(externalRootResolved, subName))
+          if (!target.startsWith(`${externalRootResolved}${sep}`)) continue
+        } else {
+          if (!ORPHAN_PARTITION_DIR_RE.test(item.dirName)) continue
+          if (freshActivePartitions.has(item.dirName)) continue
+          target = resolve(join(partitionsRootResolved, item.dirName))
+          if (!target.startsWith(`${partitionsRootResolved}${sep}`)) continue
+        }
         try {
           const st = await lstat(target)
           if (st.isSymbolicLink() || !st.isDirectory()) continue
@@ -351,7 +400,7 @@ export function createCloudDockSettingsModule(deps: {
           removedCount += 1
           freedBytes += item.sizeBytes
         } catch (error) {
-          console.warn(`[clouddock:settings] 清理孤儿分区 ${item.dirName} 失败:`, error)
+          console.warn(`[clouddock:settings] 清理孤儿数据目录 ${item.dirName} 失败:`, error)
           failedDirNames.push(item.dirName)
         }
       }

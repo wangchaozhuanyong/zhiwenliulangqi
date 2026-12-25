@@ -19,11 +19,12 @@ import {
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, cp, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { SESSION_ID_RE } from '../../../shared/sessions'
 import {
   ANTI_LEAK_CHANNELS,
   getCountryInfo,
@@ -41,6 +42,7 @@ import {
   type OpenUrlInExternalResult,
   type RunningBrowserWindowInfo,
   type SessionEnvProfile,
+  type SplitDockState,
   type SyncExternalCookiesResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
@@ -48,6 +50,7 @@ import {
   activateCdpTab,
   createCdpTab,
   listCdpPageTargets,
+  restoreAndFocusCdpWindow,
   setCdpWindowBounds
 } from '../cdp-adapter'
 import { assertMainWindowSender } from '../ipc-guard'
@@ -809,8 +812,12 @@ export interface AntiLeakModule {
   focusExternal(sessionId: string): Promise<boolean>
   openUrlInExternal(payload: OpenUrlInExternalPayload): Promise<OpenUrlInExternalResult>
   arrangeWindows(mode: ArrangeExternalWindowsMode): Promise<ArrangeExternalWindowsResult>
+  setSplitDock(enabled: boolean, preferredSessionId?: string): Promise<SplitDockState>
+  getSplitDock(): SplitDockState
+  snapRightBrowser(sessionId?: string): Promise<boolean>
   migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult>
   resolveHeadlessLaunchPlan(sessionId: string): Promise<HeadlessKernelLaunchPlan | { ok: false; error: string }>
+  cloneProfiles(srcId: string, dstId: string): Promise<void>
   onSessionsDeleted(ids: string[]): Promise<void>
   syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult>
   importRawCookies(payload: ImportRawCookiesPayload): Promise<ImportRawCookiesResult>
@@ -833,6 +840,177 @@ export function createAntiLeakModule(deps: {
     { cookies: NormalizedTransferCookie[]; capturedAt: number; engineName: string }
   >()
   let cachedMacAesKeys: Buffer[] | null = null
+  let splitDockActive = false
+  let savedNormalWindowBounds: Electron.Rectangle | null = null
+  let savedNormalWasMaximized = false
+  let splitSnapDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  let splitBoundWindow: BrowserWindow | null = null
+
+  function computeSplitRightBounds(): { left: number; top: number; width: number; height: number } | null {
+    const win = deps.getMainWindow?.()
+    if (!win || win.isDestroyed()) return null
+    const wb = win.getBounds()
+    const wa = screen.getDisplayMatching(wb).workArea
+    const gap = 2
+    const rightLeft = wb.x + wb.width + gap
+    const rightWidth = wa.x + wa.width - rightLeft
+    if (rightWidth >= 500) {
+      return {
+        left: rightLeft,
+        top: wa.y,
+        width: rightWidth,
+        height: wa.height
+      }
+    }
+    const fallbackLeft = wa.x + Math.min(390, Math.round(wa.width * 0.28))
+    return {
+      left: fallbackLeft,
+      top: wa.y,
+      width: Math.max(540, wa.x + wa.width - fallbackLeft),
+      height: wa.height
+    }
+  }
+
+  function getSplitDock(): SplitDockState {
+    const win = deps.getMainWindow?.()
+    const dockWidth = win && !win.isDestroyed() ? win.getBounds().width : 380
+    return {
+      active: splitDockActive,
+      dockWidth,
+      rightBounds: splitDockActive ? computeSplitRightBounds() : null
+    }
+  }
+
+  function broadcastSplitDockChanged(): void {
+    const win = deps.getMainWindow?.()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(ANTI_LEAK_CHANNELS.splitDockChanged, getSplitDock())
+    }
+  }
+
+  async function applySplitBoundsWithRetry(
+    cdpPort: number,
+    bounds: { left: number; top: number; width: number; height: number }
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const ok = await setCdpWindowBounds(cdpPort, bounds).catch(() => false)
+      if (ok) return true
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    return false
+  }
+
+  async function snapRightBrowser(sessionId?: string): Promise<boolean> {
+    const rightBounds = computeSplitRightBounds()
+    if (!rightBounds) return false
+    const target = getRunningInstance(sessionId)
+    if (!target) return false
+    const ok = await setCdpWindowBounds(target.cdpPort, rightBounds).catch(() => false)
+    activateProcessWindowOnMac(target.pid)
+    return ok
+  }
+
+  async function setSplitDock(enabled: boolean, preferredSessionId?: string): Promise<SplitDockState> {
+    const win = deps.getMainWindow?.()
+    if (!win || win.isDestroyed()) {
+      splitDockActive = false
+      return getSplitDock()
+    }
+
+    if (enabled) {
+      if (!splitDockActive) {
+        savedNormalWasMaximized = win.isMaximized()
+        if (win.isFullScreen()) {
+          win.setFullScreen(false)
+        }
+        if (win.isMaximized()) {
+          win.unmaximize()
+        }
+        savedNormalWindowBounds = { ...win.getBounds() }
+      }
+      const wa = screen.getDisplayMatching(win.getBounds()).workArea
+      const dockWidth = Math.max(368, Math.min(410, Math.round(wa.width * 0.25)))
+      win.setMinimumSize(320, 560)
+      win.setBounds({ x: wa.x, y: wa.y, width: dockWidth, height: wa.height }, true)
+      splitDockActive = true
+
+      if (splitBoundWindow !== win) {
+        splitBoundWindow = win
+        const scheduleResnap = (): void => {
+          if (!splitDockActive) return
+          if (splitSnapDebounceTimer) clearTimeout(splitSnapDebounceTimer)
+          splitSnapDebounceTimer = setTimeout(() => {
+            splitSnapDebounceTimer = null
+            if (!splitDockActive) return
+            broadcastSplitDockChanged()
+            const topRunning = getRunningInstance()
+            if (topRunning) {
+              const nextBounds = computeSplitRightBounds()
+              if (nextBounds) {
+                void setCdpWindowBounds(topRunning.cdpPort, nextBounds).catch(() => false)
+              }
+            }
+          }, 260)
+        }
+        win.on('resize', scheduleResnap)
+        win.on('move', scheduleResnap)
+        win.once('closed', () => {
+          if (splitBoundWindow === win) {
+            splitBoundWindow = null
+            splitDockActive = false
+          }
+        })
+      }
+
+      broadcastSplitDockChanged()
+      const initialTarget =
+        (preferredSessionId ? getRunningInstance(preferredSessionId) : null) ?? getRunningInstance()
+      if (initialTarget) {
+        const rightBounds = computeSplitRightBounds()
+        if (rightBounds) {
+          void setCdpWindowBounds(initialTarget.cdpPort, rightBounds)
+            .catch(() => false)
+            .finally(() => {
+              activateProcessWindowOnMac(initialTarget.pid)
+            })
+        }
+      }
+      return getSplitDock()
+    }
+
+    // 退出分屏联动 → 恢复宽屏总览主窗口尺寸与位置
+    splitDockActive = false
+    if (splitSnapDebounceTimer) {
+      clearTimeout(splitSnapDebounceTimer)
+      splitSnapDebounceTimer = null
+    }
+    win.setMinimumSize(1080, 680)
+    const wa = screen.getDisplayMatching(win.getBounds()).workArea
+    if (savedNormalWindowBounds) {
+      const targetW = Math.max(1080, Math.min(wa.width, savedNormalWindowBounds.width))
+      const targetH = Math.max(680, Math.min(wa.height, savedNormalWindowBounds.height))
+      const targetX = Math.max(wa.x, Math.min(wa.x + wa.width - targetW, savedNormalWindowBounds.x))
+      const targetY = Math.max(wa.y, Math.min(wa.y + wa.height - targetH, savedNormalWindowBounds.y))
+      win.setBounds({ x: targetX, y: targetY, width: targetW, height: targetH }, true)
+      if (savedNormalWasMaximized) {
+        win.maximize()
+      }
+    } else {
+      const targetW = Math.min(wa.width, 1340)
+      const targetH = Math.min(wa.height, 840)
+      win.setBounds(
+        {
+          x: wa.x + Math.round((wa.width - targetW) / 2),
+          y: wa.y + Math.round((wa.height - targetH) / 2),
+          width: targetW,
+          height: targetH
+        },
+        true
+      )
+    }
+    broadcastSplitDockChanged()
+    return getSplitDock()
+  }
 
   function toRunningInfo(inst: ActiveExternalInstance): RunningBrowserWindowInfo {
     return {
@@ -1000,6 +1178,43 @@ export function createAntiLeakModule(deps: {
     return { ok: true, closedCount: allInsts.length }
   }
 
+  /** 优雅退出短时无头 Chromium 子进程，等待其自然冲刷 SQLite WAL 落盘后再兜底 SIGTERM/SIGKILL */
+  async function waitAndTerminateHeadlessChild(cdpPort: number, child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.killed) return
+    await closeExternalBrowserViaCdp(cdpPort, 2000).catch(() => false)
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.killed) {
+        resolve()
+        return
+      }
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(termTimer)
+        clearTimeout(killTimer)
+        clearTimeout(giveUpTimer)
+        resolve()
+      }
+      child.once('exit', finish)
+      const termTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+      }, 1500)
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }, 2600)
+      const giveUpTimer = setTimeout(finish, 3000)
+    })
+  }
+
   async function focusExternal(sessionId: string): Promise<boolean> {
     const list = (activeExternalInstances.get(sessionId) ?? []).filter(
       (x) => x.child.exitCode === null && !x.child.killed && !x.closingAfterWindowClose
@@ -1008,6 +1223,16 @@ export function createAntiLeakModule(deps: {
     if (!target) return false
     target.lastFocusedAt = Date.now()
     broadcastRunningChanged()
+    if (splitDockActive) {
+      const rightBounds = computeSplitRightBounds()
+      if (rightBounds) {
+        await setCdpWindowBounds(target.cdpPort, rightBounds).catch(() => false)
+      } else {
+        await restoreAndFocusCdpWindow(target.cdpPort).catch(() => false)
+      }
+    } else {
+      await restoreAndFocusCdpWindow(target.cdpPort).catch(() => false)
+    }
     activateProcessWindowOnMac(target.child.pid)
     const pages = await listCdpPageTargets(target.cdpPort, 2000)
     if (pages[0]?.id) {
@@ -1050,7 +1275,11 @@ export function createAntiLeakModule(deps: {
     if (running.length === 0) {
       return { ok: false, arrangedCount: 0, error: '当前没有正在运行的浏览器窗口' }
     }
-    const workArea = screen.getPrimaryDisplay().workArea
+    const splitRight = splitDockActive ? computeSplitRightBounds() : null
+    const primaryWa = screen.getPrimaryDisplay().workArea
+    const workArea = splitRight
+      ? { x: splitRight.left, y: splitRight.top, width: splitRight.width, height: splitRight.height }
+      : primaryWa
     const count = running.length
     let arrangedCount = 0
 
@@ -1169,7 +1398,7 @@ export function createAntiLeakModule(deps: {
           closeInitialBlank: false,
           includeGoogleDomains: true
         })
-        await closeExternalBrowserViaCdp(cdpPort, 2000).catch(() => false)
+        await waitAndTerminateHeadlessChild(cdpPort, child)
         const count = pushed?.pushedCount ?? 0
         if (count > 0) {
           try {
@@ -1197,11 +1426,7 @@ export function createAntiLeakModule(deps: {
           error: '写入真内核目录失败，请先点击「打开」后再试一次迁移'
         }
       } finally {
-        try {
-          if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
-        } catch {
-          // ignore
-        }
+        await waitAndTerminateHeadlessChild(cdpPort, child)
       }
     } catch (error) {
       return {
@@ -1282,9 +1507,76 @@ export function createAntiLeakModule(deps: {
     }
   }
 
+  const CLONE_EXCLUDED_BASENAMES = new Set([
+    'Cache',
+    'Code Cache',
+    'GPUCache',
+    'DawnGraphiteCache',
+    'DawnWebGPUCache',
+    'GrShaderCache',
+    'GraphiteDawnCache',
+    'ShaderCache',
+    'SingletonLock',
+    'SingletonSocket',
+    'SingletonCookie',
+    'RunningChromeVersion',
+    'Crashpad',
+    'BrowserMetrics'
+  ])
+
   async function onSessionsDeleted(ids: string[]): Promise<void> {
+    const externalRoot = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
     for (const id of ids) {
       await closeExternal(id).catch(() => undefined)
+      if (!SESSION_ID_RE.test(id)) continue
+      const candidates = [
+        getExternalProfileDir(id, 'fp'),
+        getExternalProfileDir(id, 'chrome'),
+        getExternalProfileDir(id, 'legacy')
+      ]
+      for (const dir of candidates) {
+        const resolved = resolve(dir)
+        if (!resolved.startsWith(`${externalRoot}${sep}`)) continue
+        if (!existsSync(resolved)) continue
+        await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(
+          (err) => {
+            console.warn(`[clouddock:anti-leak] 清理已删账号真内核目录失败 (${id}):`, err)
+          }
+        )
+      }
+    }
+  }
+
+  async function cloneProfiles(srcId: string, dstId: string): Promise<void> {
+    if (!SESSION_ID_RE.test(srcId) || !SESSION_ID_RE.test(dstId) || srcId === dstId) return
+    // 先安全关闭源环境真内核浏览器，确保 Cookies / LocalStorage WAL 已完全落盘
+    await closeExternal(srcId).catch(() => undefined)
+    const externalRoot = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
+    const kinds: Array<'fp' | 'chrome' | 'legacy'> = ['fp', 'chrome', 'legacy']
+    const createdTargets: string[] = []
+    try {
+      for (const kind of kinds) {
+        const srcDir = resolve(getExternalProfileDir(srcId, kind))
+        const dstDir = resolve(getExternalProfileDir(dstId, kind))
+        if (!srcDir.startsWith(`${externalRoot}${sep}`) || !dstDir.startsWith(`${externalRoot}${sep}`)) {
+          continue
+        }
+        if (!existsSync(srcDir)) continue
+        if (existsSync(dstDir)) {
+          await rm(dstDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 150 })
+        }
+        createdTargets.push(dstDir)
+        await cp(srcDir, dstDir, {
+          recursive: true,
+          force: true,
+          filter: (sourcePath) => !CLONE_EXCLUDED_BASENAMES.has(basename(sourcePath))
+        })
+      }
+    } catch (error) {
+      for (const dir of createdTargets) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+      throw error
     }
   }
 
@@ -2386,13 +2678,9 @@ export function createAntiLeakModule(deps: {
       )
       try {
         importedCount = await writeCdpBatch(cdpPort)
-        await closeExternalBrowserViaCdp(cdpPort, 2000).catch(() => false)
+        await waitAndTerminateHeadlessChild(cdpPort, child)
       } finally {
-        try {
-          if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
-        } catch {
-          // ignore
-        }
+        await waitAndTerminateHeadlessChild(cdpPort, child)
       }
     }
 
@@ -2496,6 +2784,16 @@ export function createAntiLeakModule(deps: {
 
     const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
 
+    // 若同一账号此前用另一种内核打开了旧实例（例如从正版 Chrome 切到了 C++ 指纹内核），
+    // 先安全关闭不同 profileDir 的旧实例，严格保证单账号同一时间最多仅 1 个真内核运行，杜绝双内核并发互踢！
+    const otherProfileInstances = (activeExternalInstances.get(sessionId) ?? []).filter(
+      (x) => x.profileDir !== profileDir && x.child.exitCode === null && !x.child.killed
+    )
+    if (otherProfileInstances.length > 0) {
+      await Promise.all(otherProfileInstances.map((other) => terminateExternalInstance(other)))
+      broadcastRunningChanged()
+    }
+
     // 若同一账号同一内核的真实浏览器窗口当前仍在运行：
     // - 代理路由一致（或原为 bridged 现切为直连——本地桥已支持直连透明转发）：直接聚焦置顶（若有显式传入 urls 则顺手新开标签）；
     // - 若原为「直连（未带 --proxy-server）」而现在已绑代理/开启熔断：严禁复用以防漏本机 IP，先安全关闭旧进程再带新代理桥重开！
@@ -2510,6 +2808,16 @@ export function createAntiLeakModule(deps: {
         liveSameProfile.emptyPagePolls = 0
         liveSameProfile.lastFocusedAt = Date.now()
         broadcastRunningChanged()
+        if (splitDockActive) {
+          const rightBounds = computeSplitRightBounds()
+          if (rightBounds) {
+            await setCdpWindowBounds(liveSameProfile.cdpPort, rightBounds).catch(() => false)
+          } else {
+            await restoreAndFocusCdpWindow(liveSameProfile.cdpPort).catch(() => false)
+          }
+        } else {
+          await restoreAndFocusCdpWindow(liveSameProfile.cdpPort).catch(() => false)
+        }
         if (sanitizedInputUrls.length > 0) {
           for (const u of sanitizedInputUrls) {
             await createCdpTab(liveSameProfile.cdpPort, u, { activate: true })
@@ -2588,6 +2896,14 @@ export function createAntiLeakModule(deps: {
       }
     }
 
+    const splitRightBounds = splitDockActive ? computeSplitRightBounds() : null
+    if (splitRightBounds) {
+      args.push(
+        `--window-position=${Math.round(splitRightBounds.left)},${Math.round(splitRightBounds.top)}`,
+        `--window-size=${Math.max(520, Math.round(splitRightBounds.width))},${Math.max(420, Math.round(splitRightBounds.height))}`
+      )
+    }
+
     const shouldMigrateLegacy = legacyCookiesToMigrate.length > 0
     if (shouldMigrateLegacy) {
       args.push('about:blank')
@@ -2601,6 +2917,12 @@ export function createAntiLeakModule(deps: {
         stdio: 'ignore'
       })
       activateProcessWindowOnMac(child.pid)
+      if (splitRightBounds) {
+        // 既有 Profile 可能在 Default/Preferences 里记住了上次的窗口坐标，补一轮 CDP 精确贴齐右侧区域
+        void applySplitBoundsWithRetry(cdpPort, splitRightBounds).finally(() => {
+          activateProcessWindowOnMac(child.pid)
+        })
+      }
 
       const launchedAt = Date.now()
       const inst: ActiveExternalInstance = {
@@ -2758,6 +3080,21 @@ export function createAntiLeakModule(deps: {
         return arrangeWindows(mode)
       }
     )
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.setSplitDock,
+      (e, payload: { enabled: boolean; preferredSessionId?: string }) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return setSplitDock(Boolean(payload?.enabled), payload?.preferredSessionId)
+      }
+    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.getSplitDock, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return getSplitDock()
+    })
+    ipcMain.handle(ANTI_LEAK_CHANNELS.snapRightBrowser, (e, sessionId?: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return snapRightBrowser(sessionId)
+    })
     ipcMain.handle(ANTI_LEAK_CHANNELS.migrateLegacyCookies, (e, sessionId: string) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return migrateLegacyCookies(sessionId)
@@ -2789,8 +3126,12 @@ export function createAntiLeakModule(deps: {
     focusExternal,
     openUrlInExternal,
     arrangeWindows,
+    setSplitDock,
+    getSplitDock,
+    snapRightBrowser,
     migrateLegacyCookies,
     resolveHeadlessLaunchPlan,
+    cloneProfiles,
     onSessionsDeleted,
     syncExternalCookies,
     importRawCookies,

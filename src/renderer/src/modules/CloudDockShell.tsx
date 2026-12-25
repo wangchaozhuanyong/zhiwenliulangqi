@@ -20,6 +20,7 @@ import './clouddock.css'
 export default function CloudDockShell(): React.JSX.Element {
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const activeView = useCloudDockStore((s) => s.activeView)
+  const splitDockActive = useCloudDockStore((s) => s.splitDockActive)
   const twoFaDrawerOpen = useCloudDockStore((s) => s.twoFaDrawerOpen)
   const addressDrawerOpen = useCloudDockStore((s) => s.addressDrawerOpen)
   const quickJumpOpen = useCloudDockStore((s) => s.quickJumpOpen)
@@ -54,12 +55,22 @@ export default function CloudDockShell(): React.JSX.Element {
       .catch(() => {})
   }, [])
 
+  const isSplitWorkbench = splitDockActive && activeView === 'workbench'
+  const splitDrawerOverlay = isSplitWorkbench && (twoFaDrawerOpen || addressDrawerOpen)
+
   return (
-    <div className="cd-root" data-cd-theme={resolvedTheme}>
+    <div
+      className="cd-root"
+      data-cd-theme={resolvedTheme}
+      data-split-dock={isSplitWorkbench ? '1' : '0'}
+    >
       <TopHeader />
       <div className="cd-body">
-        <NavRail />
-        <main className="cd-stage">
+        {!isSplitWorkbench && <NavRail />}
+        <main
+          className="cd-stage"
+          style={splitDrawerOverlay ? { display: 'none' } : undefined}
+        >
           {activeView === 'workbench' && (
             <div
               style={{

@@ -35,6 +35,12 @@ export interface RunningBrowserWindowInfo {
 
 export type ArrangeExternalWindowsMode = 'tile' | 'cascade'
 
+export interface SplitDockState {
+  active: boolean
+  dockWidth: number
+  rightBounds: { left: number; top: number; width: number; height: number } | null
+}
+
 export interface LaunchExternalBrowserPayload {
   sessionId: string
   urls?: string[]
@@ -126,6 +132,10 @@ export const ANTI_LEAK_CHANNELS = {
   focusExternal: 'clouddock:anti-leak:focus-external',
   openUrlInExternal: 'clouddock:anti-leak:open-url-in-external',
   arrangeWindows: 'clouddock:anti-leak:arrange-windows',
+  setSplitDock: 'clouddock:anti-leak:set-split-dock',
+  getSplitDock: 'clouddock:anti-leak:get-split-dock',
+  snapRightBrowser: 'clouddock:anti-leak:snap-right-browser',
+  splitDockChanged: 'clouddock:anti-leak:split-dock-changed',
   migrateLegacyCookies: 'clouddock:anti-leak:migrate-legacy-cookies',
   syncExternalCookies: 'clouddock:anti-leak:sync-external-cookies',
   importRawCookies: 'clouddock:anti-leak:import-raw-cookies',

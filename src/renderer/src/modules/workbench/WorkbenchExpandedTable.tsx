@@ -60,6 +60,7 @@ export interface WorkbenchExpandedTableProps {
   onSelectRow: (sessionId: string) => void
   onLaunchAccount: (sessionId: string, mode?: 'auto' | 'google_login' | 'external_kernel') => void
   onFocusAccount: (sessionId: string) => void
+  onRestartAccount: (sessionId: string) => void
   onCloseAccount: (sessionId: string) => void
   onCollectOne: (sessionId: string) => void
   onBatchLaunch: (sessionIds: string[]) => Promise<void>
@@ -99,6 +100,7 @@ export default function WorkbenchExpandedTable(
     onSelectRow,
     onLaunchAccount,
     onFocusAccount,
+    onRestartAccount,
     onCloseAccount,
     onCollectOne,
     onBatchLaunch,
@@ -743,7 +745,17 @@ export default function WorkbenchExpandedTable(
                 const saList = vtSaRecords[s.id] ?? []
                 const life = lifecycleById.get(s.id)
                 const effectiveKernel = runningInfo?.kernelMode ?? meta?.kernelMode ?? globalDefaultKernel
+                const desiredKernel = meta?.kernelMode ?? globalDefaultKernel
                 const isKernelCustom = Boolean(meta?.kernelMode)
+                const needsProxyRestart = Boolean(
+                  runningInfo &&
+                    runningInfo.launchedProxyMode === 'direct' &&
+                    (boundPx || (settings.killSwitchEnabled && !meta?.allowDirectBypass))
+                )
+                const needsKernelRestart = Boolean(
+                  runningInfo && runningInfo.kernelMode !== desiredKernel
+                )
+                const needsRestart = needsProxyRestart || needsKernelRestart
 
                 return (
                   <tr
@@ -1055,23 +1067,45 @@ export default function WorkbenchExpandedTable(
                       <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                         {isLive ? (
                           <>
-                            <button
-                              type="button"
-                              className="cd-btn"
-                              style={{
-                                height: 24,
-                                fontSize: 11,
-                                padding: '0 8px',
-                                background: 'var(--cd-green-soft)',
-                                borderColor: 'rgba(34, 197, 94, 0.35)',
-                                color: 'var(--cd-green)',
-                                fontWeight: 600
-                              }}
-                              title="将已打开的真内核浏览器窗口提到前台"
-                              onClick={() => onFocusAccount(s.id)}
-                            >
-                              ● 聚焦
-                            </button>
+                            {needsRestart ? (
+                              <button
+                                type="button"
+                                className="cd-btn cd-btn-amber"
+                                style={{
+                                  height: 24,
+                                  fontSize: 11,
+                                  padding: '0 8px',
+                                  fontWeight: 600
+                                }}
+                                disabled={isOpening}
+                                title={
+                                  needsProxyRestart
+                                    ? '该窗口当前以「本地直连」模式运行中，刚绑定的新代理或硬熔断需重启窗口才能走代理桥'
+                                    : '已切换该环境的浏览器内核，需重启窗口生效'
+                                }
+                                onClick={() => onRestartAccount(s.id)}
+                              >
+                                {isOpening ? '重启中…' : '⚠ 重开生效'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="cd-btn"
+                                style={{
+                                  height: 24,
+                                  fontSize: 11,
+                                  padding: '0 8px',
+                                  background: 'var(--cd-green-soft)',
+                                  borderColor: 'rgba(34, 197, 94, 0.35)',
+                                  color: 'var(--cd-green)',
+                                  fontWeight: 600
+                                }}
+                                title="将已打开的真内核浏览器窗口提到前台"
+                                onClick={() => onFocusAccount(s.id)}
+                              >
+                                ● 聚焦
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="cd-btn"

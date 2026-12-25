@@ -13,7 +13,7 @@ const TOP_NAV_ITEMS: NavItem[] = [
   {
     id: 'workbench',
     label: '工作台',
-    title: '浏览器工作台（左侧百号切换 + 右侧真浏览器 GCP & AI Studio）',
+    title: '真内核指纹浏览器工作台（支持宽屏环境总览与左右分屏联动切换）',
     icon: (
       <svg
         width="18"

@@ -59,6 +59,7 @@ import {
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
+  type SplitDockState,
   type SyncExternalCookiesResult,
   type TelegramConnectionOverride,
   type TelegramDeliveryLogEntry,
@@ -111,6 +112,8 @@ interface CloudDockState {
   quickJumpOpen: boolean
   /** 顶部历史凭证交付栏（服务账号 JSON / Vertex API Key）展开状态（默认收起释放右侧浏览空间） */
   vtCredBarOpen: boolean
+  /** 左右分屏联动模式：主程序自动靠左停靠，点击左侧账号右侧自动贴靠切出真内核浏览器 */
+  splitDockActive: boolean
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
   proxies: ProxyPoolItem[]
@@ -178,6 +181,8 @@ interface CloudDockState {
   arrangeExternalWindows: (
     mode: ArrangeExternalWindowsMode
   ) => Promise<ArrangeExternalWindowsResult>
+  setSplitDock: (enabled: boolean, preferredSessionId?: string) => Promise<SplitDockState>
+  snapRightBrowser: (sessionId?: string) => Promise<boolean>
   migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
   syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
   importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
@@ -262,6 +267,7 @@ let unsubVtSaRecords: (() => void) | null = null
 let unsubTwoFa: (() => void) | null = null
 let unsubSavedAddresses: (() => void) | null = null
 let unsubRunningBrowsers: (() => void) | null = null
+let unsubSplitDock: (() => void) | null = null
 let unsubTelegramConfig: (() => void) | null = null
 let unsubTelegramLogs: (() => void) | null = null
 
@@ -281,7 +287,7 @@ function readInitialVtCredBarOpen(): boolean {
   }
 }
 
-export const useCloudDockStore = create<CloudDockState>((set) => ({
+export const useCloudDockStore = create<CloudDockState>((set, get) => ({
   initialized: false,
   activeView: 'workbench',
   overlayModalSources: {},
@@ -293,6 +299,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   sidebarDensity: readInitialSidebarDensity(),
   quickJumpOpen: false,
   vtCredBarOpen: readInitialVtCredBarOpen(),
+  splitDockActive: false,
   settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
   accountMeta: {},
   proxies: [],
@@ -387,15 +394,26 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubRunningBrowsers = window.api.cloudDock.antiLeak.onRunningChanged((runningBrowsers) => {
         set({ runningBrowsers })
       })
+      unsubSplitDock = window.api.cloudDock.antiLeak.onSplitDockChanged((st) => {
+        set({ splitDockActive: Boolean(st?.active) })
+      })
       unsubTelegramConfig = window.api.cloudDock.telegram.onConfigChanged((telegramConfig) => {
         set({ telegramConfig })
       })
       unsubTelegramLogs = window.api.cloudDock.telegram.onLogsChanged((telegramLogs) => {
         set({ telegramLogs })
       })
-      const boot = await window.api.cloudDock.bootstrap()
+      const [boot, splitState] = await Promise.all([
+        window.api.cloudDock.bootstrap(),
+        window.api.cloudDock.antiLeak.getSplitDock().catch(() => ({
+          active: false,
+          dockWidth: 380,
+          rightBounds: null
+        }))
+      ])
       set({
         initialized: true,
+        splitDockActive: Boolean(splitState?.active),
         settings: boot.settings,
         sidebarDensity: boot.settings.sidebarDensity ?? readInitialSidebarDensity(),
         vtCredBarOpen:
@@ -436,6 +454,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubTwoFa?.()
       unsubSavedAddresses?.()
       unsubRunningBrowsers?.()
+      unsubSplitDock?.()
       unsubTelegramConfig?.()
       unsubTelegramLogs?.()
       console.error('[clouddock] 初始化失败:', error)
@@ -470,7 +489,12 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
     })
   },
 
-  setActiveView: (view) => set({ activeView: view }),
+  setActiveView: (view) => {
+    if (view !== 'workbench' && get().splitDockActive) {
+      void get().setSplitDock(false)
+    }
+    set({ activeView: view })
+  },
 
   setOverlayModalOpen: (open, source = 'default') =>
     set((state) => {
@@ -666,6 +690,19 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   arrangeExternalWindows: async (mode) => {
     return window.api.cloudDock.antiLeak.arrangeWindows(mode)
+  },
+
+  setSplitDock: async (enabled, preferredSessionId) => {
+    if (enabled) {
+      set({ activeView: 'workbench' })
+    }
+    const st = await window.api.cloudDock.antiLeak.setSplitDock(enabled, preferredSessionId)
+    set({ splitDockActive: Boolean(st?.active) })
+    return st
+  },
+
+  snapRightBrowser: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.snapRightBrowser(sessionId)
   },
 
   migrateLegacyCookies: async (sessionId) => {

@@ -251,7 +251,6 @@ export default function SettingsView(): React.JSX.Element {
 
   const totalSaRecordCount = Object.values(vtSaRecords).reduce((sum, list) => sum + list.length, 0)
   const saAccountCount = Object.values(vtSaRecords).filter((list) => list.length > 0).length
-  const autoTranslateHosts = settings.autoTranslateHosts ?? []
 
   return (
     <div className="cd-page">
@@ -260,7 +259,7 @@ export default function SettingsView(): React.JSX.Element {
           <span>系统与防关联设置</span>
           <PageHeaderInfoButton
             title="系统与防关联说明"
-            description="支持自定义软件名称、数百账号 LRU 内存回收策略、代理默认限额与外置指纹内核路径"
+            description="支持自定义软件名称、新建环境默认策略、代理限额与熔断、真内核指纹引擎路径及跨机加密备份"
           />
         </h2>
       </div>
@@ -355,7 +354,7 @@ export default function SettingsView(): React.JSX.Element {
             <div>
               <div style={{ fontWeight: 600 }}>顶部历史 JSON / VT Key 凭证栏</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                推荐默认收起释放右侧浏览器视野，随时可从顶栏「📦 JSON」胶囊一键展开
+                推荐默认收起保持工作台清爽，随时可从顶栏「📦 JSON」胶囊一键展开
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -690,7 +689,7 @@ export default function SettingsView(): React.JSX.Element {
           </div>
           <div style={{ marginTop: 10 }}>
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              外置 fingerprint-chromium 可执行路径（高危新号双引擎）
+              C++ 指纹内核可执行路径（FingerprintChromium / Chrome）
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <Input
@@ -723,72 +722,6 @@ export default function SettingsView(): React.JSX.Element {
             {kernelStatusText && (
               <div style={{ fontSize: 11, color: 'var(--cd-text-sec)', marginTop: 6 }}>
                 {kernelStatusText}
-              </div>
-            )}
-          </div>
-
-          <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--cd-border)' }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                marginBottom: 6
-              }}
-            >
-              <div style={{ fontSize: 12, fontWeight: 600 }}>
-                始终自动翻译网站白名单（{autoTranslateHosts.length} 个）
-              </div>
-              {autoTranslateHosts.length > 0 && (
-                <button
-                  type="button"
-                  className="cd-btn"
-                  style={{ height: 22, fontSize: 11, padding: '0 8px' }}
-                  onClick={() => {
-                    void updateSettings({ autoTranslateHosts: [] })
-                    message.success('已清空始终自动翻译网站白名单')
-                  }}
-                >
-                  清空全部
-                </button>
-              )}
-            </div>
-            {autoTranslateHosts.length === 0 ? (
-              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                暂无固定域名（在右侧任意网页右键菜单勾选「始终翻译此网站」后会同步显示在此，可随时移除）。
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {autoTranslateHosts.map((host) => (
-                  <span
-                    key={host}
-                    className="cd-badge cd-mono"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11 }}
-                  >
-                    <span>{host}</span>
-                    <button
-                      type="button"
-                      style={{
-                        border: 'none',
-                        background: 'transparent',
-                        color: 'var(--cd-text-muted)',
-                        cursor: 'pointer',
-                        padding: 0,
-                        fontSize: 12,
-                        lineHeight: 1
-                      }}
-                      title={`移除 ${host} 的自动翻译`}
-                      onClick={() => {
-                        const next = autoTranslateHosts.filter((h) => h !== host)
-                        void updateSettings({ autoTranslateHosts: next })
-                        message.success(`已移除 ${host} 的始终自动翻译`)
-                      }}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
               </div>
             )}
           </div>
@@ -838,7 +771,7 @@ export default function SettingsView(): React.JSX.Element {
         </div>
         <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.65 }}>
           由于本机代理密码、2FA 密钥、银行卡与 Telegram Bot Token 均由当前电脑的系统钥匙串（Mac Keychain / Windows DPAPI）加密，直接复制数据库文件换机无法解密。使用 <b>.cdvault</b> 加密备份包可无损迁移：
-          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡与代理绑定、Telegram 配置、常用地址、同号直达链接、自动翻译白名单、新建窗口默认网站与代理策略及工作台展示设置</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
+          <b>全部代理池（含账密）、2FA 密钥、账号分组/名称/备注/邮箱/银行卡/内核与代理绑定、Telegram 配置、常用地址、新建环境默认网站与代理策略及工作台展示设置</b>；导入新机时自动用新系统钥匙串重新加密落盘（不含大体积浏览器缓存与任何 API Key / JSON 私钥）。
         </div>
         {lastVaultNotice && (
           <div
@@ -1013,14 +946,14 @@ export default function SettingsView(): React.JSX.Element {
         <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.6 }}>
           {storageDiag ? (
             <>
-              现存账号窗口 <b className="cd-num">{storageDiag.activeSessionCount}</b> 个（已落盘活跃分区{' '}
-              <b className="cd-num">{storageDiag.activePartitionCount}</b> 个，占用{' '}
-              <b className="cd-num">{formatBytes(storageDiag.activePartitionBytes)}</b>）；历史删除或异常退出残留的孤儿分区{' '}
-              <b className="cd-num">{storageDiag.orphanPartitions.length}</b> 个（占用{' '}
+              现存账号环境 <b className="cd-num">{storageDiag.activeSessionCount}</b> 个（活跃数据目录{' '}
+              <b className="cd-num">{storageDiag.activePartitionCount}</b> 个，含真内核 ExternalProfiles 与历史 Partitions，共占用{' '}
+              <b className="cd-num">{formatBytes(storageDiag.activePartitionBytes)}</b>）；历史删除或异常退出残留的孤儿目录{' '}
+              <b className="cd-num">{storageDiag.orphanPartitions.length}</b> 个（可释放{' '}
               <b className="cd-num">{formatBytes(storageDiag.orphanTotalBytes)}</b>）。
             </>
           ) : (
-            '正在统计本机 Partitions 目录磁盘占用与孤儿残留情况…'
+            '正在统计本机 ExternalProfiles 与历史 Partitions 目录磁盘占用与孤儿残留情况…'
           )}
         </div>
 

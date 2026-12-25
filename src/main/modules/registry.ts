@@ -26,6 +26,9 @@ export interface CloudDockMainRuntime {
   isManualProxyOnly(sessionId: string): boolean
   applyCustomProxy(sessionId: string): Promise<boolean>
   resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null>
+  cloneSessionProfiles(srcId: string, dstId: string): Promise<void>
+  getRunningBrowserCount(): number
+  closeAllExternalBrowsers(): Promise<void>
   onSessionsDeleted(ids: string[]): void
   dispose(): void
 }
@@ -83,26 +86,32 @@ export async function registerCloudDockModules(deps: {
     }
   })
 
+  const getAllLiveSessionIds = (): string[] => {
+    const runningIds = antiLeak.listRunning().map((item) => item.sessionId)
+    const lruIds = lruRef?.getSnapshot().liveSessionIds ?? []
+    return [...new Set([...runningIds, ...lruIds])]
+  }
+
   const settings = createCloudDockSettingsModule({
     storage,
     getMainWindow: deps.getMainWindow,
-    getLiveSessionIds: () => lruRef?.getSnapshot().liveSessionIds ?? [],
+    getLiveSessionIds: getAllLiveSessionIds,
     onLruMaxChanged: () => {
       void lruRef?.enforceLimit()
     },
     onKillSwitchChanged: async () => {
-      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      const liveIds = getAllLiveSessionIds()
       if (liveIds.length > 0) {
         await proxyBridge.refreshSessions(liveIds)
       }
     },
     onAntiLeakChanged: () => {
-      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      const liveIds = getAllLiveSessionIds()
       antiLeak.applyAllLiveSessions(liveIds)
     },
     onVaultImported: async () => {
       await proxyPool.refreshAndBroadcast()
-      const liveIds = lruRef?.getSnapshot().liveSessionIds ?? []
+      const liveIds = getAllLiveSessionIds()
       if (liveIds.length > 0) {
         antiLeak.applyAllLiveSessions(liveIds)
         await proxyBridge.refreshSessions(liveIds)
@@ -259,6 +268,14 @@ export async function registerCloudDockModules(deps: {
       // 激活或换绑代理时同步执行防泄漏（WebRTC + 代理归属地语言对齐）
       antiLeak.applyForSession(sessionId)
       return proxyBridge.applyForSession(sessionId)
+    },
+    cloneSessionProfiles: async (srcId: string, dstId: string) => {
+      await antiLeak.cloneProfiles(srcId, dstId)
+      await accounts.cloneMeta(srcId, dstId)
+    },
+    getRunningBrowserCount: () => antiLeak.listRunning().length,
+    closeAllExternalBrowsers: async () => {
+      await antiLeak.closeAllExternal().catch(() => undefined)
     },
     onSessionsDeleted: (ids: string[]) => {
       void antiLeak.onSessionsDeleted(ids)

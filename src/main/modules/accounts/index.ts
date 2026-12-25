@@ -49,6 +49,7 @@ export interface CloudDockAccountsModule {
   listMeta(): Promise<Record<string, AccountMeta>>
   updateMeta(payload: UpdateAccountMetaPayload): Promise<AccountMeta>
   togglePin(sessionId: string): Promise<AccountMeta>
+  cloneMeta(srcId: string, dstId: string): Promise<void>
   removeMeta(sessionIds: string[]): Promise<void>
   batchImport(payload: BatchImportAccountsPayload): Promise<BatchImportAccountsResult>
   isPinned(sessionId: string): boolean
@@ -146,6 +147,31 @@ export function createCloudDockAccountsModule(deps: {
     pushMetaChanged(all)
     deps.onPinChanged?.()
     return item
+  }
+
+  async function cloneMeta(srcId: string, dstId: string): Promise<void> {
+    if (!srcId || !dstId || srcId === dstId) return
+    const all = await deps.storage.mutate((db) => {
+      const src = db.accountMeta[srcId]
+      const now = Date.now()
+      db.accountMeta[dstId] = {
+        sessionId: dstId,
+        email: '',
+        bankCard: '',
+        preferredCountry: src?.preferredCountry || 'US',
+        pinned: false,
+        proxyId: null,
+        allowDirectBypass: src?.allowDirectBypass,
+        manualProxyOnly: src?.manualProxyOnly,
+        ...(src?.kernelMode ? { kernelMode: src.kernelMode } : {}),
+        fingerprintSeed: generateFingerprintSeed(),
+        accountStatus: 'active',
+        createdAt: now,
+        updatedAt: now
+      }
+      return { ...db.accountMeta }
+    })
+    pushMetaChanged(all)
   }
 
   async function removeMeta(sessionIds: string[]): Promise<void> {
@@ -322,6 +348,7 @@ export function createCloudDockAccountsModule(deps: {
     listMeta,
     updateMeta,
     togglePin,
+    cloneMeta,
     removeMeta,
     batchImport,
     isPinned,

@@ -32,6 +32,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
   const proxies = useCloudDockStore((s) => s.proxies)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const settings = useCloudDockStore((s) => s.settings)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
   const bindProxyToSession = useCloudDockStore((s) => s.bindProxyToSession)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const rotateSessionIp = useCloudDockStore((s) => s.rotateSessionIp)
@@ -61,6 +62,12 @@ export default function ProxyPickerModal(): React.JSX.Element {
     : null
   const targetDirectBypass = Boolean(sessionId && accountMeta[sessionId]?.allowDirectBypass)
   const targetManualProxyOnly = Boolean(sessionId && accountMeta[sessionId]?.manualProxyOnly)
+  const targetRunningDirect = Boolean(
+    sessionId &&
+      runningBrowsers.some(
+        (inst) => inst.sessionId === sessionId && inst.launchedProxyMode === 'direct'
+      )
+  )
 
   const pickerOpenKey = `${sessionId ?? ''}\0${targetBoundProxyId ?? ''}\0${targetDirectBypass ? '1' : '0'}`
   const [prevPickerKey, setPrevPickerKey] = useState(pickerOpenKey)
@@ -132,7 +139,13 @@ export default function ProxyPickerModal(): React.JSX.Element {
       })
       if (res.assignedCount > 0) {
         const picked = res.assignments[0]
-        message.success(`已自动匹配最优空位代理：${picked.proxyName}（已恢复硬熔断保护）`)
+        if (targetRunningDirect) {
+          message.warning(
+            `已匹配代理「${picked.proxyName}」，但该环境当前正以本地直连运行中，请点击工作台「⚠ 重开生效」重启窗口以走新代理`
+          )
+        } else {
+          message.success(`已自动匹配最优空位代理：${picked.proxyName}（已恢复硬熔断保护）`)
+        }
         closeProxyPicker()
       } else {
         message.warning('代理池当前没有未满额的在线代理空位，请先导入代理或手动勾选强制超绑')
@@ -159,10 +172,14 @@ export default function ProxyPickerModal(): React.JSX.Element {
         message.error(res.error || '绑定代理失败')
         return
       }
-      if (res.overbound) {
+      if (targetRunningDirect) {
+        message.warning(
+          '代理绑定已保存，但该环境当前正以「本地直连」模式运行中，请点击工作台「⚠ 重开生效」重启窗口以走新代理'
+        )
+      } else if (res.overbound) {
         message.warning('已通过管理员强制超绑模式完成绑定（已恢复硬熔断保护）')
       } else {
-        message.success('代理绑定已热生效（连接池已重置，无需重启窗口）')
+        message.success('代理绑定已热生效（本地代理桥已热切换，无需重启窗口）')
       }
       closeProxyPicker()
     } finally {
@@ -257,11 +274,17 @@ export default function ProxyPickerModal(): React.JSX.Element {
     setSubmitting(true)
     try {
       await updateAccountMeta({ sessionId, allowDirectBypass: false })
-      message.success(
-        settings.killSwitchEnabled
-          ? '已恢复本窗口断连硬熔断保护（未绑代理将自动拦截直连）'
-          : '已收回本窗口直连豁免（在「设置」中开启全局硬熔断后即刻生效）'
-      )
+      if (targetRunningDirect && settings.killSwitchEnabled) {
+        message.warning(
+          '已恢复硬熔断策略，但该环境当前仍以直连模式运行中，请点击工作台「⚠ 重开生效」或先绑定代理后重启'
+        )
+      } else {
+        message.success(
+          settings.killSwitchEnabled
+            ? '已恢复本窗口断连硬熔断保护（未绑代理将自动拦截直连）'
+            : '已收回本窗口直连豁免（在「设置」中开启全局硬熔断后即刻生效）'
+        )
+      }
       closeProxyPicker()
     } finally {
       setSubmitting(false)

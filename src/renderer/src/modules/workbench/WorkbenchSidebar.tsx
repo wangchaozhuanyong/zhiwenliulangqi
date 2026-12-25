@@ -18,6 +18,7 @@ import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import CreateAccountModal from './CreateAccountModal'
 import WorkbenchExpandedTable, { type ExpandedStatusFilter } from './WorkbenchExpandedTable'
+import WorkbenchSplitDockPanel from './WorkbenchSplitDockPanel'
 
 type StatusFilter = ExpandedStatusFilter
 
@@ -70,6 +71,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const billing = useCloudDockStore((s) => s.billing)
   const settings = useCloudDockStore((s) => s.settings)
   const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
+  const splitDockActive = useCloudDockStore((s) => s.splitDockActive)
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const batchImportAccounts = useCloudDockStore((s) => s.batchImportAccounts)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
@@ -234,6 +236,38 @@ export default function WorkbenchSidebar(): React.JSX.Element {
       }
     },
     [closeExternalBrowser, message]
+  )
+
+  const handleRestartAccount = useCallback(
+    async (sessionId: string): Promise<void> => {
+      const target = useSessionsStore.getState().sessions.find((s) => s.id === sessionId)
+      setOpeningIds((prev) => {
+        const next = new Set(prev)
+        next.add(sessionId)
+        return next
+      })
+      try {
+        await closeExternalBrowser(sessionId)
+        const res = await launchExternalBrowser({ sessionId, mode: 'auto' })
+        if (!res.ok) {
+          message.warning(res.error || '重启浏览器失败')
+          if (res.error && (res.error.includes('硬熔断') || res.error.includes('代理'))) {
+            openProxyPicker(sessionId)
+          }
+          return
+        }
+        message.success(
+          `已安全重启「${target?.name ?? sessionId}」的 ${res.engineName || '真内核浏览器'}，新代理与内核配置已生效`
+        )
+      } finally {
+        setOpeningIds((prev) => {
+          const next = new Set(prev)
+          next.delete(sessionId)
+          return next
+        })
+      }
+    },
+    [closeExternalBrowser, launchExternalBrowser, message, openProxyPicker]
   )
 
   const handleCollectOne = useCallback(
@@ -716,41 +750,76 @@ export default function WorkbenchSidebar(): React.JSX.Element {
 
   return (
     <>
-      <WorkbenchExpandedTable
-        sessions={sessions}
-        workspaces={workspaces}
-        activeId={activeId}
-        activeWorkspaceId={activeWorkspaceId}
-        search={search}
-        statusFilter={statusFilter}
-        proxyById={proxyById}
-        wsNameMap={wsNameMap}
-        runningMap={runningMap}
-        openingIds={openingIds}
-        collectingIds={collectingIds}
-        cardUsageMap={cardUsageMap}
-        debtCount={debtCount}
-        onSearchChange={setSearch}
-        onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
-        onStatusFilterChange={setStatusFilter}
-        onSelectRow={(sid) => void selectSession(sid)}
-        onLaunchAccount={(sid, mode) => void handleLaunchAccount(sid, mode)}
-        onFocusAccount={(sid) => void handleFocusAccount(sid)}
-        onCloseAccount={(sid) => void handleCloseAccount(sid)}
-        onCollectOne={(sid) => void handleCollectOne(sid)}
-        onBatchLaunch={handleBatchLaunch}
-        onBatchClose={handleBatchClose}
-        onOpenCreate={() => setCreateOpen(true)}
-        onOpenImport={handleOpenImportModal}
-        onOpenEditMeta={openProfileEditModal}
-        onOpenManageGroups={() => setGroupManageOpen(true)}
-        onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
-        editingId={editingId}
-        editingName={editingName}
-        onEditingNameChange={setEditingName}
-        onCommitInlineRename={() => void commitInlineRename()}
-        onCancelInlineRename={() => setEditingId(null)}
-      />
+      {splitDockActive ? (
+        <WorkbenchSplitDockPanel
+          sessions={sessions}
+          workspaces={workspaces}
+          activeId={activeId}
+          activeWorkspaceId={activeWorkspaceId}
+          search={search}
+          statusFilter={statusFilter}
+          proxyById={proxyById}
+          wsNameMap={wsNameMap}
+          runningMap={runningMap}
+          openingIds={openingIds}
+          collectingIds={collectingIds}
+          debtCount={debtCount}
+          onSearchChange={setSearch}
+          onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
+          onStatusFilterChange={setStatusFilter}
+          onSelectRow={(sid) => void selectSession(sid)}
+          onLaunchAccount={(sid, mode) => void handleLaunchAccount(sid, mode)}
+          onFocusAccount={(sid) => void handleFocusAccount(sid)}
+          onRestartAccount={(sid) => void handleRestartAccount(sid)}
+          onCloseAccount={(sid) => void handleCloseAccount(sid)}
+          onCollectOne={(sid) => void handleCollectOne(sid)}
+          onOpenCreate={() => setCreateOpen(true)}
+          onOpenEditMeta={openProfileEditModal}
+          onOpenManageGroups={() => setGroupManageOpen(true)}
+          editingId={editingId}
+          editingName={editingName}
+          onEditingNameChange={setEditingName}
+          onCommitInlineRename={() => void commitInlineRename()}
+          onCancelInlineRename={() => setEditingId(null)}
+        />
+      ) : (
+        <WorkbenchExpandedTable
+          sessions={sessions}
+          workspaces={workspaces}
+          activeId={activeId}
+          activeWorkspaceId={activeWorkspaceId}
+          search={search}
+          statusFilter={statusFilter}
+          proxyById={proxyById}
+          wsNameMap={wsNameMap}
+          runningMap={runningMap}
+          openingIds={openingIds}
+          collectingIds={collectingIds}
+          cardUsageMap={cardUsageMap}
+          debtCount={debtCount}
+          onSearchChange={setSearch}
+          onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
+          onStatusFilterChange={setStatusFilter}
+          onSelectRow={(sid) => void selectSession(sid)}
+          onLaunchAccount={(sid, mode) => void handleLaunchAccount(sid, mode)}
+          onFocusAccount={(sid) => void handleFocusAccount(sid)}
+          onRestartAccount={(sid) => void handleRestartAccount(sid)}
+          onCloseAccount={(sid) => void handleCloseAccount(sid)}
+          onCollectOne={(sid) => void handleCollectOne(sid)}
+          onBatchLaunch={handleBatchLaunch}
+          onBatchClose={handleBatchClose}
+          onOpenCreate={() => setCreateOpen(true)}
+          onOpenImport={handleOpenImportModal}
+          onOpenEditMeta={openProfileEditModal}
+          onOpenManageGroups={() => setGroupManageOpen(true)}
+          onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
+          editingId={editingId}
+          editingName={editingName}
+          onEditingNameChange={setEditingName}
+          onCommitInlineRename={() => void commitInlineRename()}
+          onCancelInlineRename={() => setEditingId(null)}
+        />
+      )}
 
       {/* 新建环境弹窗 */}
       {createOpen && (
