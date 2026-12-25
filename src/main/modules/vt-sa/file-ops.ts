@@ -80,8 +80,11 @@ export const VT_SA_OFFICIAL_URLS = {
     `https://console.cloud.google.com/billing/linkedaccount?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   serviceAccountsList: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+  // 创建服务账号与 IAM 授权页强制英文（&hl=en），确保 Google 角色选择器稳定搜出 Agent Platform User 与 Service Usage Consumer
   serviceAccountCreate: (projectId: string): string =>
-    `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+    `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=en`,
+  projectIamEn: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=en`,
   serviceAccountKeys: (projectId: string, saEmailOrId: string): string =>
     `https://console.cloud.google.com/iam-admin/serviceaccounts/details/${encodeURIComponent(saEmailOrId)}/keys?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
   orgPolicyManagedDisableSaKey: (projectId: string): string =>

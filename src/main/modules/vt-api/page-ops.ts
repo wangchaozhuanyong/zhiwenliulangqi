@@ -3919,7 +3919,7 @@ export async function inspectProjectIamPage(
             .map((p) => p.replace(/\\s+/g, ' ').trim())
             .filter((p) => p.length > 0 && p.length < 120);
           for (const p of parts) {
-            if (/^(?:继承|繼承|inherited|编辑|編輯|edit|查看|檢視|view|分析|analyze)/i.test(p)) continue;
+            if (/^(?:继承|繼承|inherited|编辑|編輯|edit(?:\s|$)|查看|檢視|view(?:\s|$)|分析|analyze)/i.test(p)) continue;
             if (!detectedRoles.includes(p)) detectedRoles.push(p);
           }
         }

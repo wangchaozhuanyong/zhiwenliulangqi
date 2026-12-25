@@ -867,8 +867,12 @@ export function createVtSaModule(deps: {
       )
     }
     if (initial.violated.length > 0) {
-      const cleanup = await handleViolatedProjectsCleanup(initial.violated, signal)
-      if (!cleanup.ok || signal.aborted || !currentTask) return false
+      // 全自动模式严格零弹窗：自动过滤跳过异常/暂停项目，直接用健康项目或新建项目继续，绝不打断等待人工点击
+      pushTimeline(
+        'lock_target',
+        'warn',
+        `已自动跳过 ${initial.violated.length} 个已暂停/异常项目（${initial.violated.map((v) => v.projectId).join(', ')}），仅使用健康项目继续全自动生成`
+      )
     }
 
     const planned = [...currentTask.plannedProjectIds]
@@ -1281,14 +1285,14 @@ export function createVtSaModule(deps: {
     return true
   }
 
-  /** 统一双角色 IAM 核验与补授：确保同时具备 roles/aiplatform.user（Agent Platform User）与 roles/serviceusage.serviceUsageConsumer（Service Usage Consumer） */
+  /** 统一双角色 IAM 核验与补授：强制以 &hl=en 打开 /iam-admin/iam，确保同时具备 roles/aiplatform.user（Agent Platform User）与 roles/serviceusage.serviceUsageConsumer（Service Usage Consumer） */
   async function ensureServiceAccountVertexRole(
     projectId: string,
     saEmail: string,
     signal: AbortSignal
   ): Promise<boolean> {
     if (!currentTask) return false
-    const iamUrl = VT_OFFICIAL_URLS.projectIam(projectId)
+    const iamUrl = VT_SA_OFFICIAL_URLS.projectIamEn(projectId)
     const nav = await guard.navigateLockedTab(iamUrl, signal)
     if (!nav.ok) {
       pauseTask(mapGuardReason(nav.reason), nav.detail)
@@ -1887,7 +1891,7 @@ export function createVtSaModule(deps: {
     }
 
     const targetPrep = await prepareAutoTargetPath(outDir, {
-      indexOneBased: isAuto ? currentTask.currentIndex : undefined,
+      indexOneBased: isAuto && currentTask.targetCount > 1 ? currentTask.currentIndex : undefined,
       projectId,
       saId,
       allowOverwrite: true
@@ -2541,10 +2545,11 @@ export function createVtSaModule(deps: {
     return { ok: true, state: cloneState(currentTask) }
   }
 
+  /** 一键全自动生成 1 份 Vertex JSON（零弹窗、零手动选择，自动选/建项目、绑结算、启 API、授双角色、落盘并测 4 模型） */
   async function startTask(sessionId: string): Promise<VtSaActionResult> {
     return startTaskInternal({
       sessionId,
-      mode: 'single',
+      mode: 'auto_batch',
       targetCount: 1,
       autoTestCall: true
     })

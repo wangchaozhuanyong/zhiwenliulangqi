@@ -31,7 +31,7 @@ export const sessions: Dictionary['sessions'] = {
       setManualProxyOnly: 'Lock to Manual IP Only (Skip Auto-Assign)',
       unsetManualProxyOnly: '✓ Manual IP Only (Click to Allow Auto-Assign)',
       runVtApi: 'Run VT API',
-      runVtSaJson: 'Generate Vertex Service Account JSON (1 project)',
+      runVtSaJson: 'Auto-Generate 1 Vertex JSON (Full Auto)',
       runVtSaAuto3: 'Auto-Generate 3 Vertex JSONs (Full Auto)',
       delete: 'Delete environment'
     },

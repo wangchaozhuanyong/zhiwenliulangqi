@@ -35,7 +35,7 @@ export const sessions = {
       setManualProxyOnly: '锁定为仅手动指定 IP（不参与自动分配）',
       unsetManualProxyOnly: '✓ 仅手动指定 IP（点击恢复自动分配）',
       runVtApi: '执行 VT API',
-      runVtSaJson: '生成 Vertex 服务账号 JSON（单项目）',
+      runVtSaJson: '一键全自动生成 1 份 Vertex JSON',
       runVtSaAuto3: '一键全自动生成 3 份 Vertex JSON',
       delete: '删除环境'
     },

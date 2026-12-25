@@ -36,7 +36,7 @@ export const sessions: Dictionary['sessions'] = {
       setManualProxyOnly: '鎖定為僅手動指定 IP（不參與自動分配）',
       unsetManualProxyOnly: '✓ 僅手動指定 IP（點擊恢復自動分配）',
       runVtApi: '執行 VT API',
-      runVtSaJson: '產生 Vertex 服務帳號 JSON（單專案）',
+      runVtSaJson: '一鍵全自動產生 1 份 Vertex JSON',
       runVtSaAuto3: '一鍵全自動產生 3 份 Vertex JSON',
       delete: '刪除環境'
     },
