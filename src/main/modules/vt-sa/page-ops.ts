@@ -288,7 +288,7 @@ export async function fillAndCreateServiceAccountStep1(
   return res
 }
 
-/** 步骤 2b：在服务账号创建向导第二步授予 Vertex AI User（roles/aiplatform.user）并点击完成 */
+/** 步骤 2b：在服务账号创建向导第二步依次授予双角色（roles/aiplatform.user + roles/serviceusage.serviceUsageConsumer）并点击完成 */
 export async function grantVertexRoleAndFinishSaCreate(
   wc: WebContents
 ): Promise<SaClickStepOutcome> {
@@ -300,54 +300,6 @@ export async function grantVertexRoleAndFinishSaCreate(
       if (!el) return false;
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
-    };
-
-    // 1. 打开角色下拉选择器
-    const roleTrigger = [...document.querySelectorAll('button, [role="combobox"], [role="button"], input')].find((el) => {
-      if (!visible(el)) return false;
-      const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).replace(/\\s+/g, ' ').trim();
-      return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
-    });
-
-    if (!roleTrigger) {
-      return { ok: false, reason: 'not_found', detail: '未找到「选择角色」下拉控件，请手工授予 Vertex AI User (roles/aiplatform.user) 后点继续' };
-    }
-
-    roleTrigger.click();
-    await wait(750);
-
-    // 2. 在角色浮层过滤框依次尝试中英文与权限名（优先按角色标题 .cfc-iam-role-picker-role-title 精确匹配）
-    const findRoleOptions = () => {
-      const opts = [...document.querySelectorAll('mat-option, [role="option"], li, [role="menuitem"]')].filter(visible);
-      const exactTitleHits = opts.filter((el) => {
-        const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
-        const titleTxt = (
-          (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
-        )
-          .replace(/\\s+/g, ' ')
-          .trim();
-        return /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i.test(titleTxt);
-      });
-      if (exactTitleHits.length > 0) return exactTitleHits;
-
-      return opts.filter((el) => {
-        const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
-        const titleTxt = (
-          (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
-        )
-          .replace(/\\s+/g, ' ')
-          .trim();
-        const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (!fullTxt || fullTxt.length > 320) return false;
-        const matchesUser =
-          /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i.test(titleTxt) ||
-          /roles\\/aiplatform\\.user/i.test(fullTxt);
-        const excluded =
-          /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i.test(
-            titleTxt || fullTxt
-          );
-        return matchesUser && !excluded;
-      });
     };
 
     const findRoleFilterInput = () => {
@@ -403,51 +355,137 @@ export async function grantVertexRoleAndFinishSaCreate(
       return false;
     };
 
-    let roleOptions = [];
-    let readyFilter = null;
-    for (let w = 0; w < 10; w += 1) {
-      readyFilter = findRoleFilterInput();
-      if (readyFilter) break;
-      await wait(350);
+    const pickRoleSpec = async (spec, isAdditional) => {
+      if (isAdditional) {
+        const addBtns = [...document.querySelectorAll('button, [role="button"], a')].filter((el) => {
+          if (!visible(el)) return false;
+          const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+          return /添加其他角色|新增其他角色|添加另一个角色|add\\s*another\\s*role/i.test(txt);
+        });
+        const topAdd = addBtns.filter((b) => !addBtns.some((o) => o !== b && o.contains(b)));
+        if (topAdd.length === 0) {
+          return { ok: false, reason: 'not_found', detail: '未找到「添加其他角色」按钮' };
+        }
+        topAdd[0].click();
+        await wait(600);
+      }
+
+      const roleTriggers = [...document.querySelectorAll('button, [role="combobox"], [role="button"], input')].filter((el) => {
+        if (!visible(el)) return false;
+        const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).replace(/\\s+/g, ' ').trim();
+        return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+      });
+      const roleTrigger = roleTriggers[roleTriggers.length - 1];
+      if (!roleTrigger) {
+        return { ok: false, reason: 'not_found', detail: '未找到「选择角色」下拉控件（目标：' + spec.display + '）' };
+      }
+
+      roleTrigger.click();
+      await wait(750);
+
+      const findRoleOptions = () => {
+        const opts = [...document.querySelectorAll('mat-option, [role="option"], li, [role="menuitem"]')].filter(visible);
+        const exactTitleHits = opts.filter((el) => {
+          const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+          const titleTxt = (
+            (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+          )
+            .replace(/\\s+/g, ' ')
+            .trim();
+          return spec.exactRe.test(titleTxt);
+        });
+        if (exactTitleHits.length > 0) return exactTitleHits;
+
+        return opts.filter((el) => {
+          const titleEl = el.querySelector('.cfc-iam-role-picker-role-title');
+          const titleTxt = (
+            (titleEl ? titleEl.textContent : (el.innerText || el.textContent || '').split(/\\r?\\n/)[0]) || ''
+          )
+            .replace(/\\s+/g, ' ')
+            .trim();
+          const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!fullTxt || fullTxt.length > 320) return false;
+          const matchesRole = spec.prefixRe.test(titleTxt) || fullTxt.toLowerCase().includes(spec.roleId.toLowerCase());
+          const excluded = spec.excludeRe.test(titleTxt || fullTxt);
+          return matchesRole && !excluded;
+        });
+      };
+
+      let roleOptions = [];
+      let readyFilter = null;
+      for (let w = 0; w < 10; w += 1) {
+        readyFilter = findRoleFilterInput();
+        if (readyFilter) break;
+        await wait(350);
+      }
+
+      for (const q of spec.queries) {
+        const filterInput = findRoleFilterInput() || readyFilter;
+        if (filterInput) {
+          setFilterVal(filterInput, '');
+          await wait(150);
+          setFilterVal(filterInput, q);
+        }
+        for (let poll = 0; poll < 10; poll += 1) {
+          await wait(450);
+          roleOptions = findRoleOptions();
+          if (roleOptions.length > 0) break;
+        }
+        if (roleOptions.length > 0) break;
+        if (await clickViewMoreResultsIfPresent()) {
+          roleOptions = findRoleOptions();
+          if (roleOptions.length > 0) break;
+        }
+        const categoryItem = [...document.querySelectorAll('[role="option"], mat-option, li, button, tr')]
+          .filter(visible)
+          .find((el) => spec.categoryRe.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
+        if (categoryItem) {
+          categoryItem.click();
+          await wait(650);
+          roleOptions = findRoleOptions();
+          if (roleOptions.length > 0) break;
+        }
+      }
+
+      if (roleOptions.length === 0) {
+        return { ok: false, reason: 'not_found', detail: '角色列表中未匹配到 ' + spec.display };
+      }
+      const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
+      (topRoleOptions[0] || roleOptions[0]).click();
+      await wait(600);
+      return { ok: true };
+    };
+
+    const vertexUserSpec = {
+      roleId: 'roles/aiplatform.user',
+      display: 'Agent Platform User / Vertex AI User (roles/aiplatform.user)',
+      queries: ['roles/aiplatform.user', 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'],
+      exactRe: /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i,
+      prefixRe: /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i,
+      excludeRe: /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i,
+      categoryRe: /^(?:vertex\\s*ai|agent\\s*platform)$/i
+    };
+
+    const serviceUsageSpec = {
+      roleId: 'roles/serviceusage.serviceUsageConsumer',
+      display: 'Service Usage Consumer (roles/serviceusage.serviceUsageConsumer)',
+      queries: ['roles/serviceusage.serviceUsageConsumer', 'Service Usage Consumer', 'Service Usage 使用者', 'Service Usage 消費者'],
+      exactRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)\\s*(?:consumer|使用者|用户|用戶|消費者)$/i,
+      prefixRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)\\s*(?:consumer|使用者|用户|用戶|消費者)(?:\\s|$|[（(,:：])/i,
+      excludeRe: /admin|管理员|管理員|viewer|查看者|檢視者|api\\s*keys|quota|service\\s*agent|服务代理|服務代理/i,
+      categoryRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)$/i
+    };
+
+    // 第 1 角色（必需）：roles/aiplatform.user
+    const firstRes = await pickRoleSpec(vertexUserSpec, false);
+    if (!firstRes.ok) {
+      return firstRes;
     }
 
-    const queries = ['roles/aiplatform.user', 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'];
-    for (const q of queries) {
-      const filterInput = findRoleFilterInput() || readyFilter;
-      if (filterInput) {
-        setFilterVal(filterInput, '');
-        await wait(150);
-        setFilterVal(filterInput, q);
-      }
-      for (let poll = 0; poll < 10; poll += 1) {
-        await wait(450);
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-      if (roleOptions.length > 0) break;
-      if (await clickViewMoreResultsIfPresent()) {
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-      const categoryItem = [...document.querySelectorAll('[role="option"], mat-option, li, button, tr')]
-        .filter(visible)
-        .find((el) => /^(?:vertex\\s*ai|agent\\s*platform)$/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
-      if (categoryItem) {
-        categoryItem.click();
-        await wait(650);
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-    }
+    // 第 2 角色（中转必备）：roles/serviceusage.serviceUsageConsumer（若向导添加失败不阻断完成，后续 /iam-admin/iam 会自动回读补齐）
+    await pickRoleSpec(serviceUsageSpec, true);
 
-    if (roleOptions.length === 0) {
-      return { ok: false, reason: 'not_found', detail: '角色列表中未匹配到 Vertex AI User (roles/aiplatform.user)，请手工选择后点继续' };
-    }
-    const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
-    (topRoleOptions[0] || roleOptions[0]).click();
-    await wait(600);
-
-    // 4. 点击「继续」或「完成」按钮
+    // 点击「继续」和「完成」按钮提交双角色
     const continueBtn = [...document.querySelectorAll('button')].find((el) => {
       if (!visible(el)) return false;
       const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();

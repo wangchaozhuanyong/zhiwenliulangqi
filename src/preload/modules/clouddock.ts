@@ -97,6 +97,8 @@ import {
   type VtApiTaskState,
   type VtSaActionResult,
   type VtSaClearRecordsPayload,
+  type VtSaCopyNewApiPayload,
+  type VtSaCopyNewApiResult,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
@@ -239,6 +241,7 @@ export interface CloudDockPreloadApi {
     openOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
     openKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
     testCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+    copyForNewApi: (payload: VtSaCopyNewApiPayload) => Promise<VtSaCopyNewApiResult>
     removeRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
     clearRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
     pruneMissing: (sessionId?: string) => Promise<VtSaPruneMissingResult>
@@ -514,6 +517,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       openOutputDir: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openOutputDir, payload),
       openKeysConsole: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openKeysConsole, payload),
       testCall: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.testCall, payload),
+      copyForNewApi: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.copyForNewApi, payload),
       removeRecord: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.removeRecord, payload),
       clearRecords: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.clearRecords, payload),
       pruneMissing: (sessionId) => ipcRenderer.invoke(VT_SA_CHANNELS.pruneMissing, sessionId),

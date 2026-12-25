@@ -9,9 +9,11 @@ import { promisify } from 'node:util'
 import {
   VT_SA_DEFAULT_CALL_MODEL,
   VT_SA_DEFAULT_CALL_REGION,
+  VT_SA_DEFAULT_TEST_MODELS,
   type VtSaCallErrorCategory,
   type VtSaCallTestRecord,
-  type VtSaCredentialRecord
+  type VtSaCredentialRecord,
+  type VtSaModelTestItem
 } from '../../../shared/modules'
 import { isOfficialGoogleConsoleUrl, isValidProjectId, redactSensitiveText } from '../vt-api/redaction'
 
@@ -22,9 +24,17 @@ const PEM_PRIVATE_KEY_RE =
 const JSON_PRIVATE_KEY_FIELD_RE = /"private_key"\s*:\s*"(?:\\.|[^"\\])*"/gi
 const SA_ACCOUNT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/
 const SA_EMAIL_LOCAL_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
-const VERTEX_REGION_RE = /^(?:global|[a-z]{2,12}-[a-z]{2,14}\d{1,2})$/
+const VERTEX_REGION_RE = /^(?:global|us|eu|[a-z]{2,12}-[a-z]{2,14}\d{1,2})$/
 const VERTEX_MODEL_RE = /^[a-zA-Z0-9._-]{2,80}$/
 const MAX_SA_JSON_BYTES = 262_144
+
+/** 对齐开源 New-API relay/channel/vertex/url_builder.go 的 Vertex 主机名拼接规则 */
+export function buildVertexAiHost(region: string): string {
+  const clean = region.trim().toLowerCase()
+  if (clean === 'global') return 'aiplatform.googleapis.com'
+  if (clean === 'us' || clean === 'eu') return `aiplatform.${clean}.rep.googleapis.com`
+  return `${clean}-aiplatform.googleapis.com`
+}
 
 export function redactSaText(input: string): string {
   if (!input) return ''
@@ -234,6 +244,17 @@ export function sanitizeVtSaRecord(rec: VtSaCredentialRecord): VtSaCredentialRec
 
   let safeCallTest: VtSaCallTestRecord | undefined
   if (rec.callTest) {
+    const safeModelResults: VtSaModelTestItem[] | undefined = Array.isArray(rec.callTest.modelResults)
+      ? rec.callTest.modelResults.slice(0, 12).map((item) => ({
+          model: redactSaText(item.model).slice(0, 80) || VT_SA_DEFAULT_CALL_MODEL,
+          httpStatus: Number.isFinite(item.httpStatus) ? item.httpStatus : 0,
+          latencyMs: Number.isFinite(item.latencyMs) ? Math.max(0, Math.round(item.latencyMs)) : 0,
+          returnedText: Boolean(item.returnedText),
+          passed: Boolean(item.passed),
+          category: item.category,
+          summary: redactSaText(item.summary).slice(0, 220)
+        }))
+      : undefined
     safeCallTest = {
       model: redactSaText(rec.callTest.model).slice(0, 80) || VT_SA_DEFAULT_CALL_MODEL,
       region: redactSaText(rec.callTest.region).slice(0, 40) || VT_SA_DEFAULT_CALL_REGION,
@@ -242,8 +263,9 @@ export function sanitizeVtSaRecord(rec: VtSaCredentialRecord): VtSaCredentialRec
       returnedText: Boolean(rec.callTest.returnedText),
       passed: Boolean(rec.callTest.passed),
       category: rec.callTest.category,
-      summary: redactSaText(rec.callTest.summary).slice(0, 260),
-      testedAt: Number.isFinite(rec.callTest.testedAt) ? rec.callTest.testedAt : Date.now()
+      summary: redactSaText(rec.callTest.summary).slice(0, 320),
+      testedAt: Number.isFinite(rec.callTest.testedAt) ? rec.callTest.testedAt : Date.now(),
+      ...(safeModelResults && safeModelResults.length > 0 ? { modelResults: safeModelResults } : {})
     }
   }
 
@@ -518,6 +540,12 @@ function base64UrlEncode(input: Buffer | string): string {
 
 function classifyVertexError(httpStatus: number, rawMessage: string): VtSaCallErrorCategory {
   const lower = rawMessage.toLowerCase()
+  if (
+    httpStatus === 429 ||
+    /resource_exhausted|resource exhausted|quota exceeded|rate limit|too many requests/.test(lower)
+  ) {
+    return 'rate_limit'
+  }
   if (httpStatus === 402 || /billing|settlement|delinquent|payment|quota.*billing|结算/.test(lower)) {
     return 'billing'
   }
@@ -538,42 +566,64 @@ function classifyVertexError(httpStatus: number, rawMessage: string): VtSaCallEr
   return 'other'
 }
 
-/** 步骤 6：使用已交付的同一份服务账号 JSON 发起单次 Vertex generateContent 实测（不泄露私钥） */
-export async function runSingleVertexCallTest(opts: {
+function shortModelTag(model: string): string {
+  return model.replace(/^gemini-4-/i, '')
+}
+
+/**
+ * 步骤 6：使用已交付的同一份服务账号 JSON，按开源 New-API 完全同款协议（OAuth2 JWT + x-goog-user-project 头 + global/us/eu/区域端点）
+ * 逐一实测多个 Vertex 模型（默认 4 个 Gemini 4 模型：carbon / argon / neon / hydrogen）；私钥永不离开主进程调用栈。
+ */
+export async function runMultiModelVertexCallTest(opts: {
   filePath: string
   expectedProjectId: string
   expectedEmail: string
   region?: string
-  model?: string
+  models?: readonly string[]
   fetcher: (input: string, init?: RequestInit) => Promise<Response>
+  onProgress?: (index: number, total: number, model: string) => void
 }): Promise<VtSaCallTestRecord> {
   const region = (opts.region?.trim() || VT_SA_DEFAULT_CALL_REGION).toLowerCase()
-  const model = opts.model?.trim() || VT_SA_DEFAULT_CALL_MODEL
+  const rawModels =
+    Array.isArray(opts.models) && opts.models.length > 0
+      ? opts.models
+      : [...VT_SA_DEFAULT_TEST_MODELS]
+  const models: string[] = []
+  for (const m of rawModels) {
+    const clean = (m || '').trim()
+    if (clean && !models.includes(clean)) models.push(clean)
+  }
+  if (models.length === 0) {
+    models.push(...VT_SA_DEFAULT_TEST_MODELS)
+  }
+  const primaryModelLabel =
+    models.length === 1 ? models[0] : `${models.length} 模型 (${models.map(shortModelTag).join('/')})`
   const startedAt = Date.now()
 
   if (!VERTEX_REGION_RE.test(region)) {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: 0,
       returnedText: false,
       passed: false,
       category: 'region_model',
-      summary: `区域格式非法：${region}`,
+      summary: `区域格式非法：${region}（支持 global / us / eu / us-central1 等）`,
       testedAt: Date.now()
     }
   }
-  if (!VERTEX_MODEL_RE.test(model)) {
+  const invalidModel = models.find((m) => !VERTEX_MODEL_RE.test(m))
+  if (invalidModel) {
     return {
-      model,
+      model: invalidModel,
       region,
       httpStatus: 0,
       latencyMs: 0,
       returnedText: false,
       passed: false,
       category: 'region_model',
-      summary: `模型名称格式非法：${model}`,
+      summary: `模型名称格式非法：${invalidModel}`,
       testedAt: Date.now()
     }
   }
@@ -583,7 +633,7 @@ export async function runSingleVertexCallTest(opts: {
     rawJson = await readFile(opts.filePath, 'utf8')
   } catch {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: Date.now() - startedAt,
@@ -607,7 +657,7 @@ export async function runSingleVertexCallTest(opts: {
     creds = JSON.parse(rawJson) as typeof creds
   } catch {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: Date.now() - startedAt,
@@ -628,7 +678,7 @@ export async function runSingleVertexCallTest(opts: {
     !creds.private_key
   ) {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: Date.now() - startedAt,
@@ -673,7 +723,7 @@ export async function runSingleVertexCallTest(opts: {
     assertion = `${unsigned}.${signature}`
   } catch (err) {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: Date.now() - startedAt,
@@ -685,7 +735,7 @@ export async function runSingleVertexCallTest(opts: {
     }
   }
 
-  // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路）
+  // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路，供本次全部模型复用）
   let accessToken = ''
   try {
     const tokenRes = await opts.fetcher(tokenUri, {
@@ -700,7 +750,7 @@ export async function runSingleVertexCallTest(opts: {
     if (!tokenRes.ok) {
       const cat = classifyVertexError(tokenRes.status, tokenText)
       return {
-        model,
+        model: primaryModelLabel,
         region,
         httpStatus: tokenRes.status,
         latencyMs: Date.now() - startedAt,
@@ -715,7 +765,7 @@ export async function runSingleVertexCallTest(opts: {
     accessToken = tokenJson.access_token || ''
     if (!accessToken) {
       return {
-        model,
+        model: primaryModelLabel,
         region,
         httpStatus: tokenRes.status,
         latencyMs: Date.now() - startedAt,
@@ -728,7 +778,7 @@ export async function runSingleVertexCallTest(opts: {
     }
   } catch (err) {
     return {
-      model,
+      model: primaryModelLabel,
       region,
       httpStatus: 0,
       latencyMs: Date.now() - startedAt,
@@ -740,93 +790,186 @@ export async function runSingleVertexCallTest(opts: {
     }
   }
 
-  // 3. 发起单次 Vertex generateContent（最小 Token 验证）
-  const host = region === 'global' ? 'aiplatform.googleapis.com' : `${region}-aiplatform.googleapis.com`
-  const endpoint = `https://${host}/v1/projects/${encodeURIComponent(creds.project_id)}/locations/${encodeURIComponent(region)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`
+  // 3. 按开源 New-API 同款端点与请求头（含 x-goog-user-project）顺序实测每个模型
+  const host = buildVertexAiHost(region)
+  const modelResults: VtSaModelTestItem[] = []
 
-  try {
-    const apiRes = await opts.fetcher(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: 'Reply with OK only.' }] }],
-        generationConfig: { maxOutputTokens: 512, temperature: 0 }
+  for (let i = 0; i < models.length; i += 1) {
+    const model = models[i]
+    opts.onProgress?.(i, models.length, model)
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    const modelStart = Date.now()
+    const endpoint = `https://${host}/v1/projects/${encodeURIComponent(creds.project_id)}/locations/${encodeURIComponent(region)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`
+
+    try {
+      const apiRes = await opts.fetcher(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'x-goog-user-project': creds.project_id
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'Reply with OK only.' }] }],
+          generationConfig: { maxOutputTokens: 256, temperature: 0 }
+        })
       })
-    })
-    const latencyMs = Date.now() - startedAt
-    const bodyText = await apiRes.text()
+      const latencyMs = Date.now() - modelStart
+      const bodyText = await apiRes.text()
 
-    if (!apiRes.ok) {
-      let errDetail = bodyText
-      try {
-        const parsedErr = JSON.parse(bodyText) as { error?: { message?: string; status?: string } }
-        if (parsedErr.error?.message) {
-          errDetail = `${parsedErr.error.status ? `${parsedErr.error.status}: ` : ''}${parsedErr.error.message}`
+      if (!apiRes.ok) {
+        let errDetail = bodyText
+        try {
+          const parsedErr = JSON.parse(bodyText) as { error?: { message?: string; status?: string } }
+          if (parsedErr.error?.message) {
+            errDetail = `${parsedErr.error.status ? `${parsedErr.error.status}: ` : ''}${parsedErr.error.message}`
+          }
+        } catch {
+          // keep raw text
         }
-      } catch {
-        // keep raw text
+        const cat = classifyVertexError(apiRes.status, errDetail)
+        const hint =
+          cat === 'rate_limit'
+            ? '（429 节点/项目限流，非 JSON 或权限错）'
+            : /terms of use and policies|acceptable use|policy/i.test(errDetail)
+              ? '（Google 政策/风控拦截）'
+              : ''
+        modelResults.push({
+          model,
+          httpStatus: apiRes.status,
+          latencyMs,
+          returnedText: false,
+          passed: false,
+          category: cat,
+          summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 150)}${hint}`
+        })
+        continue
       }
-      const cat = classifyVertexError(apiRes.status, errDetail)
-      const isPolicyReject = /terms of use and policies|acceptable use|policy/i.test(errDetail)
-      const policyHint = isPolicyReject
-        ? '（Google 政策/风控拦截，非 JSON 格式或 IAM 问题：可改测 gemini-2.5-flash、换干净美区 IP，或核查项目/账号是否受风控）'
-        : ''
-      return {
+
+      let returnedText = false
+      try {
+        const okJson = JSON.parse(bodyText) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+        }
+        const parts = okJson.candidates?.[0]?.content?.parts ?? []
+        const firstText = parts
+          .filter((p) => p?.thought !== true)
+          .map((p) => (typeof p.text === 'string' ? p.text : ''))
+          .join('')
+          .trim()
+        returnedText = Boolean(firstText)
+      } catch {
+        returnedText = false
+      }
+
+      const itemPassed = apiRes.status >= 200 && apiRes.status < 300 && returnedText
+      modelResults.push({
         model,
-        region,
         httpStatus: apiRes.status,
         latencyMs,
+        returnedText,
+        passed: itemPassed,
+        category: itemPassed ? 'ok' : 'other',
+        summary: itemPassed
+          ? `HTTP ${apiRes.status} · ${latencyMs}ms · 已返回文本`
+          : `HTTP ${apiRes.status} · ${latencyMs}ms · 响应成功但未提取到文本片段`
+      })
+    } catch (err) {
+      modelResults.push({
+        model,
+        httpStatus: 0,
+        latencyMs: Date.now() - modelStart,
         returnedText: false,
         passed: false,
-        category: cat,
-        summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 180)}${policyHint}`,
-        testedAt: Date.now()
-      }
-    }
-
-    let returnedText = false
-    try {
-      const okJson = JSON.parse(bodyText) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
-      }
-      const parts = okJson.candidates?.[0]?.content?.parts ?? []
-      const firstText = parts
-        .filter((p) => p?.thought !== true)
-        .map((p) => (typeof p.text === 'string' ? p.text : ''))
-        .join('')
-        .trim()
-      returnedText = Boolean(firstText)
-    } catch {
-      returnedText = false
-    }
-
-    return {
-      model,
-      region,
-      httpStatus: apiRes.status,
-      latencyMs,
-      returnedText,
-      passed: apiRes.status >= 200 && apiRes.status < 300 && returnedText,
-      category: 'ok',
-      summary: returnedText
-        ? `HTTP ${apiRes.status} · ${latencyMs}ms · 已返回文本`
-        : `HTTP ${apiRes.status} · ${latencyMs}ms · 响应成功但未提取到文本片段`,
-      testedAt: Date.now()
-    }
-  } catch (err) {
-    return {
-      model,
-      region,
-      httpStatus: 0,
-      latencyMs: Date.now() - startedAt,
-      returnedText: false,
-      passed: false,
-      category: 'network',
-      summary: `调用 Vertex 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
-      testedAt: Date.now()
+        category: 'network',
+        summary: `调用 Vertex 失败：${redactSaText(err instanceof Error ? err.message : String(err)).slice(0, 150)}`
+      })
     }
   }
+
+  const totalLatencyMs = Date.now() - startedAt
+  const passedItems = modelResults.filter((m) => m.passed)
+  const failedItems = modelResults.filter((m) => !m.passed)
+
+  if (models.length === 1 && modelResults.length === 1) {
+    const only = modelResults[0]
+    return {
+      model: only.model,
+      region,
+      httpStatus: only.httpStatus,
+      latencyMs: only.latencyMs,
+      returnedText: only.returnedText,
+      passed: only.passed,
+      category: only.category,
+      summary: only.summary,
+      testedAt: Date.now(),
+      modelResults
+    }
+  }
+
+  const allPassed = passedItems.length === modelResults.length && modelResults.length > 0
+  const briefTokens = modelResults.map(
+    (m) => `${shortModelTag(m.model)}:${m.passed ? '200' : m.httpStatus || 'ERR'}`
+  )
+  let aggCategory: VtSaCallErrorCategory = 'ok'
+  if (!allPassed) {
+    if (failedItems.some((f) => f.category === 'permission')) aggCategory = 'permission'
+    else if (failedItems.some((f) => f.category === 'billing')) aggCategory = 'billing'
+    else if (failedItems.some((f) => f.category === 'rate_limit')) aggCategory = 'rate_limit'
+    else if (failedItems.some((f) => f.category === 'region_model')) aggCategory = 'region_model'
+    else if (failedItems.some((f) => f.category === 'network')) aggCategory = 'network'
+    else aggCategory = failedItems[0]?.category ?? 'other'
+  }
+  const repStatus = allPassed
+    ? 200
+    : failedItems[0]?.httpStatus ?? passedItems[0]?.httpStatus ?? 0
+  const avgMs =
+    modelResults.length > 0
+      ? Math.round(modelResults.reduce((acc, m) => acc + m.latencyMs, 0) / modelResults.length)
+      : totalLatencyMs
+
+  let summary = `${passedItems.length}/${modelResults.length} 通过 [${briefTokens.join(' · ')}] · 均耗时 ${avgMs}ms`
+  if (!allPassed && aggCategory === 'rate_limit') {
+    summary +=
+      region === 'global'
+        ? '（429 节点/账号配额限流，非 JSON 或权限错误；可切 eu 节点复测或核查正式付费升级/多项目轮询）'
+        : '（429 节点/项目配额限流，非 JSON 或权限错误）'
+  } else if (!allPassed && aggCategory === 'region_model' && region !== 'global' && region !== 'eu' && region !== 'us') {
+    summary += '（Gemini 4 模型仅在 global / eu / us 多区域节点开放，请切换区域复测）'
+  }
+
+  return {
+    model: primaryModelLabel,
+    region,
+    httpStatus: repStatus,
+    latencyMs: avgMs,
+    returnedText: passedItems.length > 0,
+    passed: allPassed,
+    category: aggCategory,
+    summary,
+    testedAt: Date.now(),
+    modelResults
+  }
+}
+
+/** 兼容入口：单模型测通（内部复用 runMultiModelVertexCallTest，严格对齐 New-API 协议） */
+export async function runSingleVertexCallTest(opts: {
+  filePath: string
+  expectedProjectId: string
+  expectedEmail: string
+  region?: string
+  model?: string
+  fetcher: (input: string, init?: RequestInit) => Promise<Response>
+}): Promise<VtSaCallTestRecord> {
+  const model = opts.model?.trim() || VT_SA_DEFAULT_CALL_MODEL
+  return runMultiModelVertexCallTest({
+    filePath: opts.filePath,
+    expectedProjectId: opts.expectedProjectId,
+    expectedEmail: opts.expectedEmail,
+    region: opts.region,
+    models: [model],
+    fetcher: opts.fetcher
+  })
 }

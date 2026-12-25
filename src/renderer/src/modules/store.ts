@@ -85,6 +85,8 @@ import {
   type VtApiTaskState,
   type VtSaActionResult,
   type VtSaClearRecordsPayload,
+  type VtSaCopyNewApiPayload,
+  type VtSaCopyNewApiResult,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
@@ -233,6 +235,7 @@ interface CloudDockState {
   openVtSaOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
   openVtSaKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
   testVtSaCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+  copyVtSaForNewApi: (payload: VtSaCopyNewApiPayload) => Promise<VtSaCopyNewApiResult>
   removeVtSaRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
   clearVtSaRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
   pruneMissingVtSa: (sessionId?: string) => Promise<VtSaPruneMissingResult>
@@ -923,6 +926,10 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     const res = await window.api.cloudDock.vtSa.testCall(payload)
     if (res.state !== undefined) set({ vtSaState: res.state })
     return res
+  },
+
+  copyVtSaForNewApi: async (payload) => {
+    return window.api.cloudDock.vtSa.copyForNewApi(payload)
   },
 
   removeVtSaRecord: async (payload) => {

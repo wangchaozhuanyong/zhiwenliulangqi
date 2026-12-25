@@ -85,12 +85,23 @@ export interface VtSaPolicyBlockInfo {
 
 export type VtSaCallErrorCategory =
   | 'ok'
+  | 'rate_limit'
   | 'permission'
   | 'region_model'
   | 'billing'
   | 'network'
   | 'file_error'
   | 'other'
+
+export interface VtSaModelTestItem {
+  model: string
+  httpStatus: number
+  latencyMs: number
+  returnedText: boolean
+  passed: boolean
+  category: VtSaCallErrorCategory
+  summary: string
+}
 
 export interface VtSaCallTestRecord {
   model: string
@@ -102,6 +113,8 @@ export interface VtSaCallTestRecord {
   category: VtSaCallErrorCategory
   summary: string
   testedAt: number
+  /** 多模型联合测通逐项明细（默认 4 个 Gemini 4 模型：carbon / argon / neon / hydrogen） */
+  modelResults?: VtSaModelTestItem[]
 }
 
 /** 非敏感服务账号 JSON 交付摘要（绝不含 private_key 明文） */
@@ -195,6 +208,21 @@ export interface VtSaTestCallPayload {
   filePath: string
   region?: string
   model?: string
+  /** 指定多模型批量测通列表；未传且未传单 model 时默认全测 VT_SA_DEFAULT_TEST_MODELS（4 个 Gemini 4 模型） */
+  models?: string[]
+}
+
+export interface VtSaCopyNewApiPayload {
+  sessionId: string
+  /** single_compact = 复制指定单个 JSON 为单行压缩文本；batch_array = 复制本号全部有效 JSON 为 New-API 数组 [{...},{...}] */
+  mode: 'single_compact' | 'batch_array'
+  filePath?: string
+}
+
+export interface VtSaCopyNewApiResult {
+  ok: boolean
+  count?: number
+  error?: string
 }
 
 export interface VtSaStartAutoBatchPayload {
@@ -242,6 +270,7 @@ export const VT_SA_CHANNELS = {
   openOutputDir: 'clouddock:vt-sa:open-output-dir',
   openKeysConsole: 'clouddock:vt-sa:open-keys-console',
   testCall: 'clouddock:vt-sa:test-call',
+  copyForNewApi: 'clouddock:vt-sa:copy-for-new-api',
   removeRecord: 'clouddock:vt-sa:remove-record',
   clearRecords: 'clouddock:vt-sa:clear-records',
   pruneMissing: 'clouddock:vt-sa:prune-missing',
@@ -253,5 +282,13 @@ export const VT_SA_CONSTRAINT_MANAGED = 'iam.managed.disableServiceAccountKeyCre
 export const VT_SA_CONSTRAINT_LEGACY = 'iam.disableServiceAccountKeyCreation'
 export const VT_SA_DEFAULT_ACCOUNT_ID = 'vertex-sa'
 export const VT_SA_DEFAULT_ROLE = 'roles/aiplatform.user'
+export const VT_SA_CONSUMER_ROLE = 'roles/serviceusage.serviceUsageConsumer'
+export const VT_SA_REQUIRED_ROLES = [VT_SA_DEFAULT_ROLE, VT_SA_CONSUMER_ROLE] as const
 export const VT_SA_DEFAULT_CALL_REGION = 'global'
 export const VT_SA_DEFAULT_CALL_MODEL = 'gemini-4-carbon'
+export const VT_SA_DEFAULT_TEST_MODELS = [
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-4-neon',
+  'gemini-4-hydrogen'
+] as const

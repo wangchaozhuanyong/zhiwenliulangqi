@@ -5,11 +5,78 @@
 import { useEffect, useState } from 'react'
 import { App as AntdApp, Input, Modal } from 'antd'
 import {
-  VT_SA_DEFAULT_CALL_MODEL,
   VT_SA_DEFAULT_CALL_REGION,
+  VT_SA_DEFAULT_TEST_MODELS,
+  type VtSaCallTestRecord,
   type VtSaCredentialRecord,
+  type VtSaModelTestItem,
   type VtSaStepId
 } from '../../../../shared/modules'
+
+const QUICK_REGIONS = ['global', 'eu', 'us', 'us-central1'] as const
+
+function shortModelLabel(model: string): string {
+  return model.replace(/^gemini-4-/i, '')
+}
+
+function parseModelsInput(raw: string): string[] {
+  const parts = raw
+    .split(/[\s,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const deduped: string[] = []
+  for (const p of parts) {
+    if (!deduped.includes(p)) deduped.push(p)
+  }
+  return deduped.length > 0 ? deduped : [...VT_SA_DEFAULT_TEST_MODELS]
+}
+
+function renderModelBadges(callTest?: VtSaCallTestRecord): React.JSX.Element | null {
+  if (!callTest) return null
+  if (callTest.modelResults && callTest.modelResults.length > 0) {
+    return (
+      <span
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}
+        title={callTest.summary}
+      >
+        <span style={{ fontSize: 10.5, color: 'var(--cd-text-faint)' }}>{callTest.region}:</span>
+        {callTest.modelResults.map((item) => {
+          const tint = item.passed
+            ? { bg: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+            : item.category === 'rate_limit'
+              ? { bg: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+              : { bg: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+          return (
+            <span
+              key={item.model}
+              className="cd-mini-tag cd-mono"
+              style={{
+                background: tint.bg,
+                color: tint.color,
+                fontSize: 10,
+                padding: '0 5px'
+              }}
+              title={`${item.model}: ${item.summary}`}
+            >
+              {shortModelLabel(item.model)} {item.passed ? '200' : item.httpStatus || 'ERR'}
+            </span>
+          )
+        })}
+      </span>
+    )
+  }
+  return (
+    <span
+      style={{
+        fontSize: 11,
+        color: callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
+      }}
+      title={callTest.summary}
+    >
+      · {callTest.region}/{callTest.model} ({callTest.httpStatus || 'ERR'}, {callTest.latencyMs}ms)
+    </span>
+  )
+}
 import { useSessionsStore } from '../../stores/sessions'
 import { useT } from '../../i18n'
 import { useCloudDockStore } from '../store'
@@ -44,6 +111,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const openVtSaOutputDir = useCloudDockStore((s) => s.openVtSaOutputDir)
   const openVtSaKeysConsole = useCloudDockStore((s) => s.openVtSaKeysConsole)
   const testVtSaCall = useCloudDockStore((s) => s.testVtSaCall)
+  const copyVtSaForNewApi = useCloudDockStore((s) => s.copyVtSaForNewApi)
   const removeVtSaRecord = useCloudDockStore((s) => s.removeVtSaRecord)
   const clearVtSaRecords = useCloudDockStore((s) => s.clearVtSaRecords)
   const pruneMissingVtSa = useCloudDockStore((s) => s.pruneMissingVtSa)
@@ -54,7 +122,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const [busyAction, setBusyAction] = useState(false)
   const [testTarget, setTestTarget] = useState<VtSaCredentialRecord | null>(null)
   const [regionInput, setRegionInput] = useState(VT_SA_DEFAULT_CALL_REGION)
-  const [modelInput, setModelInput] = useState(VT_SA_DEFAULT_CALL_MODEL)
+  const [modelInput, setModelInput] = useState(() => VT_SA_DEFAULT_TEST_MODELS.join(','))
   const [runningTest, setRunningTest] = useState(false)
   const [pruning, setPruning] = useState(false)
   const [confirmClearSessionId, setConfirmClearSessionId] = useState<string | null>(null)
@@ -78,7 +146,12 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const openCallTestModal = (rec: VtSaCredentialRecord): void => {
     setTestTarget(rec)
     setRegionInput(rec.callTest?.region || VT_SA_DEFAULT_CALL_REGION)
-    setModelInput(rec.callTest?.model || VT_SA_DEFAULT_CALL_MODEL)
+    const existingModels = rec.callTest?.modelResults?.map((m) => m.model)
+    setModelInput(
+      existingModels && existingModels.length > 0
+        ? existingModels.join(',')
+        : VT_SA_DEFAULT_TEST_MODELS.join(',')
+    )
     setOverlayModalOpen(true, 'vt-sa')
   }
 
@@ -88,27 +161,46 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
     setOverlayModalOpen(false, 'vt-sa')
   }
 
-  const executeCallTest = async (): Promise<void> => {
+  const executeCallTest = async (overrideModels?: string[], overrideRegion?: string): Promise<void> => {
     if (!testTarget) return
+    const targetRegion = (overrideRegion ?? regionInput).trim() || VT_SA_DEFAULT_CALL_REGION
+    const targetModels = overrideModels ?? parseModelsInput(modelInput)
     setRunningTest(true)
     try {
       const res = await testVtSaCall({
         sessionId: testTarget.sessionId,
         filePath: testTarget.filePath,
-        region: regionInput.trim() || VT_SA_DEFAULT_CALL_REGION,
-        model: modelInput.trim() || VT_SA_DEFAULT_CALL_MODEL
+        region: targetRegion,
+        models: targetModels
       })
       if (!res.ok) {
-        message.warning(res.error || '发起单次调用验证失败')
+        message.warning(res.error || '发起调用验证失败')
       } else if (res.record?.callTest?.passed) {
-        message.success(`单次 Vertex 调用已测通（${res.record.callTest.summary}）`)
+        message.success(`Vertex 测通完成（${res.record.callTest.summary}）`)
         setTestTarget(res.record)
       } else if (res.record?.callTest) {
-        message.warning(`调用未通过 [${res.record.callTest.category}]：${res.record.callTest.summary}`)
+        message.warning(`调用未全通过 [${res.record.callTest.category}]：${res.record.callTest.summary}`)
         setTestTarget(res.record)
       }
     } finally {
       setRunningTest(false)
+    }
+  }
+
+  const handleCopyNewApi = async (
+    sessionId: string,
+    mode: 'single_compact' | 'batch_array',
+    filePath?: string
+  ): Promise<void> => {
+    const res = await copyVtSaForNewApi({ sessionId, mode, filePath })
+    if (res.ok) {
+      message.success(
+        mode === 'batch_array'
+          ? `已复制 ${res.count ?? 0} 份 JSON 的 New-API 批量数组 [{...}]（部署地区建议填 {"default":"global"}）`
+          : '已复制单行压缩 JSON（可直接粘贴到 New-API 单渠道或多 Key 追加，不拆行）'
+      )
+    } else if (res.error) {
+      message.warning(res.error)
     }
   }
 
@@ -187,7 +279,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
         running={runningTest}
         onRegionChange={setRegionInput}
         onModelChange={setModelInput}
-        onRun={() => void executeCallTest()}
+        onRun={(models, region) => void executeCallTest(models, region)}
         onCancel={closeCallTestModal}
       />
     )
@@ -239,6 +331,17 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              {savedRecordsForActive.length > 1 && (
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 21, fontSize: 10.5, padding: '0 7px' }}
+                  title="将本号全部有效 JSON 打包为 New-API 批量/多 Key 数组 [{...},{...}] 复制到剪贴板"
+                  onClick={() => void handleCopyNewApi(activeSession.id, 'batch_array')}
+                >
+                  📋 复制 New-API 批量数组
+                </button>
+              )}
               <button
                 type="button"
                 className="cd-btn"
@@ -342,21 +445,19 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                     <span className="cd-mono" style={{ fontSize: 10.5, color: 'var(--cd-text-faint)' }}>
                       {fmtTime(rec.createdAt)}
                     </span>
-                    {rec.callTest && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          color: rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
-                        }}
-                        title={rec.callTest.summary}
-                      >
-                        · {rec.callTest.region}/{rec.callTest.model} ({rec.callTest.httpStatus || 'ERR'},{' '}
-                        {rec.callTest.latencyMs}ms)
-                      </span>
-                    )}
+                    {renderModelBadges(rec.callTest)}
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="cd-btn cd-btn-soft"
+                      style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                      title="复制单行压缩 JSON 到剪贴板（防 New-API 多 Key 追加按换行拆裂）"
+                      onClick={() => void handleCopyNewApi(rec.sessionId, 'single_compact', rec.filePath)}
+                    >
+                      📋 复制 JSON
+                    </button>
                     <button
                       type="button"
                       className="cd-btn cd-btn-soft"
@@ -372,7 +473,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                       style={{ height: 22, fontSize: 11, padding: '0 8px' }}
                       onClick={() => openCallTestModal(rec)}
                     >
-                      🧪 {t('vtSa.actions.testCall')}
+                      🧪 测 4 模型
                     </button>
                     <button
                       type="button"
@@ -598,8 +699,29 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                 📂 打开 {st.deliveredCredentials.length} 份 JSON 文件夹
               </button>
             )}
+            {st.deliveredCredentials.length > 1 && !isRunning && (
+              <button
+                type="button"
+                className="cd-btn cd-btn-soft"
+                style={{ height: 24, fontSize: 11, padding: '0 9px' }}
+                title="一键复制本号全部 JSON 为 New-API 批量数组 [{...},{...}]"
+                onClick={() => void handleCopyNewApi(st.sessionId, 'batch_array')}
+              >
+                📋 复制 New-API 批量数组
+              </button>
+            )}
             {st.credential && st.mode !== 'auto_batch' && (
               <>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 24, fontSize: 11, padding: '0 9px' }}
+                  onClick={() =>
+                    void handleCopyNewApi(st.sessionId, 'single_compact', st.credential!.filePath)
+                  }
+                >
+                  📋 复制 JSON
+                </button>
                 <button
                   type="button"
                   className="cd-btn cd-btn-primary"
@@ -614,7 +736,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                   style={{ height: 24, fontSize: 11, padding: '0 9px' }}
                   onClick={() => openCallTestModal(st.credential!)}
                 >
-                  🧪 {t('vtSa.actions.testCall')}
+                  🧪 测 4 模型
                 </button>
               </>
             )}
@@ -681,21 +803,31 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                 >
                   <div
                     className="cd-mono"
-                    style={{ fontSize: 11, color: 'var(--cd-text)', wordBreak: 'break-all', minWidth: 0 }}
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--cd-text)',
+                      wordBreak: 'break-all',
+                      minWidth: 0,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      flexWrap: 'wrap'
+                    }}
                   >
-                    #{i + 1} · {rec.projectId} · 📄 {rec.filePath}
-                    {rec.callTest && (
-                      <span
-                        style={{
-                          marginLeft: 8,
-                          color: rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'
-                        }}
-                      >
-                        [{rec.callTest.passed ? `✅ ${rec.callTest.httpStatus} ${rec.callTest.latencyMs}ms` : `⚠ ${rec.callTest.category}`}]
-                      </span>
-                    )}
+                    <span>
+                      #{i + 1} · {rec.projectId} · 📄 {rec.fileName}
+                    </span>
+                    {renderModelBadges(rec.callTest)}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="cd-btn cd-btn-soft"
+                      style={{ height: 21, fontSize: 10.5, padding: '0 7px' }}
+                      onClick={() => void handleCopyNewApi(rec.sessionId, 'single_compact', rec.filePath)}
+                    >
+                      📋 复制
+                    </button>
                     <button
                       type="button"
                       className="cd-btn cd-btn-soft"
@@ -710,7 +842,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                       style={{ height: 21, fontSize: 10.5, padding: '0 7px' }}
                       onClick={() => openCallTestModal(rec)}
                     >
-                      🧪 测通
+                      🧪 测 4 模型
                     </button>
                   </div>
                 </div>
@@ -738,7 +870,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
         running={runningTest}
         onRegionChange={setRegionInput}
         onModelChange={setModelInput}
-        onRun={() => void executeCallTest()}
+        onRun={(models, region) => void executeCallTest(models, region)}
         onCancel={closeCallTestModal}
       />
     </>
@@ -752,27 +884,32 @@ function CallTestModal(props: {
   running: boolean
   onRegionChange: (v: string) => void
   onModelChange: (v: string) => void
-  onRun: () => void
+  onRun: (overrideModels?: string[], overrideRegion?: string) => void
   onCancel: () => void
 }): React.JSX.Element {
   const rec = props.target
+  const parsedModels = parseModelsInput(props.model)
+  const modelResults: VtSaModelTestItem[] = rec?.callTest?.modelResults ?? []
   return (
     <Modal
       open={rec !== null}
-      title={rec ? `Vertex 单次调用验证 · ${rec.projectId}` : 'Vertex 单次调用验证'}
-      okText={props.running ? '正在调用 Vertex…' : '使用此 JSON 发起单次调用'}
+      title={rec ? `Vertex 4 模型测通（New-API 同款协议）· ${rec.projectId}` : 'Vertex 模型测通'}
+      okText={
+        props.running
+          ? '正在逐一调用 Vertex…'
+          : `🚀 测通所选 ${parsedModels.length} 个模型`
+      }
       cancelText="关闭"
       confirmLoading={props.running}
-      onOk={props.onRun}
+      onOk={() => props.onRun()}
       onCancel={props.onCancel}
-      width={500}
+      width={560}
     >
       {rec && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
           <div style={{ fontSize: 12, color: 'var(--cd-text-sec)', lineHeight: 1.55 }}>
-            主进程将短暂读取已验证的本地服务账号 JSON，通过当前账号隔离网络向目标项目发起 1 次最小 Token 的
-            <span className="cd-mono"> generateContent </span>
-            调用；私钥不会进入页面或日志。
+            主进程按开源 New-API 完全同款协议（OAuth2 JWT +{' '}
+            <span className="cd-mono">x-goog-user-project</span>）经本账号隔离网络逐一实测所选模型；私钥永不离开本地。
           </div>
 
           <div
@@ -791,28 +928,75 @@ function CallTestModal(props: {
           >
             <div>文件：{rec.filePath}</div>
             <div>服务账号：{rec.serviceAccountEmail}</div>
-            <div>类型：type: service_account</div>
+            <div>New-API 部署地区建议：{`{"default": "${props.region.trim() || 'global'}"}`}</div>
           </div>
 
-          <div style={{ display: 'flex', gap: 10 }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: 'var(--cd-text-muted)' }}>
-                区域（Region，如 global / us-central1）
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div>
+              <div
+                style={{
+                  fontSize: 12,
+                  marginBottom: 4,
+                  color: 'var(--cd-text-muted)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6
+                }}
+              >
+                <span>区域（Region）</span>
+                <span style={{ display: 'inline-flex', gap: 4 }}>
+                  {QUICK_REGIONS.map((r) => {
+                    const active = props.region.trim().toLowerCase() === r
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        className={`cd-btn ${active ? 'cd-btn-primary' : ''}`}
+                        style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                        disabled={props.running}
+                        onClick={() => props.onRegionChange(r)}
+                      >
+                        {r === 'eu' ? 'eu (欧洲多区)' : r === 'us' ? 'us (美国多区)' : r}
+                      </button>
+                    )
+                  })}
+                </span>
               </div>
               <Input
                 value={props.region}
                 onChange={(e) => props.onRegionChange(e.target.value)}
-                placeholder="global"
+                placeholder="global（Gemini 4 需 global / eu / us）"
               />
             </div>
-            <div style={{ flex: 1.3 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: 'var(--cd-text-muted)' }}>
-                模型（Model ID）
+
+            <div>
+              <div
+                style={{
+                  fontSize: 12,
+                  marginBottom: 4,
+                  color: 'var(--cd-text-muted)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6
+                }}
+              >
+                <span>模型列表（逗号分隔，默认全测 4 个 Gemini 4 模型）</span>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-soft"
+                  style={{ height: 20, fontSize: 10.5, padding: '0 7px' }}
+                  disabled={props.running}
+                  onClick={() => props.onModelChange(VT_SA_DEFAULT_TEST_MODELS.join(','))}
+                >
+                  重置全部 4 模型
+                </button>
               </div>
               <Input
                 value={props.model}
                 onChange={(e) => props.onModelChange(e.target.value)}
-                placeholder="gemini-4-carbon"
+                placeholder={VT_SA_DEFAULT_TEST_MODELS.join(',')}
               />
             </div>
           </div>
@@ -823,23 +1007,97 @@ function CallTestModal(props: {
                 padding: '9px 11px',
                 borderRadius: 8,
                 fontSize: 12,
-                border: `1px solid ${rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)'}`,
-                background: rec.callTest.passed ? 'var(--cd-green-soft)' : 'var(--cd-amber-soft)',
+                border: `1px solid ${
+                  rec.callTest.passed
+                    ? 'var(--cd-green)'
+                    : rec.callTest.category === 'rate_limit'
+                      ? 'var(--cd-amber)'
+                      : 'var(--cd-red)'
+                }`,
+                background: rec.callTest.passed
+                  ? 'var(--cd-green-soft)'
+                  : rec.callTest.category === 'rate_limit'
+                    ? 'var(--cd-amber-soft)'
+                    : 'var(--cd-red-soft)',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 4
+                gap: 6
               }}
             >
-              <strong style={{ color: rec.callTest.passed ? 'var(--cd-green)' : 'var(--cd-amber)' }}>
+              <strong
+                style={{
+                  color: rec.callTest.passed
+                    ? 'var(--cd-green)'
+                    : rec.callTest.category === 'rate_limit'
+                      ? 'var(--cd-amber)'
+                      : 'var(--cd-red)'
+                }}
+              >
                 {rec.callTest.passed
-                  ? '✅ 调用已测通'
-                  : `⚠ 调用未通过（分类：${rec.callTest.category}）`}
+                  ? `✅ 全部通过（${rec.callTest.region}）`
+                  : rec.callTest.category === 'rate_limit'
+                    ? `⚠ 遇到 Google 429 限流（${rec.callTest.region} · 非 JSON 或权限错）`
+                    : `❌ 未全通过（分类：${rec.callTest.category} · ${rec.callTest.region}）`}
               </strong>
-              <div className="cd-mono" style={{ fontSize: 11.5 }}>
-                HTTP: {rec.callTest.httpStatus || '网络异常'} · 耗时: {rec.callTest.latencyMs}ms ·
-                返回文本: {rec.callTest.returnedText ? '是' : '否'}
-              </div>
               <div style={{ fontSize: 11.5, wordBreak: 'break-word' }}>{rec.callTest.summary}</div>
+
+              {modelResults.length > 0 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    marginTop: 2
+                  }}
+                >
+                  {modelResults.map((item) => (
+                    <div
+                      key={item.model}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(0,0,0,0.16)',
+                        fontSize: 11.5
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <span
+                          className="cd-mini-tag cd-mono"
+                          style={
+                            item.passed
+                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+                              : item.category === 'rate_limit'
+                                ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+                                : { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                          }
+                        >
+                          {item.passed ? '✅ 200' : `HTTP ${item.httpStatus || 'ERR'}`}
+                        </span>
+                        <span className="cd-mono" style={{ fontWeight: 600 }}>
+                          {item.model}
+                        </span>
+                        <span className="cd-mono" style={{ fontSize: 10.5, opacity: 0.72 }}>
+                          {item.latencyMs}ms
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="cd-btn"
+                        style={{ height: 20, fontSize: 10.5, padding: '0 6px', flexShrink: 0 }}
+                        disabled={props.running}
+                        title={item.summary}
+                        onClick={() => props.onRun([item.model])}
+                      >
+                        单测
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

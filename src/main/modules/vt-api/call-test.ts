@@ -53,6 +53,42 @@ export function hasVertexPredictRole(roles: readonly string[]): boolean {
   return false
 }
 
+/**
+ * 核对从 Google Cloud IAM 页面读取到的角色列表是否明确包含 serviceusage.services.use 权限
+ * （New-API 发送 x-goog-user-project 头及主流中转平台验权必需）：
+ * - roles/serviceusage.serviceUsageConsumer（Service Usage Consumer / Service Usage 使用者）
+ * - roles/serviceusage.serviceUsageAdmin（Service Usage Admin / 管理员）
+ * - roles/owner / roles/editor
+ */
+export function hasServiceUsageConsumerRole(roles: readonly string[]): boolean {
+  for (const raw of roles) {
+    const clean = (raw || '').replace(/\s+/g, ' ').trim()
+    if (!clean) continue
+
+    if (
+      /\broles\/(?:serviceusage\.serviceUsage(?:Consumer|Admin)|owner|editor)\b/i.test(clean)
+    ) {
+      return true
+    }
+
+    const excludedVariant =
+      /\b(?:viewer|api\s*keys|quota|service\s*agent)\b|查看者|檢視者|服务代理|服務代理/i.test(clean)
+    if (
+      !excludedVariant &&
+      /(?:^|[\s,(（])(?:service\s*usage|服务使用情况|服務使用狀況)\s*(?:consumer|使用者|用户|用戶|消費者|admin(?:istrator)?|管理员|管理員)(?:$|[\s,)）])/i.test(
+        clean
+      )
+    ) {
+      return true
+    }
+
+    if (/^(?:owner|editor|所有者|擁有者|编辑者|編輯者)(?:\s*\(.*\))?$/i.test(clean)) {
+      return true
+    }
+  }
+  return false
+}
+
 /** 将 Vertex API Key 单测错误细分为明确类别，优先识别 403 aiplatform.endpoints.predict */
 export function classifyVertexApiKeyError(
   httpStatus: number,

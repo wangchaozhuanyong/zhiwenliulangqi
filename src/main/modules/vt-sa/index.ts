@@ -6,21 +6,24 @@
 // 4. 先经原生文件选择器确认无覆盖冲突的绝对路径并挂载单次 will-download 监听，再点击一次创建；
 // 5. 下载完成后在主进程校验 JSON 五要素并原子 0600 非覆盖提交；私钥正文永不离开本地文件与主进程栈。
 
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, session, shell } from 'electron'
 import { randomBytes } from 'node:crypto'
-import { access, constants } from 'node:fs/promises'
+import { access, constants, readFile } from 'node:fs/promises'
 import { dirname, normalize } from 'node:path'
 import {
   VT_SA_CHANNELS,
   VT_SA_CONSTRAINT_LEGACY,
   VT_SA_CONSTRAINT_MANAGED,
+  VT_SA_CONSUMER_ROLE,
   VT_SA_DEFAULT_ACCOUNT_ID,
-  VT_SA_DEFAULT_CALL_MODEL,
   VT_SA_DEFAULT_CALL_REGION,
   VT_SA_DEFAULT_ROLE,
+  VT_SA_DEFAULT_TEST_MODELS,
   type VtApiPauseReason,
   type VtSaActionResult,
   type VtSaClearRecordsPayload,
+  type VtSaCopyNewApiPayload,
+  type VtSaCopyNewApiResult,
   type VtSaCredentialRecord,
   type VtSaOpenConsolePayload,
   type VtSaOpenOutputDirPayload,
@@ -77,7 +80,7 @@ import {
   prepareAutoTargetPath,
   redactSaText,
   resolveExportEmailLabel,
-  runSingleVertexCallTest,
+  runMultiModelVertexCallTest,
   safeCleanupTempFile,
   sanitizeVtSaRecord,
   validateDownloadedSaJson,
@@ -218,6 +221,16 @@ export function createVtSaModule(deps: {
     if (changed) broadcastRecords()
   }
 
+  function cloneCallTest(
+    ct: VtSaCredentialRecord['callTest']
+  ): VtSaCredentialRecord['callTest'] {
+    if (!ct) return undefined
+    return {
+      ...ct,
+      ...(ct.modelResults ? { modelResults: ct.modelResults.map((m) => ({ ...m })) } : {})
+    }
+  }
+
   function cloneState(s: VtSaTaskState | null): VtSaTaskState | null {
     if (!s) return null
     return {
@@ -225,11 +238,14 @@ export function createVtSaModule(deps: {
       plannedProjectIds: [...s.plannedProjectIds],
       deliveredCredentials: s.deliveredCredentials.map((c) => ({
         ...c,
-        ...(c.callTest ? { callTest: { ...c.callTest } } : {})
+        ...(c.callTest ? { callTest: cloneCallTest(c.callTest) } : {})
       })),
       policyBlock: s.policyBlock ? { ...s.policyBlock } : null,
       credential: s.credential
-        ? { ...s.credential, ...(s.credential.callTest ? { callTest: { ...s.credential.callTest } } : {}) }
+        ? {
+            ...s.credential,
+            ...(s.credential.callTest ? { callTest: cloneCallTest(s.credential.callTest) } : {})
+          }
         : null,
       timeline: s.timeline.map((item) => ({ ...item }))
     }
@@ -724,9 +740,20 @@ export function createVtSaModule(deps: {
           billingLinked: p.billingLinked
         })
       }
+      const sortBatchProjects = (
+        list: Array<{ projectId: string; name: string; billingLinked: boolean }>
+      ): void => {
+        list.sort((a, b) => {
+          const billingDiff = Number(b.billingLinked) - Number(a.billingLinked)
+          if (billingDiff !== 0) return billingDiff
+          // 优先排独立 GCP 项目，将 AI Studio 自动生成的 gen-lang-client-* 排在后面
+          const aIsGenLang = a.projectId.startsWith('gen-lang-client-') ? 1 : 0
+          const bIsGenLang = b.projectId.startsWith('gen-lang-client-') ? 1 : 0
+          return aIsGenLang - bIsGenLang
+        })
+      }
       if (activeFromBilling.length >= targetCount) {
-        // 优先排已绑定结算的项目
-        activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
+        sortBatchProjects(activeFromBilling)
         return {
           ok: true,
           projects: activeFromBilling,
@@ -739,7 +766,7 @@ export function createVtSaModule(deps: {
       const navRm = await guard.navigateLockedTab(VT_OFFICIAL_URLS.resourceManager(), signal)
       if (!navRm.ok) {
         if (activeFromBilling.length > 0) {
-          activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
+          sortBatchProjects(activeFromBilling)
           return {
             ok: true,
             projects: activeFromBilling,
@@ -755,7 +782,7 @@ export function createVtSaModule(deps: {
       const readyRm = guard.assertReadyForAction({ requireOfficialConsole: true })
       if (!readyRm.ok) {
         if (activeFromBilling.length > 0) {
-          activeFromBilling.sort((a, b) => Number(b.billingLinked) - Number(a.billingLinked))
+          sortBatchProjects(activeFromBilling)
           return {
             ok: true,
             projects: activeFromBilling,
@@ -819,9 +846,8 @@ export function createVtSaModule(deps: {
           })
         }
       }
-      const mergedList = [...mergedMap.values()].sort(
-        (a, b) => Number(b.billingLinked) - Number(a.billingLinked)
-      )
+      const mergedList = [...mergedMap.values()]
+      sortBatchProjects(mergedList)
       return {
         ok: true,
         projects: mergedList,
@@ -875,7 +901,7 @@ export function createVtSaModule(deps: {
     while (planned.length < targetCount) {
       if (signal.aborted || !currentTask) return false
       const nextNum = planned.length + 1
-      const displayName = `Vertex Pool ${nextNum}`
+      const displayName = `vertex-pool-${nextNum}`
       updateTask({
         status: 'creating_project',
         currentIndex: nextNum,
@@ -1010,13 +1036,14 @@ export function createVtSaModule(deps: {
     let triedAutoLinkBilling = false
     let apiSnap = null as Awaited<ReturnType<typeof inspectVertexApiLibrary>> | null
 
-    // 全自动模式下，新建项目往往未自动关联结算账号（而 Google 允许先启 API 直到真正调用时才报 403 billing）；
-    // 因此对未确认结算的项目，先主动走一遍 /billing/linkedaccount 自动关联结算账号。
-    if (isAuto && !confirmedBillingProjects.has(projectId)) {
+    // 单项目与全自动模式均先核验结算账号绑定（避免在未关联结算的项目上生成出在中转 403/429 的废 JSON）
+    if (!confirmedBillingProjects.has(projectId)) {
       triedAutoLinkBilling = true
       updateTask({
         status: 'linking_billing',
-        statusMessage: `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在核验并关联项目 ${projectId} 的结算账号…`
+        statusMessage: isAuto
+          ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在核验并关联项目 ${projectId} 的结算账号…`
+          : `正在核验并关联项目 ${projectId} 的结算账号…`
       })
       const navLink = await guard.navigateLockedTab(
         VT_SA_OFFICIAL_URLS.billingLinkedAccount(projectId),
@@ -1067,7 +1094,9 @@ export function createVtSaModule(deps: {
       if (signal.aborted) return false
       updateTask({
         status: 'checking_readiness',
-        statusMessage: `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在检查项目 ${projectId} 结算与 Vertex AI API…`
+        statusMessage: isAuto
+          ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在检查项目 ${projectId} 结算与 Vertex AI API…`
+          : t('vtSa.status.checking_readiness')
       })
     }
 
@@ -1252,13 +1281,13 @@ export function createVtSaModule(deps: {
     return true
   }
 
-  /** 全自动模式专用：检查并在缺失时于 /iam-admin/iam 为服务账号补授 roles/aiplatform.user */
-  async function ensureServiceAccountVertexRoleInAutoBatch(
+  /** 统一双角色 IAM 核验与补授：确保同时具备 roles/aiplatform.user（Agent Platform User）与 roles/serviceusage.serviceUsageConsumer（Service Usage Consumer） */
+  async function ensureServiceAccountVertexRole(
     projectId: string,
     saEmail: string,
     signal: AbortSignal
   ): Promise<boolean> {
-    if (!currentTask || currentTask.mode !== 'auto_batch') return true
+    if (!currentTask) return false
     const iamUrl = VT_OFFICIAL_URLS.projectIam(projectId)
     const nav = await guard.navigateLockedTab(iamUrl, signal)
     if (!nav.ok) {
@@ -1288,21 +1317,30 @@ export function createVtSaModule(deps: {
         pauseTask('login_required')
         return false
       }
-      if (iamSnap.hasPredictRole || iamSnap.accessDenied) break
+      if ((iamSnap.hasPredictRole && iamSnap.hasServiceUsageConsumerRole) || iamSnap.accessDenied) break
       if (!iamSnap.loading && (iamSnap.principalFound || iamSnap.canGrantRole)) break
       if (attempt < 6) await abortableSleep(1200, signal)
     }
 
     if (signal.aborted || !currentTask || !iamSnap) return false
-    if (iamSnap.hasPredictRole) {
-      pushTimeline('precheck_sa', 'ok', `已核验 ${saEmail} 已具备 Vertex AI 调用角色`)
+    const missingRoles: string[] = []
+    if (!iamSnap.hasPredictRole) missingRoles.push(VT_SA_DEFAULT_ROLE)
+    if (!iamSnap.hasServiceUsageConsumerRole) missingRoles.push(VT_SA_CONSUMER_ROLE)
+
+    if (missingRoles.length === 0) {
+      pushTimeline(
+        'precheck_sa',
+        'ok',
+        `已核验 ${saEmail} 同时具备双角色（Agent Platform User + Service Usage Consumer）`
+      )
       return true
     }
 
+    const missingLabel = missingRoles.join(' + ')
     if (iamSnap.accessDenied || !iamSnap.canGrantRole) {
       pauseTask(
         'iam_insufficient',
-        `服务账号 ${saEmail} 缺少 ${VT_SA_DEFAULT_ROLE} 且当前身份无项目 IAM 授权权限`
+        `服务账号 ${saEmail} 缺少 ${missingLabel} 且当前身份无项目 IAM 授权权限`
       )
       return false
     }
@@ -1316,7 +1354,12 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    const granted = await grantProjectIamRoleOnce(readyGrant.wc, saEmail, VT_SA_DEFAULT_ROLE)
+    const granted = await grantProjectIamRoleOnce(
+      readyGrant.wc,
+      saEmail,
+      missingRoles[0],
+      missingRoles.slice(1)
+    )
     if (!granted.ok) {
       pauseTask(
         granted.reason === 'permission_denied'
@@ -1324,7 +1367,7 @@ export function createVtSaModule(deps: {
           : granted.reason === 'ambiguous'
             ? 'ambiguous_control'
             : 'dom_changed',
-        granted.detail || `自动为 ${saEmail} 授予 ${VT_SA_DEFAULT_ROLE} 失败`
+        granted.detail || `自动为 ${saEmail} 授予 ${missingLabel} 失败`
       )
       return false
     }
@@ -1337,13 +1380,13 @@ export function createVtSaModule(deps: {
     })
     if (readyRecheck.ok) {
       const recheck = await inspectProjectIamPage(readyRecheck.wc, saEmail)
-      if (recheck.hasPredictRole) {
-        pushTimeline('precheck_sa', 'ok', `已自动为 ${saEmail} 补授 ${VT_SA_DEFAULT_ROLE} 并回读确认`)
+      if (recheck.hasPredictRole && recheck.hasServiceUsageConsumerRole) {
+        pushTimeline('precheck_sa', 'ok', `已自动为 ${saEmail} 补授 ${missingLabel} 并回读确认双角色齐备`)
         return true
       }
     }
 
-    pushTimeline('precheck_sa', 'ok', `已提交为 ${saEmail} 授予 ${VT_SA_DEFAULT_ROLE}`)
+    pushTimeline('precheck_sa', 'ok', `已提交为 ${saEmail} 授予 ${missingLabel}`)
     return true
   }
 
@@ -1503,14 +1546,9 @@ export function createVtSaModule(deps: {
         serviceAccountEmail: matched.email,
         serviceAccountName: matched.displayName
       })
-      if (currentTask.mode === 'auto_batch') {
-        const roleReady = await ensureServiceAccountVertexRoleInAutoBatch(
-          projectId,
-          matched.email,
-          signal
-        )
-        if (!roleReady) return false
-      }
+      // 单项目与全自动模式统一强制核验 IAM 角色，杜绝选到已有未授权服务账号（如 vertex-express）导出 403 废 JSON
+      const roleReady = await ensureServiceAccountVertexRole(projectId, matched.email, signal)
+      if (!roleReady) return false
       return true
     }
 
@@ -1574,7 +1612,11 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    pushTimeline('precheck_sa', 'info', `已提交创建服务账号 ${targetEmail}，等待授予 ${VT_SA_DEFAULT_ROLE}`)
+    pushTimeline(
+      'precheck_sa',
+      'info',
+      `已提交创建服务账号 ${targetEmail}，等待授予双角色（${VT_SA_DEFAULT_ROLE} + ${VT_SA_CONSUMER_ROLE}）`
+    )
     await abortableSleep(2600, signal)
     if (signal.aborted) return false
 
@@ -1588,23 +1630,13 @@ export function createVtSaModule(deps: {
     }
 
     const step2 = await grantVertexRoleAndFinishSaCreate(readyRole.wc)
-    let needsIamFallbackGrant = false
     if (!step2.ok) {
-      if (currentTask.mode === 'auto_batch') {
-        // 第 1 步「创建并继续」已提交建号；全自动模式下转去 /iam-admin/iam 统一核验并补授 roles/aiplatform.user
-        needsIamFallbackGrant = true
-        pushTimeline(
-          'precheck_sa',
-          'warn',
-          `建号向导第二步未能直接选定角色（${step2.detail || '控件变化'}），将自动跳转 IAM 页为 ${targetEmail} 补授 ${VT_SA_DEFAULT_ROLE}`
-        )
-      } else {
-        pauseTask(
-          step2.reason === 'ambiguous' ? 'ambiguous_control' : 'dom_changed',
-          `${step2.detail || '自动授予角色失败'}；请在右侧确认已授予 ${VT_SA_DEFAULT_ROLE} 并点击「完成」，然后点「继续」`
-        )
-        return false
-      }
+      // 第 1 步「创建并继续」已提交建号；直接转去 /iam-admin/iam 统一核验并补授双角色
+      pushTimeline(
+        'precheck_sa',
+        'warn',
+        `建号向导第二步未能直接选定全部角色（${step2.detail || '控件变化'}），将自动跳转 IAM 页为 ${targetEmail} 补授双角色`
+      )
     }
 
     // 回读列表确认新服务账号已生效
@@ -1639,18 +1671,17 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    if (needsIamFallbackGrant) {
-      const roleReady = await ensureServiceAccountVertexRoleInAutoBatch(
-        projectId,
-        createdHit.email,
-        signal
-      )
-      if (!roleReady) return false
-    }
+    // 无论向导第 2 步是否看似成功，统一去 /iam-admin/iam 回读确认 roles/aiplatform.user 已真实绑定（缺失即自动补授）
+    const roleReady = await ensureServiceAccountVertexRole(projectId, createdHit.email, signal)
+    if (!roleReady) return false
 
     pendingCreateSaChoice = null
     newlyCreatedSaEmails.add(createdHit.email)
-    pushTimeline('precheck_sa', 'ok', `服务账号已创建并绑定 ${VT_SA_DEFAULT_ROLE}：${createdHit.email}`)
+    pushTimeline(
+      'precheck_sa',
+      'ok',
+      `服务账号已创建并绑定双角色（${VT_SA_DEFAULT_ROLE} + ${VT_SA_CONSUMER_ROLE}）：${createdHit.email}`
+    )
     updateTask({
       serviceAccountEmail: createdHit.email,
       serviceAccountName: createdHit.displayName
@@ -2093,8 +2124,8 @@ export function createVtSaModule(deps: {
       `[${currentTask.currentIndex}/${currentTask.targetCount}] 已通过 JSON 校验并安全写入（0600）：${record.fileName}（keyId: ${record.keyId?.slice(0, 12) ?? '-'}…）`
     )
     const nextDelivered = [...currentTask.deliveredCredentials, record]
-    if (currentTask.mode === 'auto_batch') {
-      // 全自动批处理模式：累加本批已交付记录，保留任务锁供后续项目继续运行
+    if (currentTask.mode === 'auto_batch' || autoBatchTestCallsEnabled) {
+      // 保留交付记录供后续批处理或 4 模型自动测通收口
       updateTask({
         deliveredCredentials: nextDelivered,
         credential: record,
@@ -2102,7 +2133,10 @@ export function createVtSaModule(deps: {
         pauseReason: null,
         canResume: false,
         canRecheckReadback: false,
-        statusMessage: `已完成 ${nextDelivered.length}/${currentTask.targetCount} 份 JSON：${record.fileName}`
+        statusMessage:
+          currentTask.mode === 'auto_batch'
+            ? `已完成 ${nextDelivered.length}/${currentTask.targetCount} 份 JSON：${record.fileName}`
+            : `已导出至 Vertex-JSON/${exportEmailLabel}/${record.fileName}，准备自动测通 4 个 Gemini 4 模型…`
       })
       return true
     }
@@ -2122,8 +2156,8 @@ export function createVtSaModule(deps: {
     return true
   }
 
-  /** 全自动批处理最终步：全部 JSON 下载完成后自动各跑 1 次 Vertex generateContent 测通 */
-  async function runAutoBatchCallTests(signal: AbortSignal): Promise<void> {
+  /** 交付后最终步（单项目与批量通用）：按 New-API 协议逐一实测全部 4 个 Gemini 4 模型（carbon / argon / neon / hydrogen） */
+  async function runDeliveredCallTests(signal: AbortSignal): Promise<void> {
     if (!currentTask) return
     const list = [...currentTask.deliveredCredentials]
     if (list.length === 0) return
@@ -2131,7 +2165,7 @@ export function createVtSaModule(deps: {
     updateTask({
       status: 'testing_calls',
       currentStep: 'verify_call',
-      statusMessage: `已全部生成 ${list.length} 份 JSON，正在自动逐一发起单次 Vertex 测通…`
+      statusMessage: `已交付 ${list.length} 份 JSON，正在按 New-API 协议实测 4 个 Gemini 4 模型（carbon / argon / neon / hydrogen）…`
     })
 
     await deps.proxyBridge.applyForSession(currentTask.sessionId).catch(() => undefined)
@@ -2144,36 +2178,41 @@ export function createVtSaModule(deps: {
     for (let i = 0; i < list.length; i += 1) {
       if (signal.aborted || !currentTask) return
       const rec = list[i]
-      updateTask({
-        statusMessage: `正在自动测通第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${VT_SA_DEFAULT_CALL_REGION}/${VT_SA_DEFAULT_CALL_MODEL}）…`
-      })
+      const onProgress = (mIdx: number, mTotal: number, modelName: string): void => {
+        if (!currentTask || signal.aborted) return
+        updateTask({
+          statusMessage: `正在测通第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${VT_SA_DEFAULT_CALL_REGION} · [${mIdx + 1}/${mTotal}] ${modelName}）…`
+        })
+      }
 
-      let callResult = await runSingleVertexCallTest({
+      let callResult = await runMultiModelVertexCallTest({
         filePath: rec.filePath,
         expectedProjectId: rec.projectId,
         expectedEmail: rec.serviceAccountEmail,
         region: VT_SA_DEFAULT_CALL_REGION,
-        model: VT_SA_DEFAULT_CALL_MODEL,
-        fetcher
+        models: VT_SA_DEFAULT_TEST_MODELS,
+        fetcher,
+        onProgress
       })
 
-      // 新建服务账号刚授予 roles/aiplatform.user 时 Google IAM 同步可能有 10~20s 延迟，仅对只读测通自动重测 1 次
+      // 新建服务账号刚授予 roles/aiplatform.user 时 Google IAM 同步可能有 10~20s 延迟，仅对 403 权限拒绝自动复测 1 次
       if (
         !callResult.passed &&
         callResult.category === 'permission' &&
         newlyCreatedSaEmails.has(rec.serviceAccountEmail) &&
         !signal.aborted
       ) {
-        pushTimeline('verify_call', 'info', `${rec.projectId} 刚建服务账号等待 IAM 生效（12 秒后复测一次）`)
+        pushTimeline('verify_call', 'info', `${rec.projectId} 刚建服务账号等待 IAM 生效（12 秒后复测 4 模型一次）`)
         await abortableSleep(12_000, signal)
         if (!signal.aborted) {
-          callResult = await runSingleVertexCallTest({
+          callResult = await runMultiModelVertexCallTest({
             filePath: rec.filePath,
             expectedProjectId: rec.projectId,
             expectedEmail: rec.serviceAccountEmail,
             region: VT_SA_DEFAULT_CALL_REGION,
-            model: VT_SA_DEFAULT_CALL_MODEL,
-            fetcher
+            models: VT_SA_DEFAULT_TEST_MODELS,
+            fetcher,
+            onProgress
           })
         }
       }
@@ -2188,20 +2227,24 @@ export function createVtSaModule(deps: {
       pushTimeline(
         'verify_call',
         callResult.passed ? 'ok' : 'warn',
-        `[${i + 1}/${list.length}] ${rec.projectId}：${callResult.summary}`
+        `[${i + 1}/${list.length}] ${rec.projectId}（${callResult.region}）：${callResult.summary}`
       )
     }
 
     if (!currentTask) return
     const allPassed = passedCount === updatedList.length
+    const rateLimitedCount = updatedList.filter((r) => r.callTest?.category === 'rate_limit').length
+    const statusMessage = allPassed
+      ? `全部完成！${updatedList.length}/${updatedList.length} 份 JSON 的 4 个 Gemini 4 模型均已测通（已存入 ${currentTask.outputDir ?? '桌面'}）`
+      : rateLimitedCount > 0
+        ? `已生成 ${updatedList.length} 份 JSON（${passedCount} 份 4 模型全通，${rateLimitedCount} 份在 global 遇到 429 限流；可点「🧪 测通」切换 eu 节点或稍后复测）`
+        : `已生成 ${updatedList.length} 份 JSON（${passedCount}/${updatedList.length} 份 4 模型全通，其余可点「🧪 测通」查看逐模型结果）`
     updateTask({
       status: allPassed ? 'verified_call' : 'downloaded',
       currentStep: 'verify_call',
       deliveredCredentials: updatedList,
       credential: updatedList[updatedList.length - 1] ?? currentTask.credential,
-      statusMessage: allPassed
-        ? `全部完成！已全自动生成并测通 ${updatedList.length}/${updatedList.length} 份 Vertex JSON（已存入 ${currentTask.outputDir ?? '桌面'}）`
-        : `已全自动生成 ${updatedList.length} 份 Vertex JSON（其中 ${passedCount} 份已测通，其余可点「单次测通」按地区/模型复测）`,
+      statusMessage,
       finishedAt: Date.now()
     })
   }
@@ -2247,7 +2290,12 @@ export function createVtSaModule(deps: {
 
     try {
       if (currentTask.mode === 'single') {
-        await runSingleProjectPipeline(signal)
+        const okSingle = await runSingleProjectPipeline(signal)
+        if (!okSingle || signal.aborted || !currentTask) return
+        guard.release()
+        if (autoBatchTestCallsEnabled) {
+          await runDeliveredCallTests(signal)
+        }
         return
       }
 
@@ -2302,7 +2350,7 @@ export function createVtSaModule(deps: {
       guard.release()
 
       if (autoBatchTestCallsEnabled) {
-        await runAutoBatchCallTests(signal)
+        await runDeliveredCallTests(signal)
       } else {
         updateTask({
           status: 'downloaded',
@@ -2498,7 +2546,7 @@ export function createVtSaModule(deps: {
       sessionId,
       mode: 'single',
       targetCount: 1,
-      autoTestCall: false
+      autoTestCall: true
     })
   }
 
@@ -2702,12 +2750,19 @@ export function createVtSaModule(deps: {
     const fetcher = (url: string, init?: RequestInit): Promise<Response> =>
       ses.fetch(url, init)
 
-    const callResult = await runSingleVertexCallTest({
+    const requestedModels =
+      Array.isArray(payload.models) && payload.models.length > 0
+        ? payload.models.map((m) => String(m || '').trim()).filter(Boolean)
+        : payload.model && payload.model.trim()
+          ? [payload.model.trim()]
+          : [...VT_SA_DEFAULT_TEST_MODELS]
+
+    const callResult = await runMultiModelVertexCallTest({
       filePath: targetRec.filePath,
       expectedProjectId: targetRec.projectId,
       expectedEmail: targetRec.serviceAccountEmail,
       region: payload.region || VT_SA_DEFAULT_CALL_REGION,
-      model: payload.model || VT_SA_DEFAULT_CALL_MODEL,
+      models: requestedModels,
       fetcher
     })
 
@@ -2717,20 +2772,32 @@ export function createVtSaModule(deps: {
       callTest: callResult
     })
 
-    if (currentTask?.credential?.filePath === updatedRec.filePath) {
-      pushTimeline(
-        'verify_call',
-        callResult.passed ? 'ok' : 'warn',
-        `单次调用（${callResult.region}/${callResult.model}）：${callResult.summary}`
-      )
-      updateTask({
-        status: callResult.passed ? 'verified_call' : currentTask.status,
-        currentStep: 'verify_call',
-        credential: updatedRec,
-        statusMessage: callResult.passed
-          ? `已测通（${callResult.region} · ${callResult.model}）：${callResult.summary}`
-          : `调用验证未通过（分类：${callResult.category}）：${callResult.summary}`
-      })
+    if (currentTask) {
+      const idx = currentTask.deliveredCredentials.findIndex((c) => c.filePath === updatedRec.filePath)
+      const isActiveCred = currentTask.credential?.filePath === updatedRec.filePath
+      if (idx >= 0 || isActiveCred) {
+        const nextDelivered =
+          idx >= 0
+            ? currentTask.deliveredCredentials.map((c, i) => (i === idx ? updatedRec : c))
+            : currentTask.deliveredCredentials
+        pushTimeline(
+          'verify_call',
+          callResult.passed ? 'ok' : 'warn',
+          `测通（${callResult.region}/${callResult.model}）：${callResult.summary}`
+        )
+        updateTask({
+          status:
+            isActiveCred && callResult.passed
+              ? 'verified_call'
+              : currentTask.status,
+          currentStep: 'verify_call',
+          deliveredCredentials: nextDelivered,
+          credential: isActiveCred ? updatedRec : currentTask.credential,
+          statusMessage: callResult.passed
+            ? `已测通（${callResult.region} · ${callResult.model}）：${callResult.summary}`
+            : `调用未全通过（分类：${callResult.category}）：${callResult.summary}`
+        })
+      }
     }
 
     return {
@@ -2738,6 +2805,62 @@ export function createVtSaModule(deps: {
       record: updatedRec,
       state: cloneState(currentTask)
     }
+  }
+
+  /**
+   * 仅在主进程内读取本地 SA JSON 并压缩写入系统剪贴板（严禁通过 IPC 返回私钥正文）：
+   * - single_compact：单行压缩 JSON（适配 New-API 单渠道以及多 Key 追加，避免换行拆裂）
+   * - batch_array：本号全部有效 JSON 打包为 New-API 批量/多 Key 数组 [{...},{...}]
+   */
+  async function copyForNewApi(payload: VtSaCopyNewApiPayload): Promise<VtSaCopyNewApiResult> {
+    if (!payload || !SESSION_ID_RE.test(payload.sessionId)) {
+      return { ok: false, error: '目标会话 ID 格式非法' }
+    }
+    const db = await deps.storage.load()
+    const list = db.vtSaRecords[payload.sessionId] ?? []
+    if (list.length === 0) {
+      return { ok: false, error: '该账号尚无已交付的服务账号 JSON 记录' }
+    }
+
+    const targets =
+      payload.mode === 'batch_array'
+        ? list
+        : list.filter((r) => r.filePath === payload.filePath)
+    if (targets.length === 0) {
+      return { ok: false, error: '未找到对应的已交付服务账号 JSON 记录' }
+    }
+
+    const parsedObjs: Record<string, unknown>[] = []
+    for (const rec of targets) {
+      try {
+        const raw = await readFile(rec.filePath, 'utf8')
+        const obj = JSON.parse(raw) as Record<string, unknown>
+        if (
+          obj &&
+          typeof obj === 'object' &&
+          !Array.isArray(obj) &&
+          obj.type === 'service_account' &&
+          typeof obj.project_id === 'string' &&
+          typeof obj.client_email === 'string' &&
+          typeof obj.private_key === 'string'
+        ) {
+          parsedObjs.push(obj)
+        }
+      } catch {
+        // 单个文件已被移走时跳过
+      }
+    }
+
+    if (parsedObjs.length === 0) {
+      return { ok: false, error: '本地 JSON 文件不存在或已损坏，请先点「同步已删文件」' }
+    }
+
+    const serialized =
+      payload.mode === 'batch_array'
+        ? JSON.stringify(parsedObjs)
+        : JSON.stringify(parsedObjs[0])
+    clipboard.writeText(serialized)
+    return { ok: true, count: parsedObjs.length }
   }
 
   /** 自动扫描本地 JSON 文件是否仍在磁盘上；凡已被用户在 Finder/资源管理器删掉的自动移出历史列表 */
@@ -2937,6 +3060,10 @@ export function createVtSaModule(deps: {
       ipcMain.handle(VT_SA_CHANNELS.testCall, async (event, payload: VtSaTestCallPayload) => {
         assertMainWindowSender(event.sender, deps.getMainWindow)
         return runTestCall(payload)
+      })
+      ipcMain.handle(VT_SA_CHANNELS.copyForNewApi, async (event, payload: VtSaCopyNewApiPayload) => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return copyForNewApi(payload)
       })
       ipcMain.handle(VT_SA_CHANNELS.removeRecord, async (event, payload: VtSaRemoveRecordPayload) => {
         assertMainWindowSender(event.sender, deps.getMainWindow)

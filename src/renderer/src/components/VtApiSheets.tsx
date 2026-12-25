@@ -542,14 +542,30 @@ export function VtSaPickerSheet({
 }): React.JSX.Element {
   const t = useT()
   const picker = context.vtSaPicker
-  const usableAccounts = useMemo(
-    () => (picker?.existingAccounts ?? []).filter((a) => !a.disabled),
-    [picker]
+  const usableAccounts = useMemo(() => {
+    const list = (picker?.existingAccounts ?? []).filter((a) => !a.disabled)
+    // 优先排 vertex-sa*，其次普通自定义服务账号，把 vertex-express（Express 专用号）沉底防误选
+    const rank = (accountId: string): number => {
+      const id = accountId.toLowerCase()
+      if (/^vertex-sa(?:-\d+)?$/.test(id)) return 0
+      if (id.includes('express') || id.startsWith('vertex-express')) return 2
+      return 1
+    }
+    return [...list].sort((a, b) => rank(a.accountId) - rank(b.accountId))
+  }, [picker])
+  const recommendedAccounts = useMemo(
+    () =>
+      usableAccounts.filter(
+        (a) => !a.accountId.toLowerCase().includes('express')
+      ),
+    [usableAccounts]
   )
   const [mode, setMode] = useState<'existing' | 'create'>(() =>
-    usableAccounts.length > 0 ? 'existing' : 'create'
+    recommendedAccounts.length > 0 ? 'existing' : 'create'
   )
-  const [selectedEmail, setSelectedEmail] = useState<string>(() => usableAccounts[0]?.email ?? '')
+  const [selectedEmail, setSelectedEmail] = useState<string>(
+    () => recommendedAccounts[0]?.email ?? usableAccounts[0]?.email ?? ''
+  )
   const [newAccountId, setNewAccountId] = useState<string>(
     () => picker?.defaultNewAccountId ?? 'vertex-sa'
   )
@@ -649,6 +665,8 @@ export function VtSaPickerSheet({
           ) : (
             usableAccounts.map((sa) => {
               const active = selectedEmail === sa.email
+              const isExpress = sa.accountId.toLowerCase().includes('express')
+              const isRecommended = /^vertex-sa(?:-\d+)?$/i.test(sa.accountId)
               return (
                 <button
                   key={sa.email}
@@ -658,18 +676,55 @@ export function VtSaPickerSheet({
                   onClick={() => setSelectedEmail(sa.email)}
                   style={{
                     textAlign: 'left',
-                    border: active ? '1px solid #3b82f6' : '1px solid transparent',
-                    background: active ? 'rgba(59,130,246,0.16)' : 'transparent',
+                    border: active
+                      ? isExpress
+                        ? '1px solid #f59e0b'
+                        : '1px solid #3b82f6'
+                      : '1px solid transparent',
+                    background: active
+                      ? isExpress
+                        ? 'rgba(245,158,11,0.16)'
+                        : 'rgba(59,130,246,0.16)'
+                      : 'transparent',
                     color: 'inherit',
                     borderRadius: 6,
                     padding: '7px 10px',
                     cursor: 'pointer',
                     display: 'flex',
                     flexDirection: 'column',
-                    gap: 2
+                    gap: 2,
+                    opacity: isExpress && !active ? 0.72 : 1
                   }}
                 >
-                  <strong style={{ fontSize: 12.5 }}>{sa.displayName}</strong>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5 }}>{sa.displayName}</strong>
+                    {isRecommended && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: '0 6px',
+                          borderRadius: 999,
+                          background: 'rgba(34,197,94,0.18)',
+                          color: '#4ade80'
+                        }}
+                      >
+                        推荐 · 专用 SA
+                      </span>
+                    )}
+                    {isExpress && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: '0 6px',
+                          borderRadius: 999,
+                          background: 'rgba(245,158,11,0.2)',
+                          color: '#fbbf24'
+                        }}
+                      >
+                        Express 专用号 · 不建议用于中转
+                      </span>
+                    )}
+                  </div>
                   <span style={{ fontSize: 11.5, opacity: 0.78, fontFamily: 'SF Mono, Menlo, monospace' }}>
                     {sa.email}
                   </span>
@@ -753,13 +808,21 @@ export function VtSaPickerSheet({
                 border: '1px solid rgba(34,197,94,0.38)',
                 color: '#4ade80',
                 fontSize: 11.5,
-                fontWeight: 600
+                fontWeight: 600,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 3
               }}
             >
-              + {t('vtSa.dialogs.saRolePreviewValue', {
-                role: picker?.defaultRole ?? 'roles/aiplatform.user',
-                projectId: picker?.projectId ?? ''
-              })}
+              <div>
+                + {t('vtSa.dialogs.saRolePreviewValue', {
+                  role: picker?.defaultRole ?? 'roles/aiplatform.user',
+                  projectId: picker?.projectId ?? ''
+                })}
+              </div>
+              <div>
+                + roles/serviceusage.serviceUsageConsumer（Service Usage Consumer · New-API 必备）
+              </div>
             </div>
           </div>
         </div>

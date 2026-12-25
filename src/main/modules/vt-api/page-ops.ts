@@ -12,7 +12,7 @@ import {
   VT_API_RECOMMENDED_SA_ROLE,
   VT_API_TARGET_SERVICE
 } from '../../../shared/modules'
-import { hasVertexPredictRole } from './call-test'
+import { hasServiceUsageConsumerRole, hasVertexPredictRole } from './call-test'
 import {
   extractProjectIdFromUrl,
   isValidOrganizationId,
@@ -270,6 +270,7 @@ export interface ProjectIamInspectionSnapshot {
   principalFound: boolean
   detectedRoles: string[]
   hasPredictRole: boolean
+  hasServiceUsageConsumerRole: boolean
   canGrantRole: boolean
   grantButtonCount: number
 }
@@ -3810,6 +3811,7 @@ export async function inspectProjectIamPage(
       principalFound: false,
       detectedRoles: [],
       hasPredictRole: false,
+      hasServiceUsageConsumerRole: false,
       canGrantRole: false,
       grantButtonCount: 0
     }
@@ -4002,31 +4004,40 @@ export async function inspectProjectIamPage(
     }
 
     return snap;
-  })()`)) as Omit<ProjectIamInspectionSnapshot, 'hasPredictRole'>
+  })()`)) as Omit<ProjectIamInspectionSnapshot, 'hasPredictRole' | 'hasServiceUsageConsumerRole'>
 
   const cleanRoles = (raw.detectedRoles || []).map((r) => redactSensitiveText(r).slice(0, 120)).filter(Boolean)
   return {
     ...raw,
     detectedRoles: cleanRoles,
-    hasPredictRole: hasVertexPredictRole(cleanRoles)
+    hasPredictRole: hasVertexPredictRole(cleanRoles),
+    hasServiceUsageConsumerRole: hasServiceUsageConsumerRole(cleanRoles)
   }
 }
 
 /**
- * Step 6C 写入原语：经用户原生确认后，在当前项目 /iam-admin/iam 页面为绑定服务账号补授 roles/aiplatform.user（仅提交一次）。
+ * Step 6C 写入原语：经用户原生确认或全自动授权流程，在当前项目 /iam-admin/iam 页面为服务账号一次性补授
+ * 1 个或多个项目级角色（支持 roles/aiplatform.user 与 roles/serviceusage.serviceUsageConsumer，仅提交保存一次）。
  */
 export async function grantProjectIamRoleOnce(
   wc: WebContents,
   serviceAccountEmail: string,
-  roleId: string = VT_API_RECOMMENDED_SA_ROLE
+  roleId: string = VT_API_RECOMMENDED_SA_ROLE,
+  extraRoleIds: readonly string[] = []
 ): Promise<IamGrantOutcome> {
   if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '标签页已销毁' }
+  const roleList: string[] = []
+  for (const r of [roleId, ...extraRoleIds]) {
+    const clean = (r || '').trim()
+    if (clean && !roleList.includes(clean)) roleList.push(clean)
+  }
+  if (roleList.length === 0) roleList.push(VT_API_RECOMMENDED_SA_ROLE)
   const emailLit = JSON.stringify(serviceAccountEmail.trim().toLowerCase())
-  const roleLit = JSON.stringify(roleId.trim())
+  const rolesLit = JSON.stringify(roleList)
 
   return (await wc.executeJavaScript(`(async () => {
     const targetEmail = ${emailLit};
-    const targetRoleId = ${roleLit};
+    const targetRoleIds = ${rolesLit};
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isVisible = (el) => {
       if (!el) return false;
@@ -4064,11 +4075,6 @@ export async function grantProjectIamRoleOnce(
       if (aria || title) return aria || title;
       return rawText;
     };
-    const metaLabelOf = (el) =>
-      [el.innerText || el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']
-        .join(' ')
-        .replace(/\\s+/g, ' ')
-        .trim();
     const setVal = (input, val) => {
       const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -4077,6 +4083,35 @@ export async function grantProjectIamRoleOnce(
       else input.value = val;
       input.dispatchEvent(new Event('input', { bubbles: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const getRoleMatcher = (rid) => {
+      const lower = (rid || '').toLowerCase();
+      if (lower === 'roles/serviceusage.serviceusageconsumer') {
+        return {
+          roleId: rid,
+          display: 'Service Usage Consumer (roles/serviceusage.serviceUsageConsumer)',
+          queries: [
+            'roles/serviceusage.serviceUsageConsumer',
+            'Service Usage Consumer',
+            'Service Usage 使用者',
+            'Service Usage 消費者'
+          ],
+          exactRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)\\s*(?:consumer|使用者|用户|用戶|消費者)$/i,
+          prefixRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)\\s*(?:consumer|使用者|用户|用戶|消費者)(?:\\s|$|[（(,:：])/i,
+          excludeRe: /admin|管理员|管理員|viewer|查看者|檢視者|api\\s*keys|quota|service\\s*agent|服务代理|服務代理/i,
+          categoryRe: /^(?:service\\s*usage|服务使用情况|服務使用狀況)$/i
+        };
+      }
+      return {
+        roleId: rid,
+        display: 'Agent Platform User / Vertex AI User (roles/aiplatform.user)',
+        queries: [rid, 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'],
+        exactRe: /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i,
+        prefixRe: /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i,
+        excludeRe: /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i,
+        categoryRe: /^(?:vertex\\s*ai|agent\\s*platform)$/i
+      };
     };
 
     // 1. 点击唯一「授予访问权限 / Grant access」按钮打开侧滑授权抽屉
@@ -4118,7 +4153,6 @@ export async function grantProjectIamRoleOnce(
         );
       });
       if (panels.length === 0) return document.body;
-      // 取最内层匹配的面板
       return panels.find((p) => !panels.some((o) => o !== p && p.contains(o))) || panels[panels.length - 1];
     };
 
@@ -4151,7 +4185,6 @@ export async function grantProjectIamRoleOnce(
     setVal(principalInput, targetEmail);
     await sleep(600);
 
-    // 若弹出下拉联想匹配该服务账号，优先点击确认；否则按 Enter 提交芯片
     const acOption = [...document.querySelectorAll('[role="option"], mat-option')]
       .filter(isVisible)
       .find((el) => (el.textContent || '').toLowerCase().includes(targetEmail));
@@ -4165,30 +4198,6 @@ export async function grantProjectIamRoleOnce(
       await sleep(500);
     }
 
-    // 3. 打开「选择角色 / Select a role」下拉并精确选中 roles/aiplatform.user（Vertex AI User）
-    const roleTrigger = [...drawer.querySelectorAll('button, [role="combobox"], [role="button"], input')]
-      .filter(isVisible)
-      .find((el) => {
-        const txt = (
-          (el.innerText || el.textContent || '') +
-          ' ' +
-          (el.getAttribute('aria-label') || '') +
-          ' ' +
-          (el.getAttribute('placeholder') || '')
-        )
-          .replace(/\\s+/g, ' ')
-          .trim();
-        return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
-      });
-
-    if (!roleTrigger) {
-      return { ok: false, reason: 'not_found', detail: '未在授权面板中找到「选择角色」下拉控件' };
-    }
-
-    roleTrigger.click();
-    await sleep(750);
-
-    // 严格限定在角色选择浮层容器内查找，绝不落回背景 IAM 主表的 <tr> 行（防止误点已带 Vertex AI User 的其他成员）
     const getRolePickerScopes = () => {
       const overlayScopes = [
         ...document.querySelectorAll(
@@ -4199,7 +4208,7 @@ export async function grantProjectIamRoleOnce(
       return drawer !== document.body ? [drawer] : [];
     };
 
-    const findRoleOptions = () => {
+    const findRoleOptions = (matcher) => {
       const scopes = getRolePickerScopes();
       if (scopes.length === 0) return [];
       const seen = new Set();
@@ -4211,7 +4220,6 @@ export async function grantProjectIamRoleOnce(
         ];
         for (const el of candidates) {
           if (seen.has(el) || !isVisible(el)) continue;
-          // 防护：即使兜底到 drawer，也不允许命中背景主 IAM 表格行
           if (el.tagName === 'TR' && el.closest('table') && !el.closest('.cdk-overlay-container, .cfc-menu-panel, cfc-role-picker, [role="listbox"], [role="menu"]')) {
             continue;
           }
@@ -4221,21 +4229,18 @@ export async function grantProjectIamRoleOnce(
           )
             .replace(/\\s+/g, ' ')
             .trim();
-          if (/^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)$/i.test(titleTxt)) {
+          if (matcher.exactRe.test(titleTxt)) {
             seen.add(el);
             exactTitleMatched.push(el);
             continue;
           }
           const fullTxt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
           if (!fullTxt || fullTxt.length > 320) continue;
-          const matchesUser =
-            /^(?:vertex\\s*ai|agent\\s*platform|gemini\\s*platform)\\s*(?:user|用户|使用者)(?:\\s|$|[（(,:：])/i.test(titleTxt) ||
-            fullTxt.toLowerCase().includes(targetRoleId.toLowerCase());
-          const excluded =
-            /admin|管理员|管理員|service\\s*agent|服务代理|服務代理|viewer|查看者|檢視者|express|colab|featurestore|workbench|migrator|model\\s*monitoring|custom\\s*code|provisioned|tuning|batch|rag|telemetry|extension|eval|prediction/i.test(
-              titleTxt || fullTxt
-            );
-          if (matchesUser && !excluded) {
+          const matchesRole =
+            matcher.prefixRe.test(titleTxt) ||
+            fullTxt.toLowerCase().includes(matcher.roleId.toLowerCase());
+          const excluded = matcher.excludeRe.test(titleTxt || fullTxt);
+          if (matchesRole && !excluded) {
             seen.add(el);
             fallbackMatched.push(el);
           }
@@ -4292,71 +4297,115 @@ export async function grantProjectIamRoleOnce(
       return false;
     };
 
-    let roleOptions = [];
-    // 等待筛选输入框实际挂载（Google 角色浮层首次打开常有异步动画与目录拉取）
-    let readyFilter = null;
-    for (let w = 0; w < 10; w += 1) {
-      readyFilter = findRoleFilterInput();
-      if (readyFilter) break;
-      await sleep(350);
-    }
-
-    const queries = [targetRoleId, 'Agent Platform User', 'Vertex AI User', 'Vertex AI 用户'];
-    for (const q of queries) {
-      const filterInput = findRoleFilterInput() || readyFilter;
-      if (filterInput) {
-        setVal(filterInput, '');
-        await sleep(150);
-        setVal(filterInput, q);
-        filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'r', bubbles: true }));
-      }
-      // 轮询最多 4.5 秒等待异步搜索结果渲染（首次展开角色目录往往耗时 2~4 秒）
-      for (let poll = 0; poll < 10; poll += 1) {
-        await sleep(450);
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-      if (roleOptions.length > 0) break;
-      if (await clickViewMoreResultsIfPresent()) {
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-      // 若左侧分类栏仅显示「Vertex AI」分类，仅在角色浮层内先点分类再找右侧角色
-      const pickerScopes = getRolePickerScopes();
-      let categoryItem = null;
-      for (const scope of pickerScopes) {
-        categoryItem = [...scope.querySelectorAll('[role="option"], mat-option, [role="menuitem"], li, button, tr')]
+    const pickOneRoleInDrawer = async (rid, isAdditional) => {
+      const curDrawer = findDrawer();
+      if (isAdditional) {
+        const addRoleBtns = [...curDrawer.querySelectorAll('button, [role="button"], a')]
           .filter(isVisible)
-          .find((el) => /^(?:vertex\\s*ai|agent\\s*platform)$/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
-        if (categoryItem) break;
+          .filter((el) => /添加其他角色|新增其他角色|添加另一个角色|add\\s*another\\s*role/i.test(labelOf(el)));
+        const topAddBtns = addRoleBtns.filter((b) => !addRoleBtns.some((o) => o !== b && o.contains(b)));
+        if (topAddBtns.length === 0) {
+          return { ok: false, reason: 'not_found', detail: '授权面板中未找到「添加其他角色」按钮' };
+        }
+        topAddBtns[0].click();
+        await sleep(600);
       }
-      if (categoryItem) {
-        categoryItem.click();
-        await sleep(650);
-        roleOptions = findRoleOptions();
-        if (roleOptions.length > 0) break;
-      }
-    }
 
-    if (roleOptions.length === 0) {
-      const seenTitles = [...document.querySelectorAll('.cdk-overlay-container .cfc-iam-role-picker-role-title')]
+      const freshDrawerNow = findDrawer();
+      const roleTriggers = [...freshDrawerNow.querySelectorAll('button, [role="combobox"], [role="button"], input')]
         .filter(isVisible)
-        .map((el) => (el.textContent || '').replace(/\\s+/g, ' ').trim())
-        .filter(Boolean)
-        .slice(0, 5);
-      return {
-        ok: false,
-        reason: 'not_found',
-        detail:
-          '角色选择器中未匹配到 Vertex AI User / Agent Platform User (roles/aiplatform.user)' +
-          (seenTitles.length ? ' [当前可见: ' + seenTitles.join(' / ') + ']' : ' [浮层无候选角色]')
-      };
-    }
+        .filter((el) => {
+          const txt = (
+            (el.innerText || el.textContent || '') +
+            ' ' +
+            (el.getAttribute('aria-label') || '') +
+            ' ' +
+            (el.getAttribute('placeholder') || '')
+          )
+            .replace(/\\s+/g, ' ')
+            .trim();
+          return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+        });
+      const roleTrigger = roleTriggers[roleTriggers.length - 1];
+      if (!roleTrigger) {
+        return { ok: false, reason: 'not_found', detail: '未在授权面板中找到「选择角色」下拉控件' };
+      }
 
-    // 优先点最内层可点击元素
-    const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
-    (topRoleOptions[0] || roleOptions[0]).click();
-    await sleep(700);
+      roleTrigger.click();
+      await sleep(750);
+
+      const matcher = getRoleMatcher(rid);
+      let roleOptions = [];
+      let readyFilter = null;
+      for (let w = 0; w < 10; w += 1) {
+        readyFilter = findRoleFilterInput();
+        if (readyFilter) break;
+        await sleep(350);
+      }
+
+      for (const q of matcher.queries) {
+        const filterInput = findRoleFilterInput() || readyFilter;
+        if (filterInput) {
+          setVal(filterInput, '');
+          await sleep(150);
+          setVal(filterInput, q);
+          filterInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'r', bubbles: true }));
+        }
+        for (let poll = 0; poll < 10; poll += 1) {
+          await sleep(450);
+          roleOptions = findRoleOptions(matcher);
+          if (roleOptions.length > 0) break;
+        }
+        if (roleOptions.length > 0) break;
+        if (await clickViewMoreResultsIfPresent()) {
+          roleOptions = findRoleOptions(matcher);
+          if (roleOptions.length > 0) break;
+        }
+        const pickerScopes = getRolePickerScopes();
+        let categoryItem = null;
+        for (const scope of pickerScopes) {
+          categoryItem = [...scope.querySelectorAll('[role="option"], mat-option, [role="menuitem"], li, button, tr')]
+            .filter(isVisible)
+            .find((el) => matcher.categoryRe.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()));
+          if (categoryItem) break;
+        }
+        if (categoryItem) {
+          categoryItem.click();
+          await sleep(650);
+          roleOptions = findRoleOptions(matcher);
+          if (roleOptions.length > 0) break;
+        }
+      }
+
+      if (roleOptions.length === 0) {
+        const seenTitles = [...document.querySelectorAll('.cdk-overlay-container .cfc-iam-role-picker-role-title')]
+          .filter(isVisible)
+          .map((el) => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+          .filter(Boolean)
+          .slice(0, 5);
+        return {
+          ok: false,
+          reason: 'not_found',
+          detail:
+            '角色选择器中未匹配到 ' +
+            matcher.display +
+            (seenTitles.length ? ' [当前可见: ' + seenTitles.join(' / ') + ']' : ' [浮层无候选角色]')
+        };
+      }
+
+      const topRoleOptions = roleOptions.filter((opt) => !roleOptions.some((o) => o !== opt && opt.contains(o)));
+      (topRoleOptions[0] || roleOptions[0]).click();
+      await sleep(700);
+      return { ok: true };
+    };
+
+    // 3. 依次在授权面板选中全部目标角色（如 roles/aiplatform.user + roles/serviceusage.serviceUsageConsumer）
+    for (let rIdx = 0; rIdx < targetRoleIds.length; rIdx += 1) {
+      const pickedRes = await pickOneRoleInDrawer(targetRoleIds[rIdx], rIdx > 0);
+      if (!pickedRes.ok) {
+        return pickedRes;
+      }
+    }
 
     // 4. 在授权面板（含外层 cfc-side-panel / .cdk-overlay-pane 底部按钮栏）内点击唯一的「保存 / Save」提交一次
     const freshDrawer = findDrawer();
@@ -4399,7 +4448,7 @@ export async function grantProjectIamRoleOnce(
       return {
         ok: false,
         reason: 'permission_denied',
-        detail: '提交保存 IAM 策略被拒绝（当前账号无权授予 roles/aiplatform.user）'
+        detail: '提交保存 IAM 策略被拒绝（当前账号无权授予 ' + targetRoleIds.join(' + ') + '）'
       };
     }
 
