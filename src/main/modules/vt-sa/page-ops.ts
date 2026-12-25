@@ -67,6 +67,8 @@ export interface SaOrgPolicyCheckSnapshot {
   needMfa: boolean
   accessDenied: boolean
   loading: boolean
+  /** 当前登录账号是否可直接点击「Manage policy / 管理政策」修改本项目的该组织策略 */
+  canEdit: boolean
   /** no_org / not_enforced 表示不阻止创建；enforced 表示策略强制阻止；unknown 表示无法判定 */
   state: 'allowed' | 'blocked' | 'unknown'
   reasonText: string
@@ -606,6 +608,7 @@ export async function inspectSaKeyOrgPolicyPage(
       needMfa: false,
       accessDenied: false,
       loading: false,
+      canEdit: false,
       state: 'unknown',
       reasonText: ''
     }
@@ -617,6 +620,13 @@ export async function inspectSaKeyOrgPolicyPage(
     const lowerHref = href.toLowerCase();
     const bodyText = (document.body?.innerText || '').slice(0, 14000);
     const lowerBody = bodyText.toLowerCase();
+
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
 
     const needMfa =
       lowerHref.includes('accounts.google.com/v3/signin/challenge') ||
@@ -636,7 +646,7 @@ export async function inspectSaKeyOrgPolicyPage(
         lowerBody
       );
     if (noOrg) {
-      return { href, needLogin, needMfa, accessDenied: false, loading, state: 'allowed', reasonText: '无组织层级限制' };
+      return { href, needLogin, needMfa, accessDenied: false, loading, canEdit: false, state: 'allowed', reasonText: '无组织层级限制' };
     }
 
     const accessDenied =
@@ -644,18 +654,37 @@ export async function inspectSaKeyOrgPolicyPage(
         lowerBody
       );
 
-    // 明确识别「已强制执行 / Enforced / On」且非「未强制执行 / Not enforced / Off」
+    // 检测「Manage policy / 管理政策」按钮或链接是否可点击
+    const manageEls = [...document.querySelectorAll('a, button, [role="button"]')].filter((el) => {
+      if (!visible(el)) return false;
+      const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      return /^(?:管理政策|管理策略|编辑政策|编辑策略|管理規則|manage\\s*policy|edit\\s*policy)$/i.test(txt);
+    });
+    const enabledManage = manageEls.filter(
+      (el) =>
+        !el.disabled &&
+        el.getAttribute('aria-disabled') !== 'true' &&
+        !el.classList.contains('mat-button-disabled') &&
+        !el.classList.contains('mat-mdc-button-disabled') &&
+        !el.classList.contains('mdc-button--disabled')
+    );
+    const explicitDeniedText = /orgpolicy\\.policy\\.set|additional permissions required|需要额外权限|需要額外權限|you don'?t have permission to edit/i.test(
+      bodyText
+    );
+    const canEdit = enabledManage.length > 0 && !explicitDeniedText && !accessDenied;
+
+    // 明确识别「已强制执行 / Enforced」与「未强制执行 / Not enforced / Inactive」
     const explicitlyNotEnforced =
-      /not enforced|未强制执行|未強制執行|已停用|enforcement:\\s*off|强制执行[:：]\\s*否|状态[:：]\\s*未强制/.test(
-        lowerBody
+      /status\\s*[:：]?\\s*(?:not\\s*enforced|inactive|off|未强制执行|未強制執行|已停用)|\\bnot\\s*enforced\\b|未强制执行|未強制執行|enforcement[:：]\\s*off|强制执行[:：]\\s*否/i.test(
+        bodyText
       );
     const explicitlyEnforced =
       !explicitlyNotEnforced &&
-      (/(^|\\s)(enforced|已强制执行|已強制執行|强制执行[:：]\\s*是|enforcement[:：]\\s*on)(\\s|$)/i.test(
+      (/status\\s*[:：]?\\s*(?:enforced|on|已强制执行|已強制執行)|(^|\\n)\\s*(?:enforced|已强制执行|已強制執行)\\s*(\\n|$)/i.test(
         bodyText
       ) ||
         (/effective policy|有效政策|生效政策/i.test(bodyText) &&
-          /enforced|已强制|強制執行|已启用|已啟用/i.test(bodyText)));
+          /\\benforced\\b|已强制|強制執行/i.test(bodyText)));
 
     if (explicitlyEnforced) {
       const reasonLine =
@@ -670,6 +699,7 @@ export async function inspectSaKeyOrgPolicyPage(
         needMfa,
         accessDenied,
         loading,
+        canEdit,
         state: 'blocked',
         reasonText: reasonLine.slice(0, 200)
       };
@@ -682,6 +712,7 @@ export async function inspectSaKeyOrgPolicyPage(
         needMfa,
         accessDenied,
         loading,
+        canEdit,
         state: 'allowed',
         reasonText: '有效策略未强制执行'
       };
@@ -693,6 +724,7 @@ export async function inspectSaKeyOrgPolicyPage(
       needMfa,
       accessDenied,
       loading,
+      canEdit,
       state: 'unknown',
       reasonText: ''
     };
@@ -702,6 +734,192 @@ export async function inspectSaKeyOrgPolicyPage(
     ...raw,
     reasonText: redactSaText(raw.reasonText || '').slice(0, 220)
   }
+}
+
+/**
+ * 企业号组织策略自动放行原语：在项目级 iam.managed.disableServiceAccountKeyCreation / iam.disableServiceAccountKeyCreation
+ * 详情页点击「Manage policy」→「Override parent's policy」→ 添加/设置规则「Enforcement: Off」→「Done」→「Set policy」。
+ */
+export async function disableSaKeyOrgPolicyOnce(wc: WebContents): Promise<SaClickStepOutcome> {
+  if (wc.isDestroyed()) return { ok: false, reason: 'error', detail: '页面已销毁' }
+
+  return (await wc.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const isDisabled = (el) =>
+      Boolean(
+        !el ||
+          el.disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('mat-button-disabled') ||
+          el.classList.contains('mat-mdc-button-disabled') ||
+          el.classList.contains('mdc-button--disabled')
+      );
+    const dedupNested = (list) => list.filter((b) => !list.some((o) => o !== b && o.contains(b)));
+    const findClickables = (root = document) =>
+      dedupNested([...root.querySelectorAll('button, a.mdc-button, a[role="button"], [role="button"]')].filter(visible));
+    const labelOf = (el) => (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+
+    // 1. 若还在详情页，点击「Manage policy / 管理政策」进入 /edit
+    if (!/\\/edit(?:\\?|#|$)/i.test(location.href || '')) {
+      let manageBtn = null;
+      for (let w = 0; w < 12; w += 1) {
+        const cands = [...document.querySelectorAll('a, button, [role="button"]')]
+          .filter(visible)
+          .filter((el) => /^(?:管理政策|管理策略|编辑政策|编辑策略|管理規則|manage\\s*policy|edit\\s*policy)$/i.test(labelOf(el)));
+        if (cands.length > 0) {
+          manageBtn = cands[0];
+          break;
+        }
+        await wait(450);
+      }
+      if (!manageBtn) {
+        return { ok: false, reason: 'not_found', detail: '未找到「Manage policy / 管理政策」按钮' };
+      }
+      if (isDisabled(manageBtn)) {
+        return { ok: false, reason: 'permission_denied', detail: '「Manage policy」处于禁用态（缺少组织政策管理员权限）' };
+      }
+      manageBtn.click();
+      for (let w = 0; w < 20; w += 1) {
+        await wait(450);
+        if (/\\/edit(?:\\?|#|$)/i.test(location.href || '')) break;
+      }
+      await wait(1000);
+    }
+
+    // 2. 等待编辑页单选框挂载并选择「Override parent's policy / 覆盖父资源的政策」
+    const clickRadioMatching = async (re) => {
+      const radios = [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"]')].filter(visible);
+      for (const el of radios) {
+        const txt = labelOf(el);
+        if (!re.test(txt)) continue;
+        const input = el.querySelector('input[type="radio"]');
+        const checked = Boolean(
+          (input && input.checked) ||
+            el.getAttribute('aria-checked') === 'true' ||
+            el.classList.contains('mat-mdc-radio-checked') ||
+            el.classList.contains('mat-radio-checked')
+        );
+        if (!checked) {
+          (input || el).scrollIntoView?.({ block: 'center' });
+          (input || el).click();
+          await wait(350);
+          if (!(input && input.checked) && !el.classList.contains('mat-mdc-radio-checked')) {
+            el.click();
+            await wait(350);
+          }
+        }
+        return true;
+      }
+      return false;
+    };
+
+    for (let w = 0; w < 16; w += 1) {
+      if (await clickRadioMatching(/override\\s*parent|覆盖父|覆蓋父/i)) break;
+      await wait(450);
+    }
+    await wait(700);
+
+    // 3. 若已有「On / 强制执行」旧规则，先删掉或进入编辑；否则点「Add a rule / 添加规则」新增一条「Off」规则
+    const deleteOldBtns = findClickables().filter((el) =>
+      /delete\\s*rule|删除规则|刪除規則/i.test((el.getAttribute('aria-label') || '') + ' ' + labelOf(el))
+    );
+    for (const delBtn of deleteOldBtns) {
+      if (!isDisabled(delBtn)) {
+        delBtn.click();
+        await wait(450);
+      }
+    }
+
+    // 检查是否已有 Off 单选框可见；没有则点「Add a rule / 添加规则」
+    const hasOffRadioVisible = () =>
+      [...document.querySelectorAll('mat-radio-button, cfc-radio-button, [role="radio"]')]
+        .filter(visible)
+        .some((el) => /^(?:off|关闭|關閉|not\\s*enforced|未强制执行)$/i.test(labelOf(el)));
+
+    if (!hasOffRadioVisible()) {
+      const addRuleBtn = findClickables().find((el) =>
+        /^(?:\\+?\\s*)?(?:add\\s*a?\\s*rule|添加规则|新增規則|添加政策规则)$/i.test(labelOf(el))
+      );
+      if (addRuleBtn && !isDisabled(addRuleBtn)) {
+        addRuleBtn.click();
+        await wait(900);
+      }
+    }
+
+    // 4. 选中 Enforcement = Off 并点击规则卡内「Done / 完成」
+    const pickedOff = await clickRadioMatching(/^(?:off|关闭|關閉|not\\s*enforced|未强制执行)$/i);
+    if (!pickedOff) {
+      return { ok: false, reason: 'not_found', detail: '组织策略编辑页未找到「Off / 关闭」单选框' };
+    }
+    await wait(350);
+
+    const doneBtns = findClickables().filter((el) => /^(?:done|完成)$/i.test(labelOf(el)));
+    if (doneBtns.length > 0 && !isDisabled(doneBtns[0])) {
+      doneBtns[0].click();
+      await wait(650);
+    }
+
+    // 5. 点击「Set policy / 设置政策 / Save」保存并等待离开 /edit 或弹出成功提示
+    let setBtn = null;
+    for (let w = 0; w < 10; w += 1) {
+      const cands = findClickables().filter((el) =>
+        /^(?:set\\s*policy|设置政策|設定政策|save|保存|儲存)$/i.test(labelOf(el))
+      );
+      const usable = cands.filter((b) => !isDisabled(b));
+      if (usable.length > 0) {
+        setBtn = usable[usable.length - 1];
+        break;
+      }
+      await wait(450);
+    }
+    if (!setBtn) {
+      return { ok: false, reason: 'disabled', detail: '「Set policy / 设置政策」按钮不可用或未找到' };
+    }
+
+    setBtn.scrollIntoView?.({ block: 'center' });
+    await wait(200);
+    setBtn.click();
+
+    let confirmClicked = false;
+    for (let w = 0; w < 36; w += 1) {
+      await wait(450);
+      if (!/\\/edit(?:\\?|#|$)/i.test(location.href || '')) {
+        return { ok: true };
+      }
+      if (!confirmClicked) {
+        const dlgs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].filter(visible);
+        if (dlgs.length === 1) {
+          const dlgBtns = findClickables(dlgs[0]).filter(
+            (el) => !isDisabled(el) && /^(?:set\\s*policy|设置政策|confirm|确认|确定|continue|继续|save|保存)$/i.test(labelOf(el))
+          );
+          if (dlgBtns.length > 0) {
+            dlgBtns[dlgBtns.length - 1].click();
+            confirmClicked = true;
+            await wait(600);
+            continue;
+          }
+        }
+      }
+      const alerts = [...document.querySelectorAll('.mat-mdc-snack-bar-container, cfc-notification-bar, [role="status"], [role="alert"]')]
+        .filter(visible)
+        .map((e) => labelOf(e))
+        .join(' | ');
+      if (/policy\\s*(?:updated|saved|set)|已更新政策|已设置政策|已保存/i.test(alerts)) {
+        return { ok: true };
+      }
+      if (/permission|denied|failed|error|无权|失败/i.test(alerts)) {
+        return { ok: false, reason: 'permission_denied', detail: '保存组织策略失败：' + alerts.slice(0, 160) };
+      }
+    }
+
+    return { ok: false, reason: 'error', detail: '点击 Set policy 后 16 秒内未确认保存完成' };
+  })()`)) as SaClickStepOutcome
 }
 
 /** 步骤 3b / 4 / 5：探测服务账号「密钥」标签页，提取全部密钥 ID 并检查「添加密钥」可用态与策略/权限提示 */
@@ -929,6 +1147,31 @@ export async function triggerCreateJsonKeyOnce(wc: WebContents): Promise<SaClick
       return { ok: false, reason: 'disabled', detail: '弹窗「创建」按钮处于禁用态' };
     }
     finalBtn.click();
+    // Google 往往在点击「创建 / Create」后才弹出组织策略拦截框（iam.managed.disableServiceAccountKeyCreation）；
+    // 立刻观察 2.2 秒，命中拦截直接返回 policy_blocked（避免误判已提交并傻等 45 秒下载超时）
+    for (let p = 0; p < 6; p += 1) {
+      await wait(380);
+      const postDlgs = [...document.querySelectorAll('[role="dialog"], mat-dialog-container, .cfc-dialog-container')].filter(visible);
+      const postText = postDlgs.map((d) => d.innerText || '').join(' ').toLowerCase();
+      if (
+        /disableserviceaccountkeycreation|service account key creation is disabled|服务账号密钥创建功能已停用|已停用服務帳戶金鑰建立|阻止创建服务账号密钥|blocks service account key creation|organization policy.*enforced/.test(
+          postText
+        )
+      ) {
+        return {
+          ok: false,
+          reason: 'policy_blocked',
+          detail: 'Google 阻止创建服务账号密钥（组织政策 iam.managed.disableServiceAccountKeyCreation 处于强制执行状态）'
+        };
+      }
+      if (/permission denied|iam\\.serviceaccountkeys\\.create|没有足够的权限/.test(postText)) {
+        return {
+          ok: false,
+          reason: 'permission_denied',
+          detail: 'Google 拒绝创建服务账号密钥（缺少 iam.serviceAccountKeys.create 权限）'
+        };
+      }
+    }
     return { ok: true };
   })()`)) as SaClickStepOutcome
 
@@ -1106,11 +1349,11 @@ export async function createNewGoogleCloudProjectOnce(
       lowerHref.includes('accounts.google.com') || lowerHref.includes('/servicelogin');
     if (needLogin) return { ok: false, predictedProjectId: null, needLogin: true };
 
-    if (
-      /还剩\\s*0\\s*个项目|剩下\\s*0\\s*個專案|0 projects remaining|exceeded your project quota|project quota.*exceeded|达到项目配额上限/.test(
-        lowerBody
-      )
-    ) {
+    const isQuotaExceededText = (txt) =>
+      /还剩\\s*0\\s*个项目|剩下\\s*0\\s*個專案|0 projects remaining|exceeded your project quota|project quota.*exceeded|达到项目配额上限|已达到项目数量上限|已達專案數量上限|reached your project limit|increase project limit|request a project limit increase/i.test(
+        txt
+      );
+    if (isQuotaExceededText(lowerBody)) {
       return {
         ok: false,
         predictedProjectId: null,
@@ -1156,9 +1399,19 @@ export async function createNewGoogleCloudProjectOnce(
         .toLowerCase();
     };
 
-    // 轮询等待新建项目名称输入框挂载（最多 14 秒）
+    // 轮询等待新建项目名称输入框挂载（最多 14 秒），同时实时检测后弹出的项目上限弹窗
     let nameInput = null;
     for (let attempt = 0; attempt < 28; attempt += 1) {
+      const liveText = (document.body?.innerText || '').slice(0, 8000);
+      if (isQuotaExceededText(liveText)) {
+        return {
+          ok: false,
+          predictedProjectId: null,
+          quotaExceeded: true,
+          reason: 'quota',
+          detail: '当前 Google Cloud 账号新建项目配额已达上限'
+        };
+      }
       const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(
         (el) => visible(el) && !el.disabled && !el.readOnly && !isTopSearchInput(el)
       );
@@ -1256,11 +1509,13 @@ export async function linkProjectBillingOnce(wc: WebContents): Promise<BillingLi
       return { ok: false, needLogin: true };
     }
 
+    const redirectedToBillingOverview = /\\/billing\\/[0-9a-f]{6}-[0-9a-f]{6}-[0-9a-f]{6}/i.test(lowerHref);
     if (
-      /已关联到结算账号|已連結至帳單帳戶|linked to billing account|转至关联的结算账号|go to linked billing account|此项目已关联到结算账号|管理结算账号|结算账号概览/.test(
-        lowerBody
-      ) &&
-      !/没有关联的结算账号|未关联结算账号|no billing account|has no billing account|此项目未关联/.test(
+      (redirectedToBillingOverview ||
+        /已关联到结算账号|已連結至帳單帳戶|linked to billing account|转至关联的结算账号|go to linked billing account|此项目已关联到结算账号|管理结算账号|结算账号概览|manage billing account|paid account|billing\\s*\\/\\s*overview|cost summary/.test(
+          lowerBody
+        )) &&
+      !/没有关联的结算账号|未关联结算账号|no billing account|has no billing account|此项目未关联|link a billing account|not linked to a billing account/.test(
         lowerBody
       )
     ) {

@@ -701,8 +701,7 @@ export async function runMultiModelVertexCallTest(opts: {
       ? creds.token_uri
       : 'https://oauth2.googleapis.com/token'
 
-  let assertion: string
-  try {
+  const signFreshAssertion = (): string => {
     const nowSec = Math.floor(Date.now() / 1000)
     const header = base64UrlEncode(
       JSON.stringify({
@@ -724,74 +723,92 @@ export async function runMultiModelVertexCallTest(opts: {
     const signer = createSign('RSA-SHA256')
     signer.update(unsigned)
     signer.end()
-    const signature = base64UrlEncode(signer.sign(creds.private_key))
-    assertion = `${unsigned}.${signature}`
-  } catch (err) {
-    return {
-      model: primaryModelLabel,
-      region,
-      httpStatus: 0,
-      latencyMs: Date.now() - startedAt,
-      returnedText: false,
-      passed: false,
-      category: 'file_error',
-      summary: `签发 OAuth JWT 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
-      testedAt: Date.now()
-    }
+    const signature = base64UrlEncode(signer.sign(creds.private_key!))
+    return `${unsigned}.${signature}`
   }
 
   // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路，供本次全部模型复用）
+  // 刚创建下载的全新 SA 密钥，Google OAuth 公钥缓存可能有 5~25 秒同步延迟（返回 HTTP 400 Invalid JWT Signature）；自动退避重试最多 3 次
+  const JWT_RETRY_DELAYS_MS = [6000, 9000, 12000]
   let accessToken = ''
-  try {
-    const tokenRes = await opts.fetcher(tokenUri, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-        assertion
-      }).toString()
-    })
-    const tokenText = await tokenRes.text()
-    if (!tokenRes.ok) {
-      const cat = classifyVertexError(tokenRes.status, tokenText)
+  for (let jwtAttempt = 0; jwtAttempt <= JWT_RETRY_DELAYS_MS.length; jwtAttempt += 1) {
+    let assertion: string
+    try {
+      assertion = signFreshAssertion()
+    } catch (err) {
       return {
         model: primaryModelLabel,
         region,
-        httpStatus: tokenRes.status,
+        httpStatus: 0,
         latencyMs: Date.now() - startedAt,
         returnedText: false,
         passed: false,
-        category: cat,
-        summary: `换取 OAuth Token 失败（HTTP ${tokenRes.status}）：${redactSaText(tokenText).slice(0, 180)}`,
+        category: 'file_error',
+        summary: `签发 OAuth JWT 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
         testedAt: Date.now()
       }
     }
-    const tokenJson = JSON.parse(tokenText) as { access_token?: string }
-    accessToken = tokenJson.access_token || ''
-    if (!accessToken) {
+
+    try {
+      const tokenRes = await opts.fetcher(tokenUri, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          assertion
+        }).toString()
+      })
+      const tokenText = await tokenRes.text()
+      if (!tokenRes.ok) {
+        const isFreshKeyJwtPropagation =
+          tokenRes.status === 400 &&
+          /invalid_grant|invalid\s+jwt\s+signature|invalid\s+jwt/i.test(tokenText) &&
+          jwtAttempt < JWT_RETRY_DELAYS_MS.length
+        if (isFreshKeyJwtPropagation) {
+          await new Promise((r) => setTimeout(r, JWT_RETRY_DELAYS_MS[jwtAttempt]))
+          continue
+        }
+        const cat = classifyVertexError(tokenRes.status, tokenText)
+        return {
+          model: primaryModelLabel,
+          region,
+          httpStatus: tokenRes.status,
+          latencyMs: Date.now() - startedAt,
+          returnedText: false,
+          passed: false,
+          category: cat,
+          summary: `换取 OAuth Token 失败（HTTP ${tokenRes.status}）：${redactSaText(tokenText).slice(0, 180)}`,
+          testedAt: Date.now()
+        }
+      }
+      const tokenJson = JSON.parse(tokenText) as { access_token?: string }
+      accessToken = tokenJson.access_token || ''
+      if (!accessToken) {
+        return {
+          model: primaryModelLabel,
+          region,
+          httpStatus: tokenRes.status,
+          latencyMs: Date.now() - startedAt,
+          returnedText: false,
+          passed: false,
+          category: 'permission',
+          summary: 'OAuth 响应缺少 access_token',
+          testedAt: Date.now()
+        }
+      }
+      break
+    } catch (err) {
       return {
         model: primaryModelLabel,
         region,
-        httpStatus: tokenRes.status,
+        httpStatus: 0,
         latencyMs: Date.now() - startedAt,
         returnedText: false,
         passed: false,
-        category: 'permission',
-        summary: 'OAuth 响应缺少 access_token',
+        category: 'network',
+        summary: `连接 Google OAuth 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
         testedAt: Date.now()
       }
-    }
-  } catch (err) {
-    return {
-      model: primaryModelLabel,
-      region,
-      httpStatus: 0,
-      latencyMs: Date.now() - startedAt,
-      returnedText: false,
-      passed: false,
-      category: 'network',
-      summary: `连接 Google OAuth 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
-      testedAt: Date.now()
     }
   }
 

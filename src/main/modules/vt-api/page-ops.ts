@@ -708,7 +708,7 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
     const { needLogin, needMfa, needTos } = detectConsoleAuthState(href, bodyText);
 
     const accessDenied =
-      /you do not have sufficient permissions|permission denied|doesn'?t have permission|您没有足够的权限|您沒有足夠的權限|没有访问.*权限|无权访问/.test(lowerBody);
+      /you do not have sufficient permissions|insufficient permissions|permission denied|doesn'?t have permission|您没有足够的权限|您沒有足夠的權限|没有访问.*权限|无权访问/.test(lowerBody);
     const billingRestricted =
       /billing must be enabled|enable billing|billing account.*closed|billing account.*suspended|需要启用结算|必须启用结算|结算账号已停用|結算帳戶已停用|帐号已暂停/.test(lowerBody);
 
@@ -760,9 +760,10 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
       return /^(?:启用|啟用|enable)$/i.test(txt);
     });
     const enableBtns = rawEnableBtns.filter((b) => !rawEnableBtns.some((o) => o !== b && o.contains(b)));
+    // 注意：Google 2026 在 API 未启用时也会并排显示「Try this API / 试用此 API」，绝不能把 Try this API 当作已启用！
     const manageBtns = buttons.filter((el) => {
       const txt = labelOf(el);
-      return /^(?:管理|manage|停用 api|disable api|试用此 api|try this api)$/i.test(txt);
+      return /^(?:管理|manage|停用\\s*api|disable\\s*api)$/i.test(txt);
     });
 
     const onApiDetailRoute = /\\/apis\\/api\\/aiplatform\\.googleapis\\.com\\/(?:overview|metrics|quotas|credentials)/i.test(
@@ -794,13 +795,14 @@ export async function inspectVertexApiLibrary(wc: WebContents): Promise<VertexAp
       !needLogin &&
       !needMfa &&
       !needTos &&
-      Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+      (Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]')) ||
+        bodyText.trim().length < 240);
 
     let state = 'unknown';
-    if (hasEnabledBadge) state = 'enabled';
-    else if (isEnabling) state = 'enabling';
-    else if (enableBtns.length === 1) state = 'not_enabled';
-    else if (enableBtns.length > 1) state = 'ambiguous';
+    if (isEnabling) state = 'enabling';
+    else if (enableBtns.length === 1 && !onApiDetailRoute && manageBtns.length === 0) state = 'not_enabled';
+    else if (enableBtns.length > 1 && !onApiDetailRoute && manageBtns.length === 0) state = 'ambiguous';
+    else if (hasEnabledBadge) state = 'enabled';
 
     return {
       href,
@@ -3919,17 +3921,24 @@ export async function inspectProjectIamPage(
             .map((p) => p.replace(/\\s+/g, ' ').trim())
             .filter((p) => p.length > 0 && p.length < 120);
           for (const p of parts) {
-            if (/^(?:继承|繼承|inherited|编辑|編輯|edit(?:\s|$)|查看|檢視|view(?:\s|$)|分析|analyze)/i.test(p)) continue;
+            if (/^(?:继承|繼承|inherited|编辑|編輯|edit(?:\\s|$)|查看|檢視|view(?:\\s|$)|分析|analyze)/i.test(p)) continue;
             if (!detectedRoles.includes(p)) detectedRoles.push(p);
           }
         }
       }
 
+      // 必须已切到 /iam-admin/iam 路由且 IAM 表至少渲染出 1 条真实主账号行（含 @ 邮箱）；否则说明页面/数据表仍在异步加载
+      const onIamRoute = /\\/iam-admin\\/iam(?:\\/|\\?|$)/i.test(lowerHref);
+      const hasDataRows = rows.some((r) => /@[a-z0-9.-]+\\.[a-z]{2,}/i.test(r.textContent || ''));
       const loading =
-        rows.length === 0 &&
-        topGrantBtns.length === 0 &&
         !accessDenied &&
-        Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'));
+        !needLogin &&
+        !needMfa &&
+        (!onIamRoute ||
+          !hasDataRows ||
+          (rows.length === 0 &&
+            topGrantBtns.length === 0 &&
+            Boolean(document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]'))));
 
       return {
         href,
