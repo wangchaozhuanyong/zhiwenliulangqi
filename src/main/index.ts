@@ -49,7 +49,7 @@ import {
   createAppearanceController,
   getAppearanceBackgroundColor,
   registerAppearanceIpc,
-  registerMaterialWindow
+  registerSolidShellWindow
 } from './appearance'
 import {
   createSettingsWindowController,
@@ -474,14 +474,11 @@ function createWindow(): void {
     show: false,
     autoHideMenuBar: true,
     title: displayTitle,
-    backgroundColor: getAppearanceBackgroundColor(appearance.resolvedTheme),
-    // macOS 通透窗体（2026-12-10 定稿）：vibrancy 材质透出壁纸，窗底色 = 半透明
-    // 材质染色（--win）；visualEffectState active = 窗口失焦材质不变。档位经真机
-    // 对比在 sidebar/under-window/hud 三档中定（Phase 4 验证通道）
+    // CloudDock 主界面为 100% 不透明实色面板，macOS 下使用纯实色底并关闭 vibrancy，
+    // 彻底避免 WindowServer 对隐藏在实色面板后的整窗区域做无效实时模糊合成（防止鼠标掉帧）
+    backgroundColor: themeSolidShell(appearance.resolvedTheme),
     ...(darwin
       ? {
-          vibrancy: 'under-window' as const,
-          visualEffectState: 'active' as const,
           titleBarStyle: 'hidden' as const,
           trafficLightPosition: { x: 14, y: 14 }
         }
@@ -577,7 +574,7 @@ function createWindow(): void {
   // 共用，L1 定案抽取）：F12 已归产品语义（唤起会话 DevTools），本层不做 F12/ESC 处理
   //（页面侧在 manager 的 before-input-event，shell 侧在 renderer keydown）
   installShellInputGuard(win.webContents)
-  registerMaterialWindow(win)
+  registerSolidShellWindow(win)
 
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.

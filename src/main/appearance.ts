@@ -39,6 +39,14 @@ export function registerMaterialWindow(window: BrowserWindow): void {
   materialWindows.add(window)
 }
 
+// 纯实色外壳窗登记（CloudDock 主窗渲染 100% 不透明背景，禁用 macOS vibrancy 避免
+// WindowServer 持续做无意义的底层高斯模糊合成导致鼠标掉帧；亮暗切换同步更新实色底）
+const solidShellWindows = new WeakSet<BrowserWindow>()
+
+export function registerSolidShellWindow(window: BrowserWindow): void {
+  solidShellWindows.add(window)
+}
+
 // 窗口首帧背景色的单源在 src/shared/themeSystems.ts：macOS = themeWindowMaterial
 //（vibrancy 材质之上的半透明染色，材质透出壁纸），Windows/Linux = themeSolidShell
 //（--win 的 RGB 实色外壳）。app.css 的 :root / 暗色块保留缺省值与之对账，两处
@@ -240,6 +248,10 @@ class NativeAppearanceController implements AppearanceController {
 
     for (const window of BrowserWindow.getAllWindows()) {
       if (transparentWindows.has(window) || webPopupWindows.has(window)) continue
+      if (solidShellWindows.has(window)) {
+        window.setBackgroundColor(themeSolidShell(snapshot.resolvedTheme))
+        continue
+      }
       // macOS：半透明材质染色只写给登记的材质窗（无材质的无边框工具窗不再被触碰，
       // issue 2026-12-10 子项 2）；Windows/Linux 实色外壳全窗同步不变
       if (process.platform === 'darwin' && !materialWindows.has(window)) continue

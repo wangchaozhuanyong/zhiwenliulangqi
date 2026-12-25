@@ -441,36 +441,85 @@ interface ActiveExternalInstance {
   syncDispatched: boolean
 }
 
-/**
- * macOS 下以独立 `--user-data-dir` 启动第二份正版 Chrome / FingerprintChromium 时，
- * 系统常把新窗口压在主窗口背后。通过 AppKit NSRunningApplication 按精确 PID 置顶，
- * 无需辅助功能权限，也不会误激活用户日常正在用的那份 Chrome。
- */
-function activateProcessWindowOnMac(pid: number | undefined, immediate = false): void {
-  if (process.platform !== 'darwin' || !pid || !Number.isInteger(pid) || pid <= 0) return
-  const script = `ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); if (a) { a.unhide(); a.activateWithOptions(3); }`
-  const runOnce = (): void => {
-    try {
-      execFile('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 2500 }, () => undefined)
-    } catch {
-      // 忽略置顶失败
-    }
-  }
-  if (immediate) {
-    runOnce()
-    setTimeout(runOnce, 180)
-  } else {
-    setTimeout(runOnce, 300)
-    setTimeout(runOnce, 950)
+let pendingMacActivationTimer: ReturnType<typeof setTimeout> | null = null
+let macActivationGen = 0
+
+function cancelPendingMacActivation(): void {
+  macActivationGen += 1
+  if (pendingMacActivationTimer) {
+    clearTimeout(pendingMacActivationTimer)
+    pendingMacActivationTimer = null
   }
 }
 
-/** macOS 批量静默隐藏其余托管浏览器进程（不进 Dock 最小化队列、不断登录态、无需辅助功能权限，切回时秒现） */
-function hideProcessWindowsOnMac(pids: number[]): Promise<void> {
+/**
+ * macOS 合并单次窗口显隐与置顶（替代原先连发多次 osascript 的延迟抢焦）：
+ * 1. 单次 JXA 调用同时完成「取消隐藏并置顶目标 PID + 隐藏其余后台窗口 PID」，减少 WindowServer 抖动；
+ * 2. 新操作或用户点回主窗口时会立刻取消未执行的延迟激活，避免延迟抢焦吞掉鼠标点击。
+ */
+function activateAndHideProcessWindowsOnMac(
+  targetPid: number | undefined,
+  hidePids: number[] = [],
+  opts?: { delayMs?: number }
+): Promise<void> {
+  if (process.platform !== 'darwin') return Promise.resolve()
+  const safeTarget =
+    typeof targetPid === 'number' && Number.isInteger(targetPid) && targetPid > 0 ? targetPid : 0
+  const safeHide = [
+    ...new Set(
+      hidePids.filter((p) => Number.isInteger(p) && p > 0 && p !== safeTarget)
+    )
+  ]
+  if (safeTarget === 0 && safeHide.length === 0) return Promise.resolve()
+
+  cancelPendingMacActivation()
+
+  const parts: string[] = ['ObjC.import("AppKit");']
+  if (safeTarget > 0) {
+    parts.push(
+      `const t = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${safeTarget}); if (t) { if (t.isHidden) t.unhide(); if (!t.isActive) t.activateWithOptions(3); }`
+    )
+  }
+  if (safeHide.length > 0) {
+    parts.push(
+      `for (const pid of [${safeHide.join(',')}]) { const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid); if (a && !a.isHidden) a.hide(); }`
+    )
+  }
+  const script = parts.join(' ')
+
+  const runOnce = (): Promise<void> =>
+    new Promise((resolve) => {
+      try {
+        execFile('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 2500 }, () => resolve())
+      } catch {
+        resolve()
+      }
+    })
+
+  const delayMs = opts?.delayMs ?? 0
+  if (delayMs > 0) {
+    return new Promise((resolve) => {
+      pendingMacActivationTimer = setTimeout(() => {
+        pendingMacActivationTimer = null
+        void runOnce().finally(resolve)
+      }, delayMs)
+    })
+  }
+  return runOnce()
+}
+
+/** macOS 单次按 PID 置顶窗口（单次执行、可被后续点击取消，绝不延迟连发抢焦） */
+function activateProcessWindowOnMac(pid: number | undefined, immediate = false): void {
+  void activateAndHideProcessWindowsOnMac(pid, [], { delayMs: immediate ? 0 : 420 })
+}
+
+/** macOS 单次批量置顶多个平铺/层叠窗口（避免为每个窗口单独派生 osascript） */
+function activateMultipleProcessWindowsOnMac(pids: number[]): Promise<void> {
   if (process.platform !== 'darwin') return Promise.resolve()
   const safePids = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))]
   if (safePids.length === 0) return Promise.resolve()
-  const script = `ObjC.import("AppKit"); for (const pid of [${safePids.join(',')}]) { const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid); if (a && !a.isHidden) a.hide(); }`
+  cancelPendingMacActivation()
+  const script = `ObjC.import("AppKit"); for (const pid of [${safePids.join(',')}]) { const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid); if (a) { if (a.isHidden) a.unhide(); a.activateWithOptions(3); } }`
   return new Promise((resolve) => {
     try {
       execFile('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 2500 }, () => resolve())
@@ -1172,15 +1221,16 @@ export function createAntiLeakModule(deps: {
   let splitBoundWindow: BrowserWindow | null = null
   let focusSyncBoundWindow: BrowserWindow | null = null
   let frontmostSyncInFlight: Promise<RunningBrowserWindowInfo[]> | null = null
+  let lastFrontmostSyncAt = 0
+  let lastExplicitFocusAt = 0
   let closingAllInProgress = false
 
   function isSingleFocusSplitEnabled(): boolean {
     return deps.storage.getCached().settings.splitDockSingleFocus !== false
   }
 
-  /** 分屏「单显联动」：激活某账号后，把其余运行中的真内核窗口静默收到后台保活（不关网页不掉线） */
-  async function hideOtherSplitDockBrowsers(activeSessionId: string): Promise<void> {
-    if (!splitDockActive || !isSingleFocusSplitEnabled()) return
+  function collectOtherSplitDockInstances(activeSessionId: string): ActiveExternalInstance[] {
+    if (!splitDockActive || !isSingleFocusSplitEnabled()) return []
     const others: ActiveExternalInstance[] = []
     for (const list of activeExternalInstances.values()) {
       for (const inst of list) {
@@ -1194,13 +1244,24 @@ export function createAntiLeakModule(deps: {
         }
       }
     }
-    if (others.length === 0) return
+    return others
+  }
+
+  /** 分屏「单显联动」：激活某账号后，把其余运行中的真内核窗口静默收到后台保活（macOS 合并为单次 osascript，避免连发抖动） */
+  async function activateAndSyncSplitDockWindow(
+    activeSessionId: string,
+    targetPid: number | undefined,
+    opts?: { delayMs?: number }
+  ): Promise<void> {
+    const others = collectOtherSplitDockInstances(activeSessionId)
     if (process.platform === 'darwin') {
-      const pids = others
+      const hidePids = others
         .map((x) => x.child.pid)
         .filter((p): p is number => typeof p === 'number' && p > 0)
-      await hideProcessWindowsOnMac(pids)
-    } else {
+      await activateAndHideProcessWindowsOnMac(targetPid, hidePids, opts)
+      return
+    }
+    if (others.length > 0) {
       await Promise.allSettled(others.map((inst) => minimizeCdpWindow(inst.cdpPort)))
     }
   }
@@ -1226,10 +1287,18 @@ export function createAntiLeakModule(deps: {
     }
   }
 
-  /** 反向检测当前屏幕上最靠前可见的托管浏览器，并同步更新运行顺序（防止多开手动点窗后填错目标） */
-  async function syncFrontmostExternal(): Promise<RunningBrowserWindowInfo[]> {
+  /** 反向检测当前屏幕上最靠前可见的托管浏览器，并同步更新运行顺序（内置冷却防频繁派生 osascript 冲击 WindowServer） */
+  async function syncFrontmostExternal(opts?: { passive?: boolean }): Promise<RunningBrowserWindowInfo[]> {
     const current = listRunning()
     if (current.length <= 1 || process.platform !== 'darwin') {
+      return current
+    }
+    const now = Date.now()
+    const cooldownMs = opts?.passive ? 1800 : 500
+    if (now - lastFrontmostSyncAt < cooldownMs) {
+      return current
+    }
+    if (opts?.passive && now - lastExplicitFocusAt < 1500) {
       return current
     }
     if (frontmostSyncInFlight) {
@@ -1253,6 +1322,7 @@ export function createAntiLeakModule(deps: {
         }
         if (pidToInst.size <= 1) return listRunning()
         const frontPid = await detectFrontmostManagedPidOnMac(new Set(pidToInst.keys()))
+        lastFrontmostSyncAt = Date.now()
         if (!frontPid) return listRunning()
         const hit = pidToInst.get(frontPid)
         const latest = listRunning()
@@ -1273,8 +1343,10 @@ export function createAntiLeakModule(deps: {
     if (!win || win.isDestroyed() || focusSyncBoundWindow === win) return
     focusSyncBoundWindow = win
     win.on('focus', () => {
+      // 用户主动点回左侧主窗口时，立即取消尚未触发的延迟置顶，防止吞掉当前鼠标点击
+      cancelPendingMacActivation()
       if (listRunning().length >= 2) {
-        void syncFrontmostExternal()
+        void syncFrontmostExternal({ passive: true })
       }
     })
     win.once('closed', () => {
@@ -1428,16 +1500,16 @@ export function createAntiLeakModule(deps: {
       const initialTarget =
         (preferredSessionId ? getRunningInstance(preferredSessionId) : null) ?? getRunningInstance()
       if (initialTarget) {
+        lastExplicitFocusAt = Date.now()
         const rightBounds = computeSplitRightBounds()
         if (rightBounds) {
           void setCdpWindowBounds(initialTarget.cdpPort, rightBounds)
             .catch(() => false)
             .finally(() => {
-              activateProcessWindowOnMac(initialTarget.pid, true)
-              void hideOtherSplitDockBrowsers(initialTarget.sessionId)
+              void activateAndSyncSplitDockWindow(initialTarget.sessionId, initialTarget.pid)
             })
         } else {
-          void hideOtherSplitDockBrowsers(initialTarget.sessionId)
+          void activateAndSyncSplitDockWindow(initialTarget.sessionId, initialTarget.pid)
         }
       }
       return getSplitDock()
@@ -1701,6 +1773,7 @@ export function createAntiLeakModule(deps: {
     const target = list[list.length - 1]
     if (!target) return false
     target.lastFocusedAt = Date.now()
+    lastExplicitFocusAt = target.lastFocusedAt
     broadcastRunningChanged()
     if (splitDockActive) {
       const rightBounds = computeSplitRightBounds()
@@ -1712,9 +1785,8 @@ export function createAntiLeakModule(deps: {
     } else {
       await restoreAndFocusCdpWindow(target.cdpPort).catch(() => false)
     }
-    // 仅把操作系统窗口提到前台，绝不强行切到 pages[0]（/json/list 第 0 项常是后台标签，强切会打断用户当前 2FA/账单/自动化标签）
-    activateProcessWindowOnMac(target.child.pid, true)
-    await hideOtherSplitDockBrowsers(sessionId)
+    // 单次合并「置顶当前窗口 + 静默收起其余后台窗」，绝不延迟重复抢焦，也不切用户当前标签页
+    await activateAndSyncSplitDockWindow(sessionId, target.child.pid)
     return true
   }
 
@@ -1795,9 +1867,7 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    for (const item of [...running].reverse()) {
-      activateProcessWindowOnMac(item.pid)
-    }
+    void activateMultipleProcessWindowsOnMac([...running].reverse().map((item) => item.pid))
     return { ok: arrangedCount > 0, arrangedCount }
   }
 
@@ -3330,6 +3400,7 @@ export function createAntiLeakModule(deps: {
       if (!mustWaitExit) {
         liveSameProfile.emptyPagePolls = 0
         liveSameProfile.lastFocusedAt = Date.now()
+        lastExplicitFocusAt = liveSameProfile.lastFocusedAt
         broadcastRunningChanged()
         if (splitDockActive) {
           const rightBounds = computeSplitRightBounds()
@@ -3349,8 +3420,7 @@ export function createAntiLeakModule(deps: {
         if (isFpKernel && !existsSync(join(profileDir, DEFAULT_GOOGLE_SEARCH_MARKER))) {
           void ensureDefaultGoogleSearchForFpProfile(liveSameProfile.cdpPort, profileDir)
         }
-        activateProcessWindowOnMac(liveSameProfile.child.pid, true)
-        void hideOtherSplitDockBrowsers(sessionId)
+        void activateAndSyncSplitDockWindow(sessionId, liveSameProfile.child.pid)
         let localProxyPort: number | undefined
         if (wantProxyMode === 'bridged') {
           localProxyPort =
@@ -3442,13 +3512,16 @@ export function createAntiLeakModule(deps: {
         stdio: 'ignore'
       })
       attachMainWindowFocusSync(deps.getMainWindow?.())
-      activateProcessWindowOnMac(child.pid)
+      lastExplicitFocusAt = Date.now()
+      const launchGen = ++macActivationGen
       if (splitRightBounds) {
-        // 既有 Profile 可能在 Default/Preferences 里记住了上次的窗口坐标，补一轮 CDP 精确贴齐右侧区域
+        // 既有 Profile 可能在 Default/Preferences 里记住了上次的窗口坐标，贴齐右侧后合并执行单次置顶与隐藏后台窗
         void applySplitBoundsWithRetry(cdpPort, splitRightBounds).finally(() => {
-          activateProcessWindowOnMac(child.pid)
-          void hideOtherSplitDockBrowsers(sessionId)
+          if (macActivationGen !== launchGen) return
+          void activateAndSyncSplitDockWindow(sessionId, child.pid)
         })
+      } else {
+        activateProcessWindowOnMac(child.pid)
       }
 
       const launchedAt = Date.now()
@@ -3494,7 +3567,6 @@ export function createAntiLeakModule(deps: {
             // ignore
           }
         }
-        activateProcessWindowOnMac(child.pid)
       }
 
       if (isFpKernel && !existsSync(join(profileDir, DEFAULT_GOOGLE_SEARCH_MARKER))) {
@@ -3527,7 +3599,7 @@ export function createAntiLeakModule(deps: {
           .finally(() => {
             pollInFlight = false
           })
-      }, 2200)
+      }, 5000)
       inst.pollTimer.unref?.()
 
       const existingList = activeExternalInstances.get(sessionId) ?? []

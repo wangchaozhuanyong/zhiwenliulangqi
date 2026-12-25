@@ -371,7 +371,7 @@ export async function activateCdpTab(port: number, targetId: string): Promise<bo
   }
 }
 
-/** 设置外置真实浏览器窗口的屏幕坐标与尺寸（用于一键宫格平铺 / 瀑布层叠排列） */
+/** 设置外置真实浏览器窗口的屏幕坐标与尺寸（带幂等跳过：已对齐且非最小化时不触发无谓重排与 WindowServer 重绘） */
 export async function setCdpWindowBounds(
   port: number,
   bounds: { left: number; top: number; width: number; height: number }
@@ -386,21 +386,54 @@ export async function setCdpWindowBounds(
       (t) => (t.type === 'page' || t.type === 'app') && typeof t.targetId === 'string'
     )
     if (!pageTarget?.targetId) return false
-    const winRes = await browser.send<{ windowId?: number }>('Browser.getWindowForTarget', {
+    const winRes = await browser.send<{
+      windowId?: number
+      bounds?: {
+        left?: number
+        top?: number
+        width?: number
+        height?: number
+        windowState?: string
+      }
+    }>('Browser.getWindowForTarget', {
       targetId: pageTarget.targetId
     })
     if (typeof winRes.windowId !== 'number') return false
-    await browser.send('Browser.setWindowBounds', {
-      windowId: winRes.windowId,
-      bounds: { windowState: 'normal' }
-    })
+
+    const targetLeft = Math.round(bounds.left)
+    const targetTop = Math.round(bounds.top)
+    const targetWidth = Math.max(480, Math.round(bounds.width))
+    const targetHeight = Math.max(360, Math.round(bounds.height))
+    const cur = winRes.bounds
+    const isNormal = !cur?.windowState || cur.windowState === 'normal'
+    const alreadyAligned =
+      isNormal &&
+      typeof cur?.left === 'number' &&
+      typeof cur?.top === 'number' &&
+      typeof cur?.width === 'number' &&
+      typeof cur?.height === 'number' &&
+      Math.abs(cur.left - targetLeft) <= 2 &&
+      Math.abs(cur.top - targetTop) <= 2 &&
+      Math.abs(cur.width - targetWidth) <= 2 &&
+      Math.abs(cur.height - targetHeight) <= 2
+
+    if (alreadyAligned) {
+      return true
+    }
+
+    if (!isNormal) {
+      await browser.send('Browser.setWindowBounds', {
+        windowId: winRes.windowId,
+        bounds: { windowState: 'normal' }
+      })
+    }
     await browser.send('Browser.setWindowBounds', {
       windowId: winRes.windowId,
       bounds: {
-        left: Math.round(bounds.left),
-        top: Math.round(bounds.top),
-        width: Math.max(480, Math.round(bounds.width)),
-        height: Math.max(360, Math.round(bounds.height)),
+        left: targetLeft,
+        top: targetTop,
+        width: targetWidth,
+        height: targetHeight,
         windowState: 'normal'
       }
     })
