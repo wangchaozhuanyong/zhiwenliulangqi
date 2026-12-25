@@ -72,25 +72,27 @@ export function extractAccountIdFromEmail(email: string): string {
   return idx > 0 ? email.slice(0, idx).trim().toLowerCase() : email.trim().toLowerCase()
 }
 
-/** 构造服务账号相关官方 Google Cloud Console HTTPS 地址（绝不接收渲染层任意 URL） */
+/** 构造服务账号相关官方 Google Cloud Console HTTPS 地址（统一 &hl=en，避免中英切换触发整页重载且确保双角色 100% 可检索） */
 export const VT_SA_OFFICIAL_URLS = {
-  billingProjects: (): string => 'https://console.cloud.google.com/billing/projects?hl=zh-CN',
-  projectCreate: (): string => 'https://console.cloud.google.com/projectcreate?hl=zh-CN',
+  resourceManager: (): string => 'https://console.cloud.google.com/cloud-resource-manager?hl=en',
+  vertexApiLibrary: (projectId: string): string =>
+    `https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=${encodeURIComponent(projectId)}&hl=en`,
+  billingProjects: (): string => 'https://console.cloud.google.com/billing/projects?hl=en',
+  projectCreate: (): string => 'https://console.cloud.google.com/projectcreate?hl=en',
   billingLinkedAccount: (projectId: string): string =>
-    `https://console.cloud.google.com/billing/linkedaccount?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+    `https://console.cloud.google.com/billing/linkedaccount?project=${encodeURIComponent(projectId)}&hl=en`,
   serviceAccountsList: (projectId: string): string =>
-    `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
-  // 创建服务账号与 IAM 授权页强制英文（&hl=en），确保 Google 角色选择器稳定搜出 Agent Platform User 与 Service Usage Consumer
+    `https://console.cloud.google.com/iam-admin/serviceaccounts?project=${encodeURIComponent(projectId)}&hl=en`,
   serviceAccountCreate: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/serviceaccounts/create?project=${encodeURIComponent(projectId)}&hl=en`,
   projectIamEn: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}&hl=en`,
   serviceAccountKeys: (projectId: string, saEmailOrId: string): string =>
-    `https://console.cloud.google.com/iam-admin/serviceaccounts/details/${encodeURIComponent(saEmailOrId)}/keys?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+    `https://console.cloud.google.com/iam-admin/serviceaccounts/details/${encodeURIComponent(saEmailOrId)}/keys?project=${encodeURIComponent(projectId)}&hl=en`,
   orgPolicyManagedDisableSaKey: (projectId: string): string =>
-    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-managed-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`,
+    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-managed-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=en`,
   orgPolicyLegacyDisableSaKey: (projectId: string): string =>
-    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=zh-CN`
+    `https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation?project=${encodeURIComponent(projectId)}&hl=en`
 } as const
 
 /** 为自动导出生成按邮箱隔离的桌面输出目录段（安全清洗目录名，保留 @ 与 .，防路径穿越） */

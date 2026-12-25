@@ -215,7 +215,7 @@ export async function inspectServiceAccountsListPage(
   }
 }
 
-/** 在「创建服务账号」页面填写表单、点击「创建并继续」并授予 roles/aiplatform.user（Vertex AI User） */
+/** 在「创建服务账号」页面等待表单挂载、填写名称与 ID 并点击「创建并继续」 */
 export async function fillAndCreateServiceAccountStep1(
   wc: WebContents,
   opts: { accountId: string; displayName: string }
@@ -229,8 +229,55 @@ export async function fillAndCreateServiceAccountStep1(
     const visible = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const isTopSearchInput = (el) => {
+      if (el.closest('header, [role="banner"], cfc-search-box, cfc-platform-bar, .pcc-platform-bar, [role="search"]')) {
+        return true;
+      }
+      const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+      return /resources,\\s*docs|搜索资源|搜尋資源|search\\s*\\(\\/\\)/.test(ph);
+    };
+    const getInputMeta = (el) => {
+      const labelledBy = el.getAttribute('aria-labelledby') || '';
+      const labelledTxt = labelledBy
+        ? labelledBy
+            .split(/\\s+/)
+            .map((id) => document.getElementById(id)?.textContent?.trim() || '')
+            .filter(Boolean)
+            .join(' ')
+        : '';
+      let labelFor = '';
+      if (el.id) {
+        try {
+          labelFor = document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.textContent?.trim() || '';
+        } catch {}
+      }
+      const ff = el.closest('mat-form-field, .cfc-form-field, cfc-form-field');
+      const ffLabel = ff
+        ? ((ff.querySelector('mat-label, label, .mat-mdc-floating-label')?.textContent || ff.innerText || '')
+            .replace(/\\s+/g, ' ')
+            .trim()
+            .slice(0, 120))
+        : '';
+      return [
+        el.getAttribute('aria-label') || '',
+        labelledTxt,
+        labelFor,
+        el.getAttribute('formcontrolname') || '',
+        el.getAttribute('name') || '',
+        el.id || '',
+        el.getAttribute('placeholder') || '',
+        ffLabel
+      ]
+        .join(' ')
+        .toLowerCase();
+    };
+    const getFormInputs = () =>
+      [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(
+        (el) => visible(el) && !el.disabled && !el.readOnly && !isTopSearchInput(el)
+      );
     const setVal = (input, val) => {
       const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -242,42 +289,55 @@ export async function fillAndCreateServiceAccountStep1(
       input.blur();
     };
 
-    const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
-    const nameInput = inputs.find((el) => {
-      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('formcontrolname') || '') + ' ' + (el.id || '')).toLowerCase();
-      return /display.?name|service.?account.?name|名称|名稱/.test(label);
-    }) || inputs[0];
+    // 轮询等待 Angular 建号表单渲染完成（最多 14 秒，彻底避免切页/语言加载慢导致误报找不到输入框）
+    let nameInput = null;
+    for (let attempt = 0; attempt < 28; attempt += 1) {
+      const inputs = getFormInputs();
+      nameInput =
+        inputs.find((el) => /display.?name|service.?account.?name|服务账号名称|服務帳戶名稱|名称|名稱/.test(getInputMeta(el))) ||
+        (inputs.length >= 2 ? inputs[0] : null);
+      if (nameInput) break;
+      await wait(500);
+    }
 
     if (!nameInput) {
       return { ok: false, reason: 'not_found', detail: '未找到服务账号名称输入框' };
     }
     setVal(nameInput, ${nameLit});
-    await wait(350);
+    await wait(450);
 
-    const refreshedInputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
-    const idInput = refreshedInputs.find((el) => {
-      if (el === nameInput) return false;
-      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('formcontrolname') || '') + ' ' + (el.id || '')).toLowerCase();
-      return /account.?id|id|标识符|識別碼/.test(label);
-    }) || refreshedInputs[1];
+    const refreshedInputs = getFormInputs();
+    const idInput =
+      refreshedInputs.find((el) => {
+        if (el === nameInput) return false;
+        return /account.?id|服务账号\\s*id|服務帳戶\\s*id|标识符|識別碼|\\bid\\b/.test(getInputMeta(el));
+      }) || refreshedInputs.find((el) => el !== nameInput);
 
     if (idInput) {
       setVal(idInput, ${idLit});
-      await wait(350);
+      await wait(550);
     }
 
-    const submitButtons = [...document.querySelectorAll('button')].filter((el) => {
-      if (!visible(el)) return false;
-      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
-      return /创建并继续|建立並繼續|create and continue/i.test(txt);
-    });
-    if (submitButtons.length === 0) {
+    // 等待 Angular 完成 ID 合法性与唯一性异步校验（最多 4 秒）
+    let btn = null;
+    for (let bPoll = 0; bPoll < 10; bPoll += 1) {
+      const submitButtons = [...document.querySelectorAll('button')].filter((el) => {
+        if (!visible(el)) return false;
+        const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+        return /创建并继续|建立並繼續|create and continue/i.test(txt);
+      });
+      if (submitButtons.length > 1) {
+        return { ok: false, reason: 'ambiguous', detail: '匹配到多个「创建并继续」按钮' };
+      }
+      if (submitButtons.length === 1) {
+        btn = submitButtons[0];
+        if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') break;
+      }
+      await wait(400);
+    }
+    if (!btn) {
       return { ok: false, reason: 'not_found', detail: '未找到「创建并继续」按钮' };
     }
-    if (submitButtons.length > 1) {
-      return { ok: false, reason: 'ambiguous', detail: '匹配到多个「创建并继续」按钮' };
-    }
-    const btn = submitButtons[0];
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
       return { ok: false, reason: 'disabled', detail: '「创建并继续」按钮处于禁用态（可能 ID 已存在或无权创建）' };
     }
@@ -357,25 +417,41 @@ export async function grantVertexRoleAndFinishSaCreate(
 
     const pickRoleSpec = async (spec, isAdditional) => {
       if (isAdditional) {
-        const addBtns = [...document.querySelectorAll('button, [role="button"], a')].filter((el) => {
-          if (!visible(el)) return false;
-          const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
-          return /添加其他角色|新增其他角色|添加另一个角色|add\\s*another\\s*role/i.test(txt);
-        });
-        const topAdd = addBtns.filter((b) => !addBtns.some((o) => o !== b && o.contains(b)));
-        if (topAdd.length === 0) {
-          return { ok: false, reason: 'not_found', detail: '未找到「添加其他角色」按钮' };
+        let addBtn = null;
+        for (let aPoll = 0; aPoll < 12; aPoll += 1) {
+          const addBtns = [...document.querySelectorAll('button, [role="button"], a')].filter((el) => {
+            if (!visible(el)) return false;
+            const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+            return /添加其他角色|新增其他角色|添加另一个角色|add\\s*another\\s*role/i.test(txt);
+          });
+          const topAdd = addBtns.filter((b) => !addBtns.some((o) => o !== b && o.contains(b)));
+          if (topAdd.length > 0 && !topAdd[0].disabled && topAdd[0].getAttribute('aria-disabled') !== 'true') {
+            addBtn = topAdd[0];
+            break;
+          }
+          await wait(350);
         }
-        topAdd[0].click();
+        if (!addBtn) {
+          return { ok: false, reason: 'not_found', detail: '未找到可用的「添加其他角色」按钮' };
+        }
+        addBtn.click();
         await wait(600);
       }
 
-      const roleTriggers = [...document.querySelectorAll('button, [role="combobox"], [role="button"], input')].filter((el) => {
-        if (!visible(el)) return false;
-        const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).replace(/\\s+/g, ' ').trim();
-        return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
-      });
-      const roleTrigger = roleTriggers[roleTriggers.length - 1];
+      // 轮询等待第 2 步权限面板展开及「Select a role」控件渲染（最多 12 秒）
+      let roleTrigger = null;
+      for (let tPoll = 0; tPoll < 24; tPoll += 1) {
+        const roleTriggers = [...document.querySelectorAll('button, [role="combobox"], [role="button"], input')].filter((el) => {
+          if (!visible(el)) return false;
+          const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).replace(/\\s+/g, ' ').trim();
+          return /选择角色|選取角色|select\\s*a\\s*role/i.test(txt);
+        });
+        if (roleTriggers.length > 0) {
+          roleTrigger = roleTriggers[roleTriggers.length - 1];
+          break;
+        }
+        await wait(500);
+      }
       if (!roleTrigger) {
         return { ok: false, reason: 'not_found', detail: '未找到「选择角色」下拉控件（目标：' + spec.display + '）' };
       }
@@ -1050,21 +1126,49 @@ export async function createNewGoogleCloudProjectOnce(
       const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
+    const isTopSearchInput = (el) => {
+      if (el.closest('header, [role="banner"], cfc-search-box, cfc-platform-bar, .pcc-platform-bar, [role="search"]')) {
+        return true;
+      }
+      const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+      return /resources,\\s*docs|搜索资源|搜尋資源|search\\s*\\(\\/\\)/.test(ph);
+    };
+    const getInputMeta = (el) => {
+      const labelledBy = el.getAttribute('aria-labelledby') || '';
+      const labelledTxt = labelledBy
+        ? labelledBy
+            .split(/\\s+/)
+            .map((id) => document.getElementById(id)?.textContent?.trim() || '')
+            .filter(Boolean)
+            .join(' ')
+        : '';
+      const ff = el.closest('mat-form-field, .cfc-form-field, cfc-form-field');
+      const ffLabel = ff ? (ff.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120) : '';
+      return [
+        el.getAttribute('aria-label') || '',
+        labelledTxt,
+        el.getAttribute('formcontrolname') || '',
+        el.id || '',
+        el.getAttribute('placeholder') || '',
+        ffLabel
+      ]
+        .join(' ')
+        .toLowerCase();
+    };
 
-    const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
-    const nameInput =
-      inputs.find((el) => {
-        const lbl = (
-          (el.getAttribute('aria-label') || '') +
-          ' ' +
-          (el.getAttribute('formcontrolname') || '') +
-          ' ' +
-          (el.id || '') +
-          ' ' +
-          (el.getAttribute('placeholder') || '')
-        ).toLowerCase();
-        return /project.?name|项目名称|專案名稱|name/.test(lbl);
-      }) || inputs[0];
+    // 轮询等待新建项目名称输入框挂载（最多 14 秒）
+    let nameInput = null;
+    for (let attempt = 0; attempt < 28; attempt += 1) {
+      const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')].filter(
+        (el) => visible(el) && !el.disabled && !el.readOnly && !isTopSearchInput(el)
+      );
+      nameInput =
+        inputs.find((el) => /project.?name|项目名称|專案名稱|\\bname\\b/.test(getInputMeta(el))) ||
+        inputs[0] ||
+        null;
+      if (nameInput) break;
+      await wait(500);
+    }
 
     if (!nameInput) {
       return { ok: false, predictedProjectId: null, reason: 'not_found', detail: '未找到新建项目名称输入框' };

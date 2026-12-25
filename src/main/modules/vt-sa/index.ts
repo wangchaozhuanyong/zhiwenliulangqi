@@ -484,7 +484,7 @@ export function createVtSaModule(deps: {
     let discovery = null as Awaited<ReturnType<typeof inspectProjectsOnConsole>> | null
     for (let attempt = 0; attempt <= READ_RETRY_LIMIT; attempt += 1) {
       if (signal.aborted) return false
-      const nav = await guard.navigateLockedTab(VT_OFFICIAL_URLS.resourceManager(), signal)
+      const nav = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.resourceManager(), signal)
       if (!nav.ok) {
         pauseTask(mapGuardReason(nav.reason), nav.detail)
         return false
@@ -763,7 +763,7 @@ export function createVtSaModule(deps: {
       }
 
       // 2. 兜底读 /cloud-resource-manager + 项目选择器，合并补全尚未出现在结算页的健康项目，同时同步过滤异常/待删除项
-      const navRm = await guard.navigateLockedTab(VT_OFFICIAL_URLS.resourceManager(), signal)
+      const navRm = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.resourceManager(), signal)
       if (!navRm.ok) {
         if (activeFromBilling.length > 0) {
           sortBatchProjects(activeFromBilling)
@@ -1107,7 +1107,7 @@ export function createVtSaModule(deps: {
     const inspectApiLoop = async (): Promise<boolean> => {
       for (let attempt = 0; attempt <= READ_RETRY_LIMIT; attempt += 1) {
         if (signal.aborted) return false
-        const nav = await guard.navigateLockedTab(VT_OFFICIAL_URLS.vertexApiLibrary(projectId), signal)
+        const nav = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.vertexApiLibrary(projectId), signal)
         if (!nav.ok) {
           pauseTask(mapGuardReason(nav.reason), nav.detail)
           return false
@@ -2588,7 +2588,7 @@ export function createVtSaModule(deps: {
           )
         : currentTask.projectId
           ? VT_SA_OFFICIAL_URLS.serviceAccountsList(currentTask.projectId)
-          : VT_OFFICIAL_URLS.resourceManager()
+          : VT_SA_OFFICIAL_URLS.resourceManager()
 
     const relocked = await guard.relockForResume(
       currentTask.sessionId,
