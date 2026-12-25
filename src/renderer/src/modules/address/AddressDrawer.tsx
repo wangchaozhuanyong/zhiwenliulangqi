@@ -160,9 +160,13 @@ export default function AddressDrawer(): React.JSX.Element {
   const [savingDraft, setSavingDraft] = useState(false)
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const canFill = runningBrowsers.length > 0
+  // 始终显示「填入」按钮；若当前无运行中浏览器则复制并明确提示
+  const canFill = true
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
-  const primaryRunningBrowser = runningBrowsers[0] ?? null
+  const primaryRunningBrowser =
+    (activeSessionId ? runningBrowsers.find((x) => x.sessionId === activeSessionId) : null) ??
+    runningBrowsers[0] ??
+    null
   const primaryRunningName = primaryRunningBrowser
     ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
     : ''
@@ -244,7 +248,7 @@ export default function AddressDrawer(): React.JSX.Element {
   }
 
   const handleFill = async (key: string, value: string): Promise<void> => {
-    const res = await fillAddressText(value)
+    const res = await fillAddressText(value, activeSessionId)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
@@ -252,6 +256,8 @@ export default function AddressDrawer(): React.JSX.Element {
     flashCopied(key)
     if (res.inserted) {
       message.success('已填入当前网页输入框并复制')
+    } else if (res.reason === 'no-running-browser') {
+      message.info('已复制到剪贴板（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）')
     } else {
       message.info('已复制到剪贴板（请先点中网页输入框即可自动填入）')
     }

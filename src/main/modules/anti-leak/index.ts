@@ -47,7 +47,6 @@ import {
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
 import {
-  activateCdpTab,
   createCdpTab,
   listCdpPageTargets,
   restoreAndFocusCdpWindow,
@@ -1263,11 +1262,8 @@ export function createAntiLeakModule(deps: {
     } else {
       await restoreAndFocusCdpWindow(target.cdpPort).catch(() => false)
     }
+    // 仅把操作系统窗口提到前台，绝不强行切到 pages[0]（/json/list 第 0 项常是后台标签，强切会打断用户当前 2FA/账单/自动化标签）
     activateProcessWindowOnMac(target.child.pid, true)
-    const pages = await listCdpPageTargets(target.cdpPort, 2000)
-    if (pages[0]?.id) {
-      await activateCdpTab(target.cdpPort, pages[0].id)
-    }
     return true
   }
 
@@ -2851,11 +2847,6 @@ export function createAntiLeakModule(deps: {
         if (sanitizedInputUrls.length > 0) {
           for (const u of sanitizedInputUrls) {
             await createCdpTab(liveSameProfile.cdpPort, u, { activate: true })
-          }
-        } else {
-          const pages = await listCdpPageTargets(liveSameProfile.cdpPort, 2000)
-          if (pages[0]?.id) {
-            await activateCdpTab(liveSameProfile.cdpPort, pages[0].id)
           }
         }
         activateProcessWindowOnMac(liveSameProfile.child.pid, true)

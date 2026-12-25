@@ -248,8 +248,8 @@ export interface CloudDockPreloadApi {
     revealSecret: (id: string) => Promise<RevealTwoFaSecretResult>
     batchImport: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
     exportUris: () => Promise<ExportTwoFaResult>
-    fillActive: (id: string) => Promise<FillTwoFaResult>
-    fillCode: (code: string) => Promise<FillTwoFaResult>
+    fillActive: (id: string, preferredSessionId?: string | null) => Promise<FillTwoFaResult>
+    fillCode: (code: string, preferredSessionId?: string | null) => Promise<FillTwoFaResult>
     onChanged: (callback: (items: TwoFaLiveItem[]) => void) => () => void
   }
   address: {
@@ -259,7 +259,7 @@ export interface CloudDockPreloadApi {
     createSaved: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
     updateSaved: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
     deleteSaved: (id: string) => Promise<SavedAddressActionResult>
-    fillText: (text: string) => Promise<FillAddressFieldResult>
+    fillText: (text: string, preferredSessionId?: string | null) => Promise<FillAddressFieldResult>
     onSavedChanged: (callback: (items: SavedAddressRecord[]) => void) => () => void
   }
   telegram: {
@@ -528,8 +528,10 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       revealSecret: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.revealSecret, id),
       batchImport: (payload) => ipcRenderer.invoke(TWO_FA_CHANNELS.batchImport, payload),
       exportUris: () => ipcRenderer.invoke(TWO_FA_CHANNELS.exportUris),
-      fillActive: (id) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillActive, id),
-      fillCode: (code) => ipcRenderer.invoke(TWO_FA_CHANNELS.fillCode, code),
+      fillActive: (id, preferredSessionId) =>
+        ipcRenderer.invoke(TWO_FA_CHANNELS.fillActive, id, preferredSessionId),
+      fillCode: (code, preferredSessionId) =>
+        ipcRenderer.invoke(TWO_FA_CHANNELS.fillCode, code, preferredSessionId),
       onChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, items: TwoFaLiveItem[]): void => {
           callback(items)
@@ -545,7 +547,8 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       createSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.createSaved, payload),
       updateSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.updateSaved, payload),
       deleteSaved: (id) => ipcRenderer.invoke(ADDRESS_CHANNELS.deleteSaved, id),
-      fillText: (text) => ipcRenderer.invoke(ADDRESS_CHANNELS.fillText, text),
+      fillText: (text, preferredSessionId) =>
+        ipcRenderer.invoke(ADDRESS_CHANNELS.fillText, text, preferredSessionId),
       onSavedChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, items: SavedAddressRecord[]): void => {
           callback(items)

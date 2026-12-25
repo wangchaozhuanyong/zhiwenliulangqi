@@ -117,6 +117,7 @@ export interface FillTwoFaResult {
   ok: boolean
   code?: string
   inserted?: boolean
+  reason?: string
   error?: string
 }
 

@@ -784,6 +784,7 @@ export function createAddressModule(deps: {
   getMainWindow: () => BrowserWindow | null
   getActiveWebContents: () => WebContents | null
   getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
+  listRunningBrowsers?: () => RunningBrowserWindowInfo[]
   focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): AddressModule {
   function listCountries(): AddressCountryOption[] {
@@ -1002,25 +1003,58 @@ export function createAddressModule(deps: {
     return { ok: true, items }
   }
 
-  async function fillText(text: string): Promise<FillAddressFieldResult> {
+  async function fillText(
+    text: string,
+    preferredSessionId?: string | null
+  ): Promise<FillAddressFieldResult> {
     const clean = typeof text === 'string' ? text : ''
     if (!clean) return { ok: false, error: '内容为空' }
     clipboard.writeText(clean)
 
-    const running = deps.getTargetRunningBrowser?.() ?? null
-    if (running) {
-      const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'text', async () => {
-        await deps.focusRunningBrowser?.(running.sessionId)
-      })
-      return { ok: true, inserted: res.inserted }
+    const all = deps.listRunningBrowsers?.() ?? []
+    const ordered: RunningBrowserWindowInfo[] = []
+    const seen = new Set<string>()
+    if (preferredSessionId) {
+      const hit =
+        all.find((x) => x.sessionId === preferredSessionId) ??
+        deps.getTargetRunningBrowser?.(preferredSessionId) ??
+        null
+      if (hit) {
+        seen.add(hit.sessionId)
+        ordered.push(hit)
+      }
+    }
+    for (const inst of all) {
+      if (!seen.has(inst.sessionId)) {
+        seen.add(inst.sessionId)
+        ordered.push(inst)
+      }
+    }
+    if (ordered.length === 0) {
+      const fallback = deps.getTargetRunningBrowser?.()
+      if (fallback) ordered.push(fallback)
+    }
+
+    if (ordered.length > 0) {
+      let lastReason: string | undefined
+      for (const running of ordered) {
+        const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'text', async () => {
+          await deps.focusRunningBrowser?.(running.sessionId)
+        })
+        if (res.inserted) {
+          return { ok: true, inserted: true }
+        }
+        lastReason = res.reason
+      }
+      return { ok: true, inserted: false, reason: lastReason || 'no-target' }
     }
 
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {
-      return { ok: true, inserted: false }
+      return { ok: true, inserted: false, reason: 'no-running-browser' }
     }
     const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'text')
-    return { ok: true, inserted: res.inserted }
+    return { ok: true, inserted: res.inserted, reason: res.reason }
   }
 
   async function onSessionsDeleted(ids: string[]): Promise<void> {
@@ -1067,10 +1101,13 @@ export function createAddressModule(deps: {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return deleteSaved(id)
     })
-    ipcMain.handle(ADDRESS_CHANNELS.fillText, (e, text: string) => {
-      assertMainWindowSender(e.sender, deps.getMainWindow)
-      return fillText(text)
-    })
+    ipcMain.handle(
+      ADDRESS_CHANNELS.fillText,
+      (e, text: string, preferredSessionId?: string | null) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return fillText(text, preferredSessionId)
+      }
+    )
   }
 
   return {

@@ -156,9 +156,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   const refreshingRolloverRef = useRef(false)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const canFill = runningBrowsers.length > 0
+  // 始终显示「填入」按钮；若当前尚无运行中的真内核浏览器，点击时自动复制并明确引导打开账号
+  const canFill = true
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
-  const primaryRunningBrowser = runningBrowsers[0] ?? null
+  const primaryRunningBrowser =
+    (activeSessionId ? runningBrowsers.find((x) => x.sessionId === activeSessionId) : null) ??
+    runningBrowsers[0] ??
+    null
   const primaryRunningName = primaryRunningBrowser
     ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
     : ''
@@ -415,7 +419,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const handleFillInstantCode = async (): Promise<void> => {
     const otp = getInstantDisplayOtp()
     if (!otp) return
-    const res = await fillTwoFaCode(otp.code)
+    const res = await fillTwoFaCode(otp.code, activeSessionId)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
@@ -423,8 +427,12 @@ export default function TwoFaDrawer(): React.JSX.Element {
     flashCopied('__instant__')
     if (res.inserted) {
       message.success(`已填入并复制验证码 ${formatOtpCode(otp.code)}`)
+    } else if (res.reason === 'no-running-browser') {
+      message.info(
+        `已复制验证码 ${formatOtpCode(otp.code)}（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）`
+      )
     } else {
-      message.info(`已复制验证码 ${formatOtpCode(otp.code)}（未检测到验证码框，请先点中网页输入框再填入）`)
+      message.info(`已复制验证码 ${formatOtpCode(otp.code)}（当前浏览器页面未找到验证码框，请先点中输入框再点填入）`)
     }
   }
 
@@ -495,7 +503,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
   }
 
   const handleFillActive = async (item: TwoFaLiveItem): Promise<void> => {
-    const res = await fillActiveTwoFa(item.id)
+    const res = await fillActiveTwoFa(item.id, activeSessionId)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
@@ -503,9 +511,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
     flashCopied(item.id)
     if (res.inserted) {
       message.success(`已填入并复制验证码 ${formatOtpCode(res.code || '')}`)
+    } else if (res.reason === 'no-running-browser') {
+      message.info(
+        `已复制验证码 ${formatOtpCode(res.code || '')}（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）`
+      )
     } else {
       message.info(
-        `已复制验证码 ${formatOtpCode(res.code || '')}（请先点中网页输入框即可自动填入）`
+        `已复制验证码 ${formatOtpCode(res.code || '')}（当前浏览器页面未找到验证码框，请先点中输入框即可自动填入）`
       )
     }
   }

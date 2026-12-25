@@ -237,8 +237,8 @@ interface CloudDockState {
   revealTwoFaSecret: (id: string) => Promise<RevealTwoFaSecretResult>
   batchImportTwoFa: (payload: BatchImportTwoFaPayload) => Promise<BatchImportTwoFaResult>
   exportTwoFaUris: () => Promise<ExportTwoFaResult>
-  fillActiveTwoFa: (id: string) => Promise<FillTwoFaResult>
-  fillTwoFaCode: (code: string) => Promise<FillTwoFaResult>
+  fillActiveTwoFa: (id: string, preferredSessionId?: string | null) => Promise<FillTwoFaResult>
+  fillTwoFaCode: (code: string, preferredSessionId?: string | null) => Promise<FillTwoFaResult>
   // Phase 8 Multi-Country Address Generator & Favorite Addresses Actions
   listAddressCountries: () => Promise<AddressCountryOption[]>
   generateAddress: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
@@ -246,7 +246,10 @@ interface CloudDockState {
   createSavedAddress: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
   updateSavedAddress: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
   deleteSavedAddress: (id: string) => Promise<SavedAddressActionResult>
-  fillAddressText: (text: string) => Promise<FillAddressFieldResult>
+  fillAddressText: (
+    text: string,
+    preferredSessionId?: string | null
+  ) => Promise<FillAddressFieldResult>
   // Phase 9 Telegram Auto Notifications & Group Alerts
   updateTelegramConfig: (payload: TelegramUpdateConfigPayload) => Promise<TelegramNotifyConfig>
   clearTelegramLogs: () => Promise<TelegramDeliveryLogEntry[]>
@@ -948,12 +951,12 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     return window.api.cloudDock.twoFa.exportUris()
   },
 
-  fillActiveTwoFa: async (id) => {
-    return window.api.cloudDock.twoFa.fillActive(id)
+  fillActiveTwoFa: async (id, preferredSessionId) => {
+    return window.api.cloudDock.twoFa.fillActive(id, preferredSessionId)
   },
 
-  fillTwoFaCode: async (code) => {
-    return window.api.cloudDock.twoFa.fillCode(code)
+  fillTwoFaCode: async (code, preferredSessionId) => {
+    return window.api.cloudDock.twoFa.fillCode(code, preferredSessionId)
   },
 
   listAddressCountries: async () => {
@@ -988,8 +991,8 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     return res
   },
 
-  fillAddressText: async (text) => {
-    return window.api.cloudDock.address.fillText(text)
+  fillAddressText: async (text, preferredSessionId) => {
+    return window.api.cloudDock.address.fillText(text, preferredSessionId)
   },
 
   updateTelegramConfig: async (payload) => {

@@ -196,6 +196,7 @@ export async function registerCloudDockModules(deps: {
     getMainWindow: deps.getMainWindow,
     getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
     getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
+    listRunningBrowsers: () => antiLeak.listRunning(),
     focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 
@@ -204,6 +205,7 @@ export async function registerCloudDockModules(deps: {
     getMainWindow: deps.getMainWindow,
     getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
     getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
+    listRunningBrowsers: () => antiLeak.listRunning(),
     focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 

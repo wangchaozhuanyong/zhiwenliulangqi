@@ -172,6 +172,28 @@ export default function TopHeader(): React.JSX.Element {
         </div>
 
         <div className="cd-header-right" style={{ gap: 4 }}>
+          {hasSavedCredsForActive && (
+            <button
+              type="button"
+              className="cd-pill-btn"
+              style={{
+                height: 24,
+                padding: '0 6px',
+                fontSize: 11,
+                ...(vtCredBarOpen
+                  ? {
+                      borderColor: 'var(--cd-purple)',
+                      color: 'var(--cd-purple)',
+                      background: 'var(--cd-purple-soft)'
+                    }
+                  : {})
+              }}
+              onClick={toggleVtCredBarOpen}
+              title={`展开/收起当前账号已交付的 ${credPillLabel}`}
+            >
+              📦
+            </button>
+          )}
           {runningBrowsers.length > 0 && (
             <button
               type="button"

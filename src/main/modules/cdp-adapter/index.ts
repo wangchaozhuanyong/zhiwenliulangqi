@@ -411,7 +411,7 @@ export async function setCdpWindowBounds(
   }
 }
 
-/** 跨平台还原（取消最小化）并置前外置真实浏览器窗口（同时兼容 Windows 与 macOS） */
+/** 跨平台还原（取消最小化）外置真实浏览器窗口（不切换用户当前激活的标签页） */
 export async function restoreAndFocusCdpWindow(port: number): Promise<boolean> {
   const browser = await connectCdpBrowser(port, 2500)
   if (!browser) return false
@@ -437,9 +437,6 @@ export async function restoreAndFocusCdpWindow(port: number): Promise<boolean> {
         })
         .catch(() => undefined)
     }
-    await browser
-      .send('Target.activateTarget', { targetId: pageTarget.targetId })
-      .catch(() => undefined)
     return true
   } catch {
     return false
@@ -916,34 +913,53 @@ export async function connectCdpPage(
   }
 }
 
-/** 连接到外置浏览器中当前「用户正在查看的可见活动标签页」（多标签下自动识别 visibilityState === 'visible'） */
-export async function connectActiveCdpPage(
+/**
+ * 列出外置浏览器中所有当前可见的活动页面（覆盖主窗口活动标签 + 同 Profile 弹出的 Google 登录/2FA 弹窗），
+ * 按优先级排序：已获焦点 > 登录/验证/支付域 > 其余可见标签。调用方必须在 finally 中逐个 close()。
+ */
+export async function connectVisibleCdpPages(
   port: number,
   timeoutMs = 4000
-): Promise<CdpPageClient | null> {
+): Promise<CdpPageClient[]> {
   const targets = (await listCdpPageTargets(port, Math.min(timeoutMs, 2500))).filter(
     (t) =>
       Boolean(t.webSocketDebuggerUrl) &&
       !t.url.startsWith('devtools://') &&
       !t.url.startsWith('chrome-extension://')
   )
-  if (targets.length === 0) return null
+  if (targets.length === 0) return []
   if (targets.length === 1) {
-    return connectCdpPage(port, targets[0].id, timeoutMs)
+    const single = await connectCdpPage(port, targets[0].id, timeoutMs)
+    return single ? [single] : []
   }
 
+  const scored: Array<{ page: CdpPageClient; priority: number }> = []
   let fallbackPage: CdpPageClient | null = null
-  for (const target of targets.slice(0, 8)) {
+
+  for (const target of targets.slice(0, 12)) {
     const page = await connectCdpPage(port, target.id, Math.min(timeoutMs, 2500))
     if (!page) continue
     try {
-      const visible = await page.executeJavaScript<boolean>(
-        'document.visibilityState === "visible"',
+      const state = await page.executeJavaScript<{
+        visible?: boolean
+        focused?: boolean
+        href?: string
+      }>(
+        '({ visible: document.visibilityState === "visible", focused: Boolean(document.hasFocus && document.hasFocus()), href: location.href })',
         false
       )
-      if (visible) {
-        fallbackPage?.close()
-        return page
+      if (state?.visible) {
+        const href = String(state.href || target.url || '').toLowerCase()
+        const isAuthOrPay =
+          href.includes('accounts.google.com') ||
+          href.includes('payments.google.com') ||
+          href.includes('signin') ||
+          href.includes('login') ||
+          href.includes('challenge') ||
+          href.includes('verify')
+        const priority = (state.focused ? 100 : 0) + (isAuthOrPay ? 40 : 0)
+        scored.push({ page, priority })
+        continue
       }
     } catch {
       // ignore probe failure
@@ -954,7 +970,26 @@ export async function connectActiveCdpPage(
       page.close()
     }
   }
-  return fallbackPage
+
+  if (scored.length > 0) {
+    fallbackPage?.close()
+    scored.sort((a, b) => b.priority - a.priority)
+    return scored.map((x) => x.page)
+  }
+  return fallbackPage ? [fallbackPage] : []
+}
+
+/** 连接到外置浏览器中当前「用户正在查看的可见活动标签页」（多标签下自动识别 visibilityState === 'visible'） */
+export async function connectActiveCdpPage(
+  port: number,
+  timeoutMs = 4000
+): Promise<CdpPageClient | null> {
+  const pages = await connectVisibleCdpPages(port, timeoutMs)
+  if (pages.length === 0) return null
+  for (let i = 1; i < pages.length; i += 1) {
+    pages[i].close()
+  }
+  return pages[0]
 }
 
 /**

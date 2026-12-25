@@ -95,6 +95,7 @@ export interface SavedAddressActionResult {
 export interface FillAddressFieldResult {
   ok: boolean
   inserted?: boolean
+  reason?: string
   error?: string
 }
 

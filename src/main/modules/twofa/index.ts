@@ -315,6 +315,7 @@ export function createTwoFaModule(deps: {
   getMainWindow: () => BrowserWindow | null
   getActiveWebContents: () => WebContents | null
   getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
+  listRunningBrowsers?: () => RunningBrowserWindowInfo[]
   focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): TwoFaModule {
   function listLive(): TwoFaLiveItem[] {
@@ -628,7 +629,38 @@ export function createTwoFaModule(deps: {
     return { ok: true, filePath: picked.filePath, count: lines.length }
   }
 
-  async function fillActive(id: string): Promise<FillTwoFaResult> {
+  function buildCandidateRunningBrowsers(
+    primaryIds: Array<string | null | undefined>
+  ): RunningBrowserWindowInfo[] {
+    const all = deps.listRunningBrowsers?.() ?? []
+    const byId = new Map(all.map((inst) => [inst.sessionId, inst]))
+    const ordered: RunningBrowserWindowInfo[] = []
+    const seen = new Set<string>()
+    for (const sid of primaryIds) {
+      if (!sid || seen.has(sid)) continue
+      const hit = byId.get(sid) ?? deps.getTargetRunningBrowser?.(sid) ?? null
+      if (hit && !seen.has(hit.sessionId)) {
+        seen.add(hit.sessionId)
+        ordered.push(hit)
+      }
+    }
+    for (const inst of all) {
+      if (!seen.has(inst.sessionId)) {
+        seen.add(inst.sessionId)
+        ordered.push(inst)
+      }
+    }
+    if (ordered.length === 0) {
+      const fallback = deps.getTargetRunningBrowser?.()
+      if (fallback) ordered.push(fallback)
+    }
+    return ordered
+  }
+
+  async function fillActive(
+    id: string,
+    preferredSessionId?: string | null
+  ): Promise<FillTwoFaResult> {
     const db = await deps.storage.load()
     const rec = (db.twoFaEntries ?? []).find((x) => x.id === id)
     if (!rec) {
@@ -637,47 +669,61 @@ export function createTwoFaModule(deps: {
     const live = toLiveItem(rec)
     clipboard.writeText(live.code)
 
-    // 优先经 CDP 填入当前运行中的真内核浏览器（优先匹配该 2FA 绑定的环境窗口，否则取最近聚焦的运行窗口）
-    const running =
-      (rec.sessionId ? deps.getTargetRunningBrowser?.(rec.sessionId) : null) ??
-      deps.getTargetRunningBrowser?.() ??
-      null
-    if (running) {
-      const res = await fillIntoCdpBrowser(running.cdpPort, live.code, 'otp', async () => {
-        await deps.focusRunningBrowser?.(running.sessionId)
-      })
-      return { ok: true, code: live.code, inserted: res.inserted }
+    // 优先顺序：该 2FA 绑定的运行环境 → 工作台当前选中的运行环境 → 其余已打开的真内核浏览器（跨窗自动寻址验证码框）
+    const candidates = buildCandidateRunningBrowsers([rec.sessionId, preferredSessionId])
+    if (candidates.length > 0) {
+      let lastReason: string | undefined
+      for (const running of candidates) {
+        const res = await fillIntoCdpBrowser(running.cdpPort, live.code, 'otp', async () => {
+          await deps.focusRunningBrowser?.(running.sessionId)
+        })
+        if (res.inserted) {
+          return { ok: true, code: live.code, inserted: true }
+        }
+        lastReason = res.reason
+      }
+      return { ok: true, code: live.code, inserted: false, reason: lastReason || 'no-target' }
     }
 
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {
-      return { ok: true, code: live.code, inserted: false }
+      return { ok: true, code: live.code, inserted: false, reason: 'no-running-browser' }
     }
     const res = await fillIntoWebContents(wc, deps.getMainWindow(), live.code, 'otp')
-    return { ok: true, code: live.code, inserted: res.inserted }
+    return { ok: true, code: live.code, inserted: res.inserted, reason: res.reason }
   }
 
-  async function fillCode(rawCode: string): Promise<FillTwoFaResult> {
+  async function fillCode(
+    rawCode: string,
+    preferredSessionId?: string | null
+  ): Promise<FillTwoFaResult> {
     const clean = typeof rawCode === 'string' ? rawCode.replace(/\s+/g, '').trim() : ''
     if (!clean || clean.length > 32) {
       return { ok: false, error: '验证码为空或格式无效' }
     }
     clipboard.writeText(clean)
 
-    const running = deps.getTargetRunningBrowser?.() ?? null
-    if (running) {
-      const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'otp', async () => {
-        await deps.focusRunningBrowser?.(running.sessionId)
-      })
-      return { ok: true, code: clean, inserted: res.inserted }
+    const candidates = buildCandidateRunningBrowsers([preferredSessionId])
+    if (candidates.length > 0) {
+      let lastReason: string | undefined
+      for (const running of candidates) {
+        const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'otp', async () => {
+          await deps.focusRunningBrowser?.(running.sessionId)
+        })
+        if (res.inserted) {
+          return { ok: true, code: clean, inserted: true }
+        }
+        lastReason = res.reason
+      }
+      return { ok: true, code: clean, inserted: false, reason: lastReason || 'no-target' }
     }
 
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {
-      return { ok: true, code: clean, inserted: false }
+      return { ok: true, code: clean, inserted: false, reason: 'no-running-browser' }
     }
     const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'otp')
-    return { ok: true, code: clean, inserted: res.inserted }
+    return { ok: true, code: clean, inserted: res.inserted, reason: res.reason }
   }
 
   async function onSessionsDeleted(ids: string[]): Promise<void> {
@@ -734,14 +780,20 @@ export function createTwoFaModule(deps: {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return exportUris()
     })
-    ipcMain.handle(TWO_FA_CHANNELS.fillActive, (e, id: string) => {
-      assertMainWindowSender(e.sender, deps.getMainWindow)
-      return fillActive(id)
-    })
-    ipcMain.handle(TWO_FA_CHANNELS.fillCode, (e, code: string) => {
-      assertMainWindowSender(e.sender, deps.getMainWindow)
-      return fillCode(code)
-    })
+    ipcMain.handle(
+      TWO_FA_CHANNELS.fillActive,
+      (e, id: string, preferredSessionId?: string | null) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return fillActive(id, preferredSessionId)
+      }
+    )
+    ipcMain.handle(
+      TWO_FA_CHANNELS.fillCode,
+      (e, code: string, preferredSessionId?: string | null) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return fillCode(code, preferredSessionId)
+      }
+    )
   }
 
   return {

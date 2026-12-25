@@ -7,7 +7,7 @@
 // 4. OTP 模式在页面未手动点中输入框时（如 Google 2-Step Verification），自动定位并聚焦唯一/最佳验证码框
 //    （支持单框 totpPin/one-time-code 与 4–8 格分格 OTP 输入框），重填时自动覆盖过期旧码。
 import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
-import { connectActiveCdpPage } from './cdp-adapter'
+import { connectVisibleCdpPages } from './cdp-adapter'
 
 export type FillMode = 'otp' | 'text'
 
@@ -957,7 +957,7 @@ async function fillWithAdapter(
   return { inserted: false, reason: 'verify-failed' }
 }
 
-/** 面向真内核浏览器（C++ 指纹内核 / 正版 Chrome）的按需 CDP 跨 iframe 一键填入（填完立即断开零残留） */
+/** 面向真内核浏览器（C++ 指纹内核 / 正版 Chrome）的按需 CDP 跨 iframe / 多弹窗一键填入（填完立即断开零残留） */
 export async function fillIntoCdpBrowser(
   cdpPort: number,
   text: string,
@@ -969,34 +969,38 @@ export async function fillIntoCdpBrowser(
     return { inserted: false, reason: 'invalid-target' }
   }
 
-  const page = await connectActiveCdpPage(cdpPort, 4000)
-  if (!page) {
+  const pages = await connectVisibleCdpPages(cdpPort, 4000)
+  if (pages.length === 0) {
     return { inserted: false, reason: 'cdp-unreachable' }
   }
 
   try {
-    if (focusBrowserWindow) {
-      await Promise.resolve(focusBrowserWindow()).catch(() => undefined)
-    }
-    await page.bringToFront()
-    await delay(65)
-    if (page.isClosed()) {
-      return { inserted: false, reason: 'destroyed' }
-    }
+    let lastResult: FillWebContentsResult = { inserted: false, reason: 'no-target' }
+    for (const page of pages) {
+      if (page.isClosed()) continue
+      const frames = await page.listFrameRunners()
+      if (frames.length === 0) continue
 
-    const frames = await page.listFrameRunners()
-    if (frames.length === 0) {
-      return { inserted: false, reason: 'no-frames' }
+      const host: FillHostAdapter = {
+        isDestroyed: () => page.isClosed(),
+        focus: () => page.bringToFront(),
+        insertText: (val) => page.insertText(val)
+      }
+      const res = await fillWithAdapter(host, frames, cleanText, mode)
+      if (res.inserted) {
+        await page.bringToFront().catch(() => undefined)
+        if (focusBrowserWindow) {
+          await Promise.resolve(focusBrowserWindow()).catch(() => undefined)
+        }
+        return res
+      }
+      lastResult = res
     }
-
-    const host: FillHostAdapter = {
-      isDestroyed: () => page.isClosed(),
-      focus: () => page.bringToFront(),
-      insertText: (val) => page.insertText(val)
-    }
-    return await fillWithAdapter(host, frames, cleanText, mode)
+    return lastResult
   } finally {
-    page.close()
+    for (const page of pages) {
+      page.close()
+    }
   }
 }
 
