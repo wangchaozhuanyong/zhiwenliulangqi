@@ -1,5 +1,5 @@
 // 左右分屏联动模式下的左侧紧凑账号切换面板（点击左侧任意账号：已运行秒切右侧真浏览器置顶，未运行自动在右侧启动并贴齐）
-import { useMemo } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import {
   WORKSPACE_VIEW_ALL,
   WORKSPACE_VIEW_UNGROUPED,
@@ -100,16 +100,60 @@ export default function WorkbenchSplitDockPanel(
   const globalDefaultKernel = settings.defaultBrowserKernel ?? 'fingerprint'
   const quickLinks = settings.quickLinks ?? DEFAULT_QUICK_LINKS
 
+  // 左侧分组折叠/展开视图状态（默认开启分组折叠树，并记忆用户展开/收起偏好）
+  const [groupTreeMode, setGroupTreeMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('cd-split-group-tree') !== '0'
+    } catch {
+      return true
+    }
+  })
+
+  const [collapsedGroupIds, setCollapsedGroupIds] = useState<string[] | null>(() => {
+    try {
+      const raw = window.localStorage.getItem('cd-split-collapsed-groups')
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : null
+    } catch {
+      return null
+    }
+  })
+
+  const persistCollapsed = useCallback((next: string[]): void => {
+    setCollapsedGroupIds(next)
+    try {
+      window.localStorage.setItem('cd-split-collapsed-groups', JSON.stringify(next))
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [])
+
+  const toggleGroupTreeMode = useCallback((): void => {
+    setGroupTreeMode((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem('cd-split-group-tree', next ? '1' : '0')
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }, [])
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase()
     const base = sessions.filter((s) => {
-      if (activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED && s.workspaceId !== null) return false
-      if (
-        activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
-        activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED &&
-        s.workspaceId !== activeWorkspaceId
-      ) {
-        return false
+      // 分组折叠树模式下展示全部分组文件夹，不受旧下拉单选过滤限制；切回平铺列表时沿用分组下拉筛选
+      if (!groupTreeMode) {
+        if (activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED && s.workspaceId !== null) return false
+        if (
+          activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
+          activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED &&
+          s.workspaceId !== activeWorkspaceId
+        ) {
+          return false
+        }
       }
       const meta = accountMeta[s.id]
       const b = billing[s.id]
@@ -137,6 +181,7 @@ export default function WorkbenchSplitDockPanel(
     })
   }, [
     sessions,
+    groupTreeMode,
     activeWorkspaceId,
     accountMeta,
     billing,
@@ -146,6 +191,91 @@ export default function WorkbenchSplitDockPanel(
     search,
     wsNameMap
   ])
+
+  const hasActiveFilter = Boolean(search.trim()) || statusFilter !== 'all'
+
+  // 按分组归类（支持自定义分组 + 未分组）
+  const groupedSections = useMemo(() => {
+    const validWsIds = new Set(workspaces.map((w) => w.id))
+    const byGroup = new Map<string, StoredSession[]>()
+    for (const w of workspaces) {
+      byGroup.set(w.id, [])
+    }
+    const ungrouped: StoredSession[] = []
+    for (const s of filteredSessions) {
+      if (s.workspaceId && validWsIds.has(s.workspaceId)) {
+        byGroup.get(s.workspaceId)!.push(s)
+      } else {
+        ungrouped.push(s)
+      }
+    }
+
+    const list: Array<{
+      key: string
+      name: string
+      items: StoredSession[]
+      liveCount: number
+      hasSelected: boolean
+      isUngrouped?: boolean
+    }> = []
+
+    for (const w of workspaces) {
+      const items = byGroup.get(w.id) ?? []
+      if (hasActiveFilter && items.length === 0) continue
+      const liveCount = items.filter((s) => runningMap.has(s.id)).length
+      const hasSelected = Boolean(activeId && items.some((s) => s.id === activeId))
+      list.push({ key: w.id, name: w.name, items, liveCount, hasSelected })
+    }
+
+    if (ungrouped.length > 0 || (!hasActiveFilter && list.length === 0)) {
+      const liveCount = ungrouped.filter((s) => runningMap.has(s.id)).length
+      const hasSelected = Boolean(activeId && ungrouped.some((s) => s.id === activeId))
+      list.push({
+        key: WORKSPACE_VIEW_UNGROUPED,
+        name: '未分组',
+        items: ungrouped,
+        liveCount,
+        hasSelected,
+        isUngrouped: true
+      })
+    }
+    return list
+  }, [workspaces, filteredSessions, hasActiveFilter, runningMap, activeId])
+
+  // 首次使用时默认仅展开当前选中/有运行中浏览器的分组，其余收起，一目了然
+  const effectiveCollapsedSet = useMemo(() => {
+    if (hasActiveFilter) return new Set<string>()
+    if (collapsedGroupIds !== null) return new Set(collapsedGroupIds)
+    const defaultOpenKey =
+      groupedSections.find((g) => g.hasSelected || g.liveCount > 0)?.key ??
+      groupedSections.find((g) => g.items.length > 0)?.key ??
+      null
+    return new Set(groupedSections.filter((g) => g.key !== defaultOpenKey).map((g) => g.key))
+  }, [hasActiveFilter, collapsedGroupIds, groupedSections])
+
+  const allGroupsExpanded =
+    groupedSections.length > 0 && groupedSections.every((g) => !effectiveCollapsedSet.has(g.key))
+
+  const handleToggleGroupCollapse = useCallback(
+    (groupKey: string): void => {
+      const next = new Set(effectiveCollapsedSet)
+      if (next.has(groupKey)) {
+        next.delete(groupKey)
+      } else {
+        next.add(groupKey)
+      }
+      persistCollapsed([...next])
+    },
+    [effectiveCollapsedSet, persistCollapsed]
+  )
+
+  const handleExpandAllGroups = useCallback((): void => {
+    persistCollapsed([])
+  }, [persistCollapsed])
+
+  const handleCollapseAllGroups = useCallback((): void => {
+    persistCollapsed(groupedSections.map((g) => g.key))
+  }, [groupedSections, persistCollapsed])
 
   const handleCardClick = (s: StoredSession): void => {
     if (editingId === s.id) return
@@ -198,30 +328,73 @@ export default function WorkbenchSplitDockPanel(
           placeholder="搜索账号名、邮箱、备注、银行卡或 IP..."
         />
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-          <select
-            className="cd-select"
-            style={{ height: 26, fontSize: 11.5, flex: 1 }}
-            value={activeWorkspaceId}
-            onChange={(e) => onWorkspaceChange(e.target.value)}
-          >
-            <option value={WORKSPACE_VIEW_ALL}>全部分组（{sessions.length}）</option>
-            <option value={WORKSPACE_VIEW_UNGROUPED}>未分组</option>
-            {workspaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="cd-btn"
-            style={{ height: 26, padding: '0 7px', fontSize: 11 }}
-            title="新建、重命名或删除分组"
-            onClick={onOpenManageGroups}
-          >
-            ⚙
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {groupTreeMode ? (
+            <>
+              <button
+                type="button"
+                className="cd-btn cd-btn-primary"
+                style={{ height: 25, padding: '0 8px', fontSize: 11 }}
+                title="当前为左侧折叠分组视图（点击分组名即可展开/收起）；点此切回平铺列表"
+                onClick={toggleGroupTreeMode}
+              >
+                📂 分组 ({groupedSections.length})
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 25, padding: '0 7px', fontSize: 11 }}
+                title={allGroupsExpanded ? '一键收起所有分组' : '一键展开所有分组'}
+                onClick={() => (allGroupsExpanded ? handleCollapseAllGroups() : handleExpandAllGroups())}
+              >
+                {allGroupsExpanded ? '▴ 全部收起' : '▾ 全部展开'}
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 25, padding: '0 8px', fontSize: 11, marginLeft: 'auto' }}
+                title="新建、重命名或删除分组"
+                onClick={onOpenManageGroups}
+              >
+                ⚙ 分组管理
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 26, padding: '0 7px', fontSize: 11, flexShrink: 0 }}
+                title="切换为左侧可点击展开/收起的分组文件夹视图"
+                onClick={toggleGroupTreeMode}
+              >
+                📂 折叠分组
+              </button>
+              <select
+                className="cd-select"
+                style={{ height: 26, fontSize: 11.5, flex: 1, minWidth: 0 }}
+                value={activeWorkspaceId}
+                onChange={(e) => onWorkspaceChange(e.target.value)}
+              >
+                <option value={WORKSPACE_VIEW_ALL}>全部分组（{sessions.length}）</option>
+                <option value={WORKSPACE_VIEW_UNGROUPED}>未分组</option>
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 26, padding: '0 7px', fontSize: 11, flexShrink: 0 }}
+                title="新建、重命名或删除分组"
+                onClick={onOpenManageGroups}
+              >
+                ⚙
+              </button>
+            </>
+          )}
         </div>
 
         <div className="cd-split-chips">
@@ -273,14 +446,15 @@ export default function WorkbenchSplitDockPanel(
         </button>
       </div>
 
-      {/* 账号列表区 */}
+      {/* 账号列表区（支持左侧分组点击展开/收起） */}
       <div className="cd-split-list">
-        {filteredSessions.length === 0 ? (
+        {filteredSessions.length === 0 && (!groupTreeMode || groupedSections.length === 0) ? (
           <div style={{ textAlign: 'center', padding: '28px 12px', color: 'var(--cd-text-faint)', fontSize: 12 }}>
             当前筛选条件下暂无账号
           </div>
         ) : (
-          filteredSessions.map((s) => {
+          (() => {
+            const renderSessionItem = (s: StoredSession): React.JSX.Element => {
             const meta = accountMeta[s.id]
             const b = billing[s.id]
             const gCur = resolveGcpCurrency(b)
@@ -590,7 +764,54 @@ export default function WorkbenchSplitDockPanel(
                 </div>
               </div>
             )
-          })
+            }
+
+            if (!groupTreeMode) {
+              return filteredSessions.map(renderSessionItem)
+            }
+
+            return groupedSections.map((group) => {
+              const isExpanded = !effectiveCollapsedSet.has(group.key)
+              return (
+                <div
+                  key={group.key}
+                  className={`cd-split-group ${isExpanded ? 'expanded' : 'collapsed'} ${group.hasSelected ? 'has-selected' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="cd-split-group-head"
+                    onClick={() => handleToggleGroupCollapse(group.key)}
+                    title={isExpanded ? `点击收起「${group.name}」` : `点击展开「${group.name}」（共 ${group.items.length} 个账号）`}
+                  >
+                    <span className="cd-split-group-arrow" aria-hidden="true">
+                      {isExpanded ? '▾' : '▸'}
+                    </span>
+                    <span className="cd-split-group-icon" aria-hidden="true">
+                      {group.isUngrouped ? '🗂' : isExpanded ? '📂' : '📁'}
+                    </span>
+                    <span className="cd-split-group-name">{group.name}</span>
+                    <div className="cd-split-group-meta">
+                      {group.liveCount > 0 && (
+                        <span className="cd-split-group-live cd-num">
+                          ● 运行 {group.liveCount}
+                        </span>
+                      )}
+                      <span className="cd-split-group-count cd-num">{group.items.length}</span>
+                    </div>
+                  </button>
+                  {isExpanded && (
+                    <div className="cd-split-group-body">
+                      {group.items.length === 0 ? (
+                        <div className="cd-split-group-empty">暂无账号（右键账号可移入此分组）</div>
+                      ) : (
+                        group.items.map(renderSessionItem)
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          })()
         )}
       </div>
 

@@ -2690,6 +2690,113 @@
   gap: 5px;
 }
 
+/* Split-Dock Collapsible Group Folder Accordion */
+.cd-split-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  border: 1px solid var(--cd-border-subtle);
+  background: var(--cd-bg-subtle);
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.cd-split-group.has-selected {
+  border-color: rgba(96, 165, 250, 0.42);
+}
+
+.cd-split-group-head {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--cd-text);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  text-align: left;
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+
+.cd-split-group-head:hover {
+  background: var(--cd-bg-hover);
+}
+
+.cd-split-group-arrow {
+  width: 11px;
+  font-size: 10.5px;
+  color: var(--cd-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cd-split-group-icon {
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.cd-split-group-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cd-text);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-split-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cd-split-group-live {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--cd-green);
+  background: var(--cd-green-soft);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.cd-split-group-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--cd-text-muted);
+  background: var(--cd-bg-surface);
+  border: 1px solid var(--cd-border-subtle);
+  padding: 0 6px;
+  height: 18px;
+  line-height: 16px;
+  border-radius: 999px;
+}
+
+.cd-split-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 5px 6px;
+  border-top: 1px solid var(--cd-border-subtle);
+  background: var(--cd-bg-sidebar);
+}
+
+.cd-split-group-empty {
+  padding: 8px 6px;
+  font-size: 11px;
+  color: var(--cd-text-faint);
+  text-align: center;
+}
+
 .cd-split-row-compact {
   display: flex;
   align-items: center;
