@@ -19,34 +19,97 @@ export type AccountHealthStatus = 'active' | 'need_login' | 'suspended' | 'disab
 export type NewWindowProxyMode = 'auto' | 'direct_bypass' | 'unbound'
 export type BrowserKernelMode = 'fingerprint' | 'genuine_chrome'
 
-/** 规范化新建窗口默认打开的网址列表（支持数组或多行文本，自动补全 https://，仅保留 http/https，去重并限制最多 10 条） */
-export function normalizeStartupUrls(raw: unknown): string[] {
-  const lines: string[] = Array.isArray(raw)
+export interface ParsedStartupUrlsResult {
+  urls: string[]
+  rejectedLines: string[]
+}
+
+/**
+ * 解析并规范化新建窗口默认打开的网址列表：
+ * - 支持多行、空格、中英文逗号/分号分隔
+ * - 支持从带前缀文案的文本中自动提取 http(s):// 链接（如「绑卡地区 https://pay.google.com/」）
+ * - 自动修复全角冒号/斜杠并剥离首尾引号/括号，去重并限制最多 10 条
+ * - 同时返回无法识别的行，方便前端明确提示而不是静默清空
+ */
+export function parseStartupUrlsInput(raw: unknown): ParsedStartupUrlsResult {
+  const rawLines: string[] = Array.isArray(raw)
     ? raw.filter((x): x is string => typeof x === 'string')
     : typeof raw === 'string'
       ? raw.split(/[\r\n]+/)
       : []
 
   const seen = new Set<string>()
-  const out: string[] = []
-  for (const item of lines) {
-    const trimmed = item.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  const urls: string[] = []
+  const rejectedLines: string[] = []
+
+  const tryPushUrl = (rawToken: string): boolean => {
+    const cleaned = rawToken
+      .trim()
+      .replace(/^[("'“‘<《【[\s]+/, '')
+      .replace(/[)"'”’>》】\],;，；\s]+$/, '')
+      .replace(/^(https?)：\/\//i, '$1://')
+      .replace(/^(https?):\/\/\s+/i, '$1://')
+    if (!cleaned) return false
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)
+    const candidate = hasScheme ? cleaned : `https://${cleaned}`
     try {
       const parsed = new URL(candidate)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+      const host = parsed.hostname.toLowerCase()
+      const isValidHost =
+        host === 'localhost' ||
+        /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
+        host.includes('.')
+      if (!isValidHost) return false
       const normalized = parsed.toString().slice(0, 500)
       const key = normalized.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(normalized)
-      if (out.length >= 10) break
+      if (!seen.has(key) && urls.length < 10) {
+        seen.add(key)
+        urls.push(normalized)
+      }
+      return true
     } catch {
-      // ignore invalid URL lines
+      return false
     }
   }
-  return out
+
+  for (const item of rawLines) {
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+
+    // 1. 优先提取行内显式 http(s):// 链接（支持「绑卡地区 https://pay.google.com/」或空格分隔多个链接）
+    const normalizedForExtract = trimmed.replace(/(https?)：\/\//gi, '$1://')
+    const explicitMatches = normalizedForExtract.match(/https?:\/\/[^\s,，;；"'<>()[\]【】]+/gi)
+    if (explicitMatches && explicitMatches.length > 0) {
+      let matchedAny = false
+      for (const m of explicitMatches) {
+        if (tryPushUrl(m)) matchedAny = true
+      }
+      if (matchedAny) continue
+    }
+
+    // 2. 按空格、中英文逗号、分号拆分无协议域名（如 pay.google.com, ip.me）
+    const tokens = trimmed.split(/[\s,，;；]+/).filter(Boolean)
+    let lineAccepted = false
+    let lineHadInvalid = false
+    for (const token of tokens) {
+      if (tryPushUrl(token)) {
+        lineAccepted = true
+      } else {
+        lineHadInvalid = true
+      }
+    }
+    if (!lineAccepted || lineHadInvalid) {
+      if (!lineAccepted) rejectedLines.push(trimmed)
+    }
+  }
+
+  return { urls, rejectedLines }
+}
+
+/** 规范化新建窗口默认打开的网址列表（支持数组或多行文本，自动补全 https://，仅保留 http/https，去重并限制最多 10 条） */
+export function normalizeStartupUrls(raw: unknown): string[] {
+  return parseStartupUrlsInput(raw).urls
 }
 
 /** 同一谷歌账号单窗口内置快捷直达地址 */

@@ -180,6 +180,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* 恢复所有文本输入框/多行编辑框的原生文本选择与右键/快捷键粘贴体验，防止继承 body 的 user-select: none */
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* Windows（wco）正文字距归零：-.08px 是 macOS 观感，Segoe UI 不受益 */
 .glyph {
   width: 1em;

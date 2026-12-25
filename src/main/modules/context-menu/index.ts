@@ -246,21 +246,64 @@ export function attachBrowserContextMenuHook(deps: ContextMenuModuleDeps): () =>
       const items: MenuItemConstructorOptions[] = []
       if (params.isEditable) {
         items.push(
-          { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
-          { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+          {
+            label: '撤销',
+            enabled: params.editFlags.canUndo,
+            click: () => {
+              if (!wc.isDestroyed()) wc.undo()
+            }
+          },
+          {
+            label: '重做',
+            enabled: params.editFlags.canRedo,
+            click: () => {
+              if (!wc.isDestroyed()) wc.redo()
+            }
+          },
           { type: 'separator' },
-          { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
-          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
-          { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+          {
+            label: '剪切',
+            enabled: params.editFlags.canCut,
+            click: () => {
+              if (!wc.isDestroyed()) wc.cut()
+            }
+          },
+          {
+            label: '复制',
+            enabled: params.editFlags.canCopy,
+            click: () => {
+              if (!wc.isDestroyed()) wc.copy()
+            }
+          },
+          {
+            label: '粘贴',
+            enabled: true,
+            click: () => {
+              if (!wc.isDestroyed()) wc.paste()
+            }
+          },
           {
             label: '粘贴为纯文本',
-            enabled: params.editFlags.canPaste,
-            click: () => wc.pasteAndMatchStyle()
+            enabled: true,
+            click: () => {
+              if (!wc.isDestroyed()) wc.pasteAndMatchStyle()
+            }
           },
-          { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll }
+          {
+            label: '全选',
+            enabled: params.editFlags.canSelectAll,
+            click: () => {
+              if (!wc.isDestroyed()) wc.selectAll()
+            }
+          }
         )
       } else if (params.selectionText && params.selectionText.trim().length > 0) {
-        items.push({ label: '复制', role: 'copy' })
+        items.push({
+          label: '复制',
+          click: () => {
+            if (!wc.isDestroyed()) wc.copy()
+          }
+        })
       }
       if (items.length === 0) return
       const win = resolveOwnerWindow(wc, deps.getHostWindow)

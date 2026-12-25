@@ -4,6 +4,7 @@ import { App as AntdApp, Input, InputNumber, Modal, Popconfirm, Radio, Slider, S
 import {
   DEFAULT_QUICK_LINKS,
   normalizeStartupUrls,
+  parseStartupUrlsInput,
   type NewWindowProxyMode,
   type QuickLinkItem,
   type StorageDiagnosticsSnapshot,
@@ -171,24 +172,70 @@ export default function SettingsView(): React.JSX.Element {
   }, [])
 
   const savedStartupUrls = settings.defaultStartupUrls ?? []
+  const savedStartupUrlsKey = savedStartupUrls.join('\n')
   const savedProxyMode: NewWindowProxyMode = settings.defaultNewWindowProxyMode ?? 'direct_bypass'
-  const settingsSyncKey = `${settings.appName}\0${settings.externalKernelPath}\0${savedStartupUrls.join('\n')}`
-  const [prevSettingsKey, setPrevSettingsKey] = useState(settingsSyncKey)
-  if (prevSettingsKey !== settingsSyncKey) {
-    setPrevSettingsKey(settingsSyncKey)
+  const [prevAppName, setPrevAppName] = useState(settings.appName)
+  if (prevAppName !== settings.appName) {
+    setPrevAppName(settings.appName)
     setAppNameDraft(settings.appName)
+  }
+  const [prevKernelPath, setPrevKernelPath] = useState(settings.externalKernelPath)
+  if (prevKernelPath !== settings.externalKernelPath) {
+    setPrevKernelPath(settings.externalKernelPath)
     setKernelPathDraft(settings.externalKernelPath)
-    setStartupUrlsDraft(savedStartupUrls.join('\n'))
+  }
+  const [prevStartupUrlsKey, setPrevStartupUrlsKey] = useState(savedStartupUrlsKey)
+  if (prevStartupUrlsKey !== savedStartupUrlsKey) {
+    setPrevStartupUrlsKey(savedStartupUrlsKey)
+    setStartupUrlsDraft(savedStartupUrlsKey)
   }
 
+  const draftStartupUrls = normalizeStartupUrls(startupUrlsDraft)
+  const hasUnsavedStartupDraft = draftStartupUrls.join('\n') !== savedStartupUrlsKey
+
   const handleSaveStartupUrls = async (rawText: string): Promise<void> => {
-    const urls = normalizeStartupUrls(rawText)
+    const { urls, rejectedLines } = parseStartupUrlsInput(rawText)
+    if (rejectedLines.length > 0 && urls.length === 0) {
+      message.warning(
+        `未能识别有效网址，未清空输入框（请确认格式如 https://pay.google.com/）：${rejectedLines[0].slice(0, 48)}`
+      )
+      return
+    }
     await updateSettings({ defaultStartupUrls: urls })
     setStartupUrlsDraft(urls.join('\n'))
-    if (urls.length === 0) {
+    if (rejectedLines.length > 0) {
+      message.warning(
+        `已保存 ${urls.length} 个有效默认网址（已忽略 ${rejectedLines.length} 行无效文本：${rejectedLines[0].slice(0, 32)}）`
+      )
+    } else if (urls.length === 0) {
       message.success('已保存：新建窗口默认不打开任何网站（空白新标签页）')
     } else {
       message.success(`已保存新建窗口默认打开网站（共 ${urls.length} 个标签）`)
+    }
+  }
+
+  const handlePasteStartupUrls = async (): Promise<void> => {
+    try {
+      const clipText = (await navigator.clipboard.readText()).trim()
+      if (!clipText) {
+        message.info('剪贴板当前为空，请先复制一个网址再点粘贴')
+        return
+      }
+      const combined = startupUrlsDraft.trim() ? `${startupUrlsDraft.trim()}\n${clipText}` : clipText
+      const { urls, rejectedLines } = parseStartupUrlsInput(combined)
+      if (urls.length > 0) {
+        setStartupUrlsDraft(urls.join('\n'))
+        if (rejectedLines.length > 0) {
+          message.warning(`已粘贴并提取 ${urls.length} 个网址（记得点击「保存默认网站」生效）`)
+        } else {
+          message.success(`已粘贴到输入框（共 ${urls.length} 个网址），点击「保存默认网站」即可保存`)
+        }
+      } else {
+        setStartupUrlsDraft(combined)
+        message.warning('已粘贴剪贴板内容，但未识别到有效网址（如 https://pay.google.com/）')
+      }
+    } catch {
+      message.warning('读取剪贴板失败，请直接在输入框内按 ⌘V / 右键粘贴')
     }
   }
 
@@ -491,14 +538,14 @@ export default function SettingsView(): React.JSX.Element {
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
               <button
                 type="button"
-                className={`cd-btn ${savedStartupUrls.length === 0 ? 'cd-btn-primary' : ''}`}
+                className={`cd-btn ${draftStartupUrls.length === 0 ? 'cd-btn-primary' : ''}`}
                 style={{ height: 24, padding: '0 9px', fontSize: 11 }}
                 onClick={() => void handleSaveStartupUrls('')}
               >
                 不打开网站（空白页）
               </button>
               {savedQuickLinks.map((ql) => {
-                const isSelected = savedStartupUrls.some(
+                const isSelected = draftStartupUrls.some(
                   (u) => u.toLowerCase() === ql.url.toLowerCase()
                 )
                 return (
@@ -510,8 +557,8 @@ export default function SettingsView(): React.JSX.Element {
                     title={`点击${isSelected ? '从默认启动网址移除' : '加入默认启动网址'}：${ql.url}`}
                     onClick={() => {
                       const next = isSelected
-                        ? savedStartupUrls.filter((u) => u.toLowerCase() !== ql.url.toLowerCase())
-                        : [...savedStartupUrls, ql.url]
+                        ? draftStartupUrls.filter((u) => u.toLowerCase() !== ql.url.toLowerCase())
+                        : [...draftStartupUrls, ql.url]
                       void handleSaveStartupUrls(next.join('\n'))
                     }}
                   >
@@ -530,15 +577,31 @@ export default function SettingsView(): React.JSX.Element {
                 placeholder="留空 = 新建窗口不自动打开网站（空白页）&#10;如需自动打开，每行填一个网址，例如：https://ip.me"
                 style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
               />
-              <button
-                type="button"
-                className="cd-btn cd-btn-primary"
-                style={{ height: 32, padding: '0 12px', flexShrink: 0 }}
-                onClick={() => void handleSaveStartupUrls(startupUrlsDraft)}
-              >
-                保存默认网站
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 32, padding: '0 12px' }}
+                  onClick={() => void handleSaveStartupUrls(startupUrlsDraft)}
+                >
+                  {hasUnsavedStartupDraft ? '保存默认网站 *' : '保存默认网站'}
+                </button>
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                  title="从系统剪贴板一键粘贴网址到输入框"
+                  onClick={() => void handlePasteStartupUrls()}
+                >
+                  📋 粘贴网址
+                </button>
+              </div>
             </div>
+            {hasUnsavedStartupDraft && (
+              <div style={{ fontSize: 11, color: 'var(--cd-amber)', marginTop: 4 }}>
+                输入框有未保存修改，请点击右侧「保存默认网站」使其生效（当前已保存 {savedStartupUrls.length} 个标签）
+              </div>
+            )}
           </div>
 
           <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--cd-border)' }}>
