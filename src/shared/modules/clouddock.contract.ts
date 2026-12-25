@@ -186,6 +186,8 @@ export interface CloudDockSettings {
   vtCredBarDefaultOpen?: boolean
   /** 启动工作台时是否默认进入「左右分屏联动模式」（左侧账号切换 + 右侧自动贴靠显示真内核浏览器，默认 true） */
   defaultSplitDock?: boolean
+  /** 分屏模式下开启「单显联动」（点左侧账号 A 时自动把其余运行中的真内核浏览器静默隐藏到后台保活，屏幕上永远只留左控制栏 + 右当前 1 个浏览器，默认 true） */
+  splitDockSingleFocus?: boolean
 }
 
 export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
@@ -207,7 +209,8 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   quickLinks: DEFAULT_QUICK_LINKS,
   sidebarDensity: 'card',
   vtCredBarDefaultOpen: false,
-  defaultSplitDock: true
+  defaultSplitDock: true,
+  splitDockSingleFocus: true
 }
 
 /** 1:1 映射上游 StoredSession.id 的谷歌账号扩展元数据 */

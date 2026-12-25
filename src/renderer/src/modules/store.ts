@@ -181,6 +181,7 @@ interface CloudDockState {
   closeExternalBrowser: (sessionId: string) => Promise<CloseExternalBrowserResult>
   closeAllExternalBrowsers: () => Promise<CloseExternalBrowserResult>
   focusExternalBrowser: (sessionId: string) => Promise<boolean>
+  syncFrontmostBrowsers: () => Promise<RunningBrowserWindowInfo[]>
   openUrlInExternalBrowser: (
     payload: OpenUrlInExternalPayload
   ) => Promise<OpenUrlInExternalResult>
@@ -714,6 +715,15 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
 
   focusExternalBrowser: async (sessionId) => {
     return window.api.cloudDock.antiLeak.focusExternal(sessionId)
+  },
+
+  syncFrontmostBrowsers: async () => {
+    const list = await window.api.cloudDock.antiLeak.syncFrontmost()
+    if (Array.isArray(list)) {
+      set({ runningBrowsers: list })
+      return list
+    }
+    return get().runningBrowsers
   },
 
   openUrlInExternalBrowser: async (payload) => {

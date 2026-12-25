@@ -197,6 +197,7 @@ export async function registerCloudDockModules(deps: {
     getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
     getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
     listRunningBrowsers: () => antiLeak.listRunning(),
+    syncFrontmostBrowsers: () => antiLeak.syncFrontmostExternal(),
     focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 
@@ -208,6 +209,7 @@ export async function registerCloudDockModules(deps: {
     proxyBridge,
     getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
     listRunningBrowsers: () => antiLeak.listRunning(),
+    syncFrontmostBrowsers: () => antiLeak.syncFrontmostExternal(),
     focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 

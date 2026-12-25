@@ -138,6 +138,7 @@ export const ANTI_LEAK_CHANNELS = {
   inspectKernel: 'clouddock:anti-leak:inspect-kernel',
   launchExternal: 'clouddock:anti-leak:launch-external',
   listRunning: 'clouddock:anti-leak:list-running',
+  syncFrontmost: 'clouddock:anti-leak:sync-frontmost',
   closeExternal: 'clouddock:anti-leak:close-external',
   closeAllExternal: 'clouddock:anti-leak:close-all-external',
   focusExternal: 'clouddock:anti-leak:focus-external',

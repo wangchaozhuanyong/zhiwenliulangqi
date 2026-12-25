@@ -232,6 +232,9 @@ export function createCloudDockSettingsModule(deps: {
       if (typeof patch.defaultSplitDock === 'boolean') {
         db.settings.defaultSplitDock = patch.defaultSplitDock
       }
+      if (typeof patch.splitDockSingleFocus === 'boolean') {
+        db.settings.splitDockSingleFocus = patch.splitDockSingleFocus
+      }
       return { ...db.settings }
     })
 
@@ -921,6 +924,10 @@ export function createCloudDockSettingsModule(deps: {
                 typeof incoming.settings.defaultSplitDock === 'boolean'
                   ? incoming.settings.defaultSplitDock
                   : DEFAULT_CLOUDDOCK_SETTINGS.defaultSplitDock,
+              splitDockSingleFocus:
+                typeof incoming.settings.splitDockSingleFocus === 'boolean'
+                  ? incoming.settings.splitDockSingleFocus
+                  : DEFAULT_CLOUDDOCK_SETTINGS.splitDockSingleFocus,
               quickLinks: normalizeQuickLinks(incoming.settings.quickLinks),
               externalKernelPath: samePlatform
                 ? incoming.settings.externalKernelPath || curKernelPath
@@ -958,6 +965,9 @@ export function createCloudDockSettingsModule(deps: {
             }
             if (typeof incoming.settings.defaultSplitDock === 'boolean') {
               db.settings.defaultSplitDock = incoming.settings.defaultSplitDock
+            }
+            if (typeof incoming.settings.splitDockSingleFocus === 'boolean') {
+              db.settings.splitDockSingleFocus = incoming.settings.splitDockSingleFocus
             }
             if (
               db.settings.appName === DEFAULT_CLOUDDOCK_SETTINGS.appName &&

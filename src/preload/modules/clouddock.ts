@@ -164,6 +164,7 @@ export interface CloudDockPreloadApi {
     inspectKernel: (customPath?: string) => Promise<ExternalKernelCheckResult>
     launchExternal: (payload: LaunchExternalBrowserPayload) => Promise<LaunchExternalBrowserResult>
     listRunning: () => Promise<RunningBrowserWindowInfo[]>
+    syncFrontmost: () => Promise<RunningBrowserWindowInfo[]>
     closeExternal: (sessionId: string) => Promise<CloseExternalBrowserResult>
     closeAllExternal: () => Promise<CloseExternalBrowserResult>
     focusExternal: (sessionId: string) => Promise<boolean>
@@ -371,6 +372,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.inspectKernel, customPath),
       launchExternal: (payload) => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.launchExternal, payload),
       listRunning: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.listRunning),
+      syncFrontmost: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.syncFrontmost),
       closeExternal: (sessionId) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.closeExternal, sessionId),
       closeAllExternal: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.closeAllExternal),

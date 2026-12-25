@@ -449,6 +449,37 @@ export default function SettingsView(): React.JSX.Element {
 
           <div className="cd-setting-row">
             <div>
+              <div style={{ fontWeight: 600 }}>分屏多开窗口联动策略</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                「单显联动」会在左侧切换账号时自动把其余已开浏览器静默收起保活，屏幕上永远只留「左控制栏 + 右当前 1 个浏览器」，多开不叠窗、不杂乱
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`cd-btn ${settings.splitDockSingleFocus !== false ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ splitDockSingleFocus: true })
+                  message.success('已开启「🎯 单显联动」：切换账号时自动隐藏其余后台浏览器保活')
+                }}
+              >
+                🎯 单显联动
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${settings.splitDockSingleFocus === false ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ splitDockSingleFocus: false })
+                  message.success('已切换为「🪟 多窗叠放」：切换账号仅置顶目标窗口，不隐藏其余窗口')
+                }}
+              >
+                🪟 多窗叠放
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
               <div style={{ fontWeight: 600 }}>工作台环境表格展示密度</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
                 收起模式会折叠顶部待办看板与次要列，一屏直看更多项目名称与备注，与工作台顶部按钮双向同步

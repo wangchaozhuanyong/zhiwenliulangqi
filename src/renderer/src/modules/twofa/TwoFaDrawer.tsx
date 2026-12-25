@@ -2,7 +2,7 @@
 // - 顶部支持直接粘贴密钥即时查码；添加/编辑仅需「2FA 密钥 + 备注」两项
 // - 每条卡片紧凑 2 行展示完整信息，单屏高密度展示；超过每页上限自动分页避免海量条目卡顿
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { App as AntdApp, Input, Select } from 'antd'
+import { App as AntdApp, Input, Modal, Select } from 'antd'
 import type { TwoFaAlgorithm, TwoFaLiveItem } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
@@ -94,10 +94,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const exportTwoFaUris = useCloudDockStore((s) => s.exportTwoFaUris)
   const fillActiveTwoFa = useCloudDockStore((s) => s.fillActiveTwoFa)
   const fillTwoFaCode = useCloudDockStore((s) => s.fillTwoFaCode)
+  const focusExternalBrowser = useCloudDockStore((s) => s.focusExternalBrowser)
+  const syncFrontmostBrowsers = useCloudDockStore((s) => s.syncFrontmostBrowsers)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
 
   const sessions = useSessionsStore((s) => s.sessions)
   const activeSessionId = useSessionsStore((s) => s.activeId)
+  const selectSession = useSessionsStore((s) => s.selectSession)
 
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [search, setSearch] = useState('')
@@ -107,6 +110,14 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  const [mismatchFillPending, setMismatchFillPending] = useState<{
+    item: TwoFaLiveItem
+    boundSessionId: string
+    boundName: string
+    boundRunning: boolean
+    targetSessionId: string
+    targetName: string
+  } | null>(null)
 
   // 顶部即时查码区：打开抽屉直接粘贴 2FA 密钥立刻出码，默认自动绑定当前工作台窗口（切换窗口时自动跟随，手动改选/清除则尊重当前选择）
   const [instantInput, setInstantInput] = useState('')
@@ -159,13 +170,21 @@ export default function TwoFaDrawer(): React.JSX.Element {
   // 始终显示「填入」按钮；若当前尚无运行中的真内核浏览器，点击时自动复制并明确引导打开账号
   const canFill = true
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
-  const primaryRunningBrowser =
-    (activeSessionId ? runningBrowsers.find((x) => x.sessionId === activeSessionId) : null) ??
-    runningBrowsers[0] ??
-    null
+  // runningBrowsers[0] 恒为当前最靠前可见/最近切换的右侧真内核浏览器（左切、下拉切换、手动点击右侧窗均实时同步）
+  const primaryRunningBrowser = runningBrowsers[0] ?? null
   const primaryRunningName = primaryRunningBrowser
     ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
     : ''
+  const effectiveSessionId = primaryRunningBrowser?.sessionId ?? activeSessionId
+
+  const handleSwitchTargetBrowser = useCallback(
+    async (sessionId: string): Promise<void> => {
+      if (!sessionId) return
+      await selectSession(sessionId).catch(() => undefined)
+      await focusExternalBrowser(sessionId).catch(() => false)
+    },
+    [focusExternalBrowser, selectSession]
+  )
 
   const sessionOptions = useMemo(() => {
     const ordered = activeSessionId
@@ -187,7 +206,8 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   useEffect(() => {
     void refreshTwoFa()
-  }, [refreshTwoFa])
+    void syncFrontmostBrowsers().catch(() => undefined)
+  }, [refreshTwoFa, syncFrontmostBrowsers])
 
   // 按整秒边界对齐刷新（每秒仅 1 次，避免 250ms 高频重渲染与 60fps 持续 GPU 合成争抢右侧浏览视图）
   useEffect(() => {
@@ -419,14 +439,19 @@ export default function TwoFaDrawer(): React.JSX.Element {
   const handleFillInstantCode = async (): Promise<void> => {
     const otp = getInstantDisplayOtp()
     if (!otp) return
-    const res = await fillTwoFaCode(otp.code, activeSessionId)
+    const synced = await syncFrontmostBrowsers().catch(() => runningBrowsers)
+    const targetSid = synced[0]?.sessionId ?? primaryRunningBrowser?.sessionId ?? activeSessionId
+    const res = await fillTwoFaCode(otp.code, targetSid)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
     }
     flashCopied('__instant__')
     if (res.inserted) {
-      message.success(`已填入并复制验证码 ${formatOtpCode(otp.code)}`)
+      const targetLabel = targetSid ? (sessionNameMap.get(targetSid) ?? targetSid) : ''
+      message.success(
+        `已填入${targetLabel ? `「${targetLabel}」` : ''}并复制验证码 ${formatOtpCode(otp.code)}`
+      )
     } else if (res.reason === 'no-running-browser') {
       message.info(
         `已复制验证码 ${formatOtpCode(otp.code)}（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）`
@@ -502,15 +527,21 @@ export default function TwoFaDrawer(): React.JSX.Element {
     }
   }
 
-  const handleFillActive = async (item: TwoFaLiveItem): Promise<void> => {
-    const res = await fillActiveTwoFa(item.id, activeSessionId)
+  const executeFillActive = async (
+    item: TwoFaLiveItem,
+    targetSessionId: string | null
+  ): Promise<void> => {
+    const res = await fillActiveTwoFa(item.id, targetSessionId)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
     }
     flashCopied(item.id)
     if (res.inserted) {
-      message.success(`已填入并复制验证码 ${formatOtpCode(res.code || '')}`)
+      const targetLabel = targetSessionId ? (sessionNameMap.get(targetSessionId) ?? targetSessionId) : ''
+      message.success(
+        `已填入${targetLabel ? `「${targetLabel}」` : ''}并复制验证码 ${formatOtpCode(res.code || '')}`
+      )
     } else if (res.reason === 'no-running-browser') {
       message.info(
         `已复制验证码 ${formatOtpCode(res.code || '')}（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）`
@@ -520,6 +551,27 @@ export default function TwoFaDrawer(): React.JSX.Element {
         `已复制验证码 ${formatOtpCode(res.code || '')}（当前浏览器页面未找到验证码框，请先点中输入框即可自动填入）`
       )
     }
+  }
+
+  const handleFillActive = async (item: TwoFaLiveItem): Promise<void> => {
+    const synced = await syncFrontmostBrowsers().catch(() => runningBrowsers)
+    const frontTarget = synced[0] ?? primaryRunningBrowser
+    // 绑定防误填校验：该 2FA 明确绑定了 A 账号，但当前右侧显示的是 B 账号时，弹出二次确认防止把 A 的码误填进 B
+    if (item.sessionId && frontTarget && item.sessionId !== frontTarget.sessionId) {
+      const boundName = sessionNameMap.get(item.sessionId) ?? item.sessionId
+      const targetName = sessionNameMap.get(frontTarget.sessionId) ?? frontTarget.sessionId
+      const boundRunning = synced.some((x) => x.sessionId === item.sessionId)
+      setMismatchFillPending({
+        item,
+        boundSessionId: item.sessionId,
+        boundName,
+        boundRunning,
+        targetSessionId: frontTarget.sessionId,
+        targetName
+      })
+      return
+    }
+    await executeFillActive(item, frontTarget?.sessionId ?? activeSessionId)
   }
 
   const handleCopyFormSecret = async (text: string, copyTag: string, label: string): Promise<void> => {
@@ -632,15 +684,15 @@ export default function TwoFaDrawer(): React.JSX.Element {
   }
 
   const currentWindowCount = useMemo(
-    () => (activeSessionId ? items.filter((x) => x.sessionId === activeSessionId).length : 0),
-    [items, activeSessionId]
+    () => (effectiveSessionId ? items.filter((x) => x.sessionId === effectiveSessionId).length : 0),
+    [items, effectiveSessionId]
   )
   const pinnedCount = useMemo(() => items.filter((x) => x.pinned).length, [items])
 
   const filteredItems = useMemo(() => {
     const q = search.trim()
     const list = items.filter((item) => {
-      if (filterMode === 'current' && (!activeSessionId || item.sessionId !== activeSessionId)) {
+      if (filterMode === 'current' && (!effectiveSessionId || item.sessionId !== effectiveSessionId)) {
         return false
       }
       if (filterMode === 'pinned' && !item.pinned) return false
@@ -650,13 +702,13 @@ export default function TwoFaDrawer(): React.JSX.Element {
       return fuzzyMatchText(hay, q)
     })
     return [...list].sort((a, b) => {
-      const aCur = Boolean(activeSessionId && a.sessionId === activeSessionId)
-      const bCur = Boolean(activeSessionId && b.sessionId === activeSessionId)
+      const aCur = Boolean(effectiveSessionId && a.sessionId === effectiveSessionId)
+      const bCur = Boolean(effectiveSessionId && b.sessionId === effectiveSessionId)
       if (aCur !== bCur) return aCur ? -1 : 1
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
       return b.createdAt - a.createdAt
     })
-  }, [items, search, filterMode, activeSessionId, sessionNameMap])
+  }, [items, search, filterMode, effectiveSessionId, sessionNameMap])
 
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize))
   const safePage = Math.min(page, totalPages)
@@ -732,10 +784,10 @@ export default function TwoFaDrawer(): React.JSX.Element {
         </div>
       </div>
 
-      {/* 真内核跨 iframe 一键填入目标状态条 */}
+      {/* 真内核跨 iframe 一键填入目标状态条（多开时支持实时切换并自动置顶目标浏览器） */}
       <div
         style={{
-          padding: '5px 12px',
+          padding: '5px 10px',
           fontSize: 11,
           borderBottom: '1px solid var(--cd-border-subtle)',
           background: primaryRunningBrowser ? 'var(--cd-green-soft)' : 'var(--cd-bg-subtle)',
@@ -746,11 +798,78 @@ export default function TwoFaDrawer(): React.JSX.Element {
         }}
       >
         <span className={`cd-dot ${primaryRunningBrowser ? 'cd-dot-green' : 'cd-dot-gray'}`} />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {primaryRunningBrowser
-            ? `一键填入目标：${primaryRunningName}（支持跨源 iframe）`
-            : '启动任意真内核环境后，点「填入」可直填网页（未启动时自动复制）'}
-        </span>
+        {!primaryRunningBrowser ? (
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            启动任意真内核环境后，点「填入」可直填网页（未启动时自动复制）
+          </span>
+        ) : runningBrowsers.length === 1 ? (
+          <>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap'
+              }}
+              title={`当前一键填入目标：${primaryRunningName}（支持跨源 iframe）`}
+            >
+              填入目标：{primaryRunningName}
+            </span>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 20, padding: '0 6px', fontSize: 10.5, flexShrink: 0 }}
+              title="将该浏览器窗口置顶贴齐右侧"
+              onClick={() => void handleSwitchTargetBrowser(primaryRunningBrowser.sessionId)}
+            >
+              置顶
+            </button>
+          </>
+        ) : (
+          <>
+            <span style={{ flexShrink: 0, fontWeight: 600 }}>填入目标</span>
+            <select
+              value={primaryRunningBrowser.sessionId}
+              onChange={(e) => void handleSwitchTargetBrowser(e.target.value)}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                height: 22,
+                padding: '0 6px',
+                borderRadius: 5,
+                border: '1px solid rgba(16, 185, 129, 0.35)',
+                background: 'var(--cd-bg-surface)',
+                color: 'var(--cd-text)',
+                fontSize: 11,
+                fontWeight: 600,
+                outline: 'none',
+                cursor: 'pointer'
+              }}
+              title="切换要填入的目标浏览器窗口（切换后自动把对应窗口贴齐右侧置顶）"
+            >
+              {runningBrowsers.map((rb) => (
+                <option key={rb.sessionId} value={rb.sessionId}>
+                  {sessionNameMap.get(rb.sessionId) ?? rb.sessionId}
+                </option>
+              ))}
+            </select>
+            <span
+              className="cd-num"
+              style={{
+                flexShrink: 0,
+                fontSize: 10,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'rgba(16, 185, 129, 0.16)',
+                color: 'var(--cd-green)',
+                fontWeight: 700
+              }}
+            >
+              {runningBrowsers.length}窗
+            </span>
+          </>
+        )}
       </div>
 
       {/* 顶部即时查码区：全宽 2 行舒展粘贴框 + 单行不折行出码与保存卡片 */}
@@ -1354,6 +1473,72 @@ export default function TwoFaDrawer(): React.JSX.Element {
           {exporting ? '导出中...' : '导出备份'}
         </button>
       </div>
+
+      {/* 2FA 绑定账号与当前右侧窗口不一致时的防误填确认弹窗 */}
+      <Modal
+        open={Boolean(mismatchFillPending)}
+        title="⚠️ 防误填提醒：目标账号不一致"
+        onCancel={() => setMismatchFillPending(null)}
+        footer={null}
+        width={340}
+        centered
+        destroyOnHidden
+      >
+        {mismatchFillPending && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4 }}>
+            <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--cd-text-sec)' }}>
+              <div>
+                该 2FA 绑定账号：
+                <strong style={{ color: 'var(--cd-brand)' }}>{mismatchFillPending.boundName}</strong>
+                {mismatchFillPending.boundRunning ? '（后台运行中）' : '（当前未打开）'}
+              </div>
+              <div>
+                当前右侧浏览器：
+                <strong style={{ color: 'var(--cd-green)' }}>{mismatchFillPending.targetName}</strong>
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+              {mismatchFillPending.boundRunning && (
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 32, justifyContent: 'center' }}
+                  onClick={() => {
+                    const pending = mismatchFillPending
+                    setMismatchFillPending(null)
+                    void (async () => {
+                      await handleSwitchTargetBrowser(pending.boundSessionId)
+                      await executeFillActive(pending.item, pending.boundSessionId)
+                    })()
+                  }}
+                >
+                  切到「{mismatchFillPending.boundName}」并填入
+                </button>
+              )}
+              <button
+                type="button"
+                className={`cd-btn ${mismatchFillPending.boundRunning ? '' : 'cd-btn-primary'}`}
+                style={{ height: 30, justifyContent: 'center' }}
+                onClick={() => {
+                  const pending = mismatchFillPending
+                  setMismatchFillPending(null)
+                  void executeFillActive(pending.item, pending.targetSessionId)
+                }}
+              >
+                仍填入当前窗口（{mismatchFillPending.targetName}）
+              </button>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 28, justifyContent: 'center' }}
+                onClick={() => setMismatchFillPending(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </aside>
   )
 }

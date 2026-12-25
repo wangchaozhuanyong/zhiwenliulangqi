@@ -33,6 +33,7 @@ export default function TopHeader(): React.JSX.Element {
   const closeAllExternalBrowsers = useCloudDockStore((s) => s.closeAllExternalBrowsers)
   const openUrlInExternalBrowser = useCloudDockStore((s) => s.openUrlInExternalBrowser)
   const toggleTranslateExternalPage = useCloudDockStore((s) => s.toggleTranslateExternalPage)
+  const syncFrontmostBrowsers = useCloudDockStore((s) => s.syncFrontmostBrowsers)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
@@ -170,7 +171,8 @@ export default function TopHeader(): React.JSX.Element {
   }
 
   const handleSnapRight = async (): Promise<void> => {
-    const ok = await snapRightBrowser(activeId ?? undefined)
+    const synced = await syncFrontmostBrowsers().catch(() => runningBrowsers)
+    const ok = await snapRightBrowser(synced[0]?.sessionId ?? activeId ?? undefined)
     if (ok) {
       message.success('已将右侧真内核浏览器精准贴齐屏幕右半区')
     } else {
@@ -182,7 +184,8 @@ export default function TopHeader(): React.JSX.Element {
     if (translatingPage) return
     setTranslatingPage(true)
     try {
-      const targetSessionId = activeId ?? runningBrowsers[0]?.sessionId ?? null
+      const synced = await syncFrontmostBrowsers().catch(() => runningBrowsers)
+      const targetSessionId = synced[0]?.sessionId ?? activeId ?? null
       const res = await toggleTranslateExternalPage(targetSessionId)
       if (!res.ok) {
         message.warning(res.error || '翻译右侧网页失败')

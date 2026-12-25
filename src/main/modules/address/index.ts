@@ -837,6 +837,7 @@ export function createAddressModule(deps: {
   proxyBridge?: ProxyBridgeService
   getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
   listRunningBrowsers?: () => RunningBrowserWindowInfo[]
+  syncFrontmostBrowsers?: () => Promise<RunningBrowserWindowInfo[]>
   focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): AddressModule {
   function listCountries(): AddressCountryOption[] {
@@ -961,8 +962,12 @@ export function createAddressModule(deps: {
 
   async function generateByIp(payload?: GenerateByIpPayload): Promise<GenerateByIpResult> {
     const manualPostal = (payload?.manualPostalCode ?? '').trim()
-    const allRunning = deps.listRunningBrowsers?.() ?? []
     const preferredSid = payload?.preferredSessionId?.trim() || null
+    const allRunning = preferredSid
+      ? (deps.listRunningBrowsers?.() ?? [])
+      : ((await deps.syncFrontmostBrowsers?.().catch(() => null)) ??
+          deps.listRunningBrowsers?.() ??
+          [])
     const running =
       (preferredSid ? allRunning.find((x) => x.sessionId === preferredSid) : null) ??
       (preferredSid ? deps.getTargetRunningBrowser?.(preferredSid) : null) ??
@@ -1314,28 +1319,25 @@ export function createAddressModule(deps: {
     if (!clean) return { ok: false, error: '内容为空' }
     clipboard.writeText(clean)
 
-    const all = deps.listRunningBrowsers?.() ?? []
+    const all =
+      (await deps.syncFrontmostBrowsers?.().catch(() => null)) ?? deps.listRunningBrowsers?.() ?? []
     const ordered: RunningBrowserWindowInfo[] = []
     const seen = new Set<string>()
-    if (preferredSessionId) {
+    const explicitSid = preferredSessionId?.trim() || null
+    if (explicitSid) {
       const hit =
-        all.find((x) => x.sessionId === preferredSessionId) ??
-        deps.getTargetRunningBrowser?.(preferredSessionId) ??
+        all.find((x) => x.sessionId === explicitSid) ??
+        deps.getTargetRunningBrowser?.(explicitSid) ??
         null
       if (hit) {
         seen.add(hit.sessionId)
         ordered.push(hit)
       }
     }
-    for (const inst of all) {
-      if (!seen.has(inst.sessionId)) {
-        seen.add(inst.sessionId)
-        ordered.push(inst)
-      }
-    }
+    // 当未指定目标窗口（或指定窗口未运行）时，只取当前最靠前可见的那个运行窗口，绝不跨窗误填到别的账号
     if (ordered.length === 0) {
-      const fallback = deps.getTargetRunningBrowser?.()
-      if (fallback) ordered.push(fallback)
+      const top = all[0] ?? deps.getTargetRunningBrowser?.() ?? null
+      if (top) ordered.push(top)
     }
 
     if (ordered.length > 0) {

@@ -125,10 +125,13 @@ export default function AddressDrawer(): React.JSX.Element {
   const updateSavedAddress = useCloudDockStore((s) => s.updateSavedAddress)
   const deleteSavedAddress = useCloudDockStore((s) => s.deleteSavedAddress)
   const fillAddressText = useCloudDockStore((s) => s.fillAddressText)
+  const focusExternalBrowser = useCloudDockStore((s) => s.focusExternalBrowser)
+  const syncFrontmostBrowsers = useCloudDockStore((s) => s.syncFrontmostBrowsers)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
 
   const sessions = useSessionsStore((s) => s.sessions)
   const activeSessionId = useSessionsStore((s) => s.activeId)
+  const selectSession = useSessionsStore((s) => s.selectSession)
 
   const [tab, setTab] = useState<DrawerTab>('generate')
   const [countries, setCountries] = useState<AddressCountryOption[]>([])
@@ -173,14 +176,21 @@ export default function AddressDrawer(): React.JSX.Element {
   // 始终显示「填入」按钮；若当前无运行中浏览器则复制并明确提示
   const canFill = true
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
-  const primaryRunningBrowser =
-    (activeSessionId ? runningBrowsers.find((x) => x.sessionId === activeSessionId) : null) ??
-    runningBrowsers[0] ??
-    null
+  // runningBrowsers[0] 恒为当前最靠前可见/最近切换的右侧真内核浏览器
+  const primaryRunningBrowser = runningBrowsers[0] ?? null
   const primaryRunningName = primaryRunningBrowser
     ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
     : ''
   const targetGeoSessionId = primaryRunningBrowser?.sessionId ?? activeSessionId ?? null
+
+  const handleSwitchTargetBrowser = useCallback(
+    async (sessionId: string): Promise<void> => {
+      if (!sessionId) return
+      await selectSession(sessionId).catch(() => undefined)
+      await focusExternalBrowser(sessionId).catch(() => false)
+    },
+    [focusExternalBrowser, selectSession]
+  )
   const [prevGeoSessionId, setPrevGeoSessionId] = useState<string | null>(targetGeoSessionId)
   if (prevGeoSessionId !== targetGeoSessionId) {
     setPrevGeoSessionId(targetGeoSessionId)
@@ -302,6 +312,7 @@ export default function AddressDrawer(): React.JSX.Element {
 
   useEffect(() => {
     let cancelled = false
+    void syncFrontmostBrowsers().catch(() => undefined)
     void Promise.all([
       listAddressCountries(),
       generateAddress({ countryCode: 'US', taxFreeOnly: false }),
@@ -376,14 +387,17 @@ export default function AddressDrawer(): React.JSX.Element {
 
   const handleFill = async (key: string, value: string): Promise<void> => {
     const fieldHint = inferFieldHintFromKey(key)
-    const res = await fillAddressText(value, activeSessionId, fieldHint)
+    const synced = await syncFrontmostBrowsers().catch(() => runningBrowsers)
+    const targetSid = synced[0]?.sessionId ?? primaryRunningBrowser?.sessionId ?? activeSessionId
+    const res = await fillAddressText(value, targetSid, fieldHint)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return
     }
     flashCopied(key)
     if (res.inserted) {
-      message.success('已填入当前网页输入框并复制')
+      const targetLabel = targetSid ? (sessionNameMap.get(targetSid) ?? targetSid) : ''
+      message.success(`已填入${targetLabel ? `「${targetLabel}」` : '当前网页'}输入框并复制`)
     } else if (res.reason === 'no-running-browser') {
       message.info('已复制到剪贴板（当前尚未打开真内核浏览器，请先在左侧点击账号打开后再点填入）')
     } else {
@@ -659,10 +673,10 @@ export default function AddressDrawer(): React.JSX.Element {
         </div>
       </div>
 
-      {/* 真内核跨 iframe 一键填入目标状态条 */}
+      {/* 真内核跨 iframe 一键填入目标状态条（多开时支持实时切换并自动置顶目标浏览器） */}
       <div
         style={{
-          padding: '5px 12px',
+          padding: '5px 10px',
           fontSize: 11,
           borderBottom: '1px solid var(--cd-border-subtle)',
           background: primaryRunningBrowser ? 'var(--cd-green-soft)' : 'var(--cd-bg-subtle)',
@@ -673,11 +687,78 @@ export default function AddressDrawer(): React.JSX.Element {
         }}
       >
         <span className={`cd-dot ${primaryRunningBrowser ? 'cd-dot-green' : 'cd-dot-gray'}`} />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {primaryRunningBrowser
-            ? `一键填入目标：${primaryRunningName}（支持支付页跨源 iframe）`
-            : '启动任意真内核环境后，点「填入」可直填网页输入框'}
-        </span>
+        {!primaryRunningBrowser ? (
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            启动任意真内核环境后，点「填入」可直填网页输入框
+          </span>
+        ) : runningBrowsers.length === 1 ? (
+          <>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap'
+              }}
+              title={`当前一键填入与 IP 查询目标：${primaryRunningName}（支持支付页跨源 iframe）`}
+            >
+              填入目标：{primaryRunningName}
+            </span>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 20, padding: '0 6px', fontSize: 10.5, flexShrink: 0 }}
+              title="将该浏览器窗口置顶贴齐右侧"
+              onClick={() => void handleSwitchTargetBrowser(primaryRunningBrowser.sessionId)}
+            >
+              置顶
+            </button>
+          </>
+        ) : (
+          <>
+            <span style={{ flexShrink: 0, fontWeight: 600 }}>填入目标</span>
+            <select
+              value={primaryRunningBrowser.sessionId}
+              onChange={(e) => void handleSwitchTargetBrowser(e.target.value)}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                height: 22,
+                padding: '0 6px',
+                borderRadius: 5,
+                border: '1px solid rgba(16, 185, 129, 0.35)',
+                background: 'var(--cd-bg-surface)',
+                color: 'var(--cd-text)',
+                fontSize: 11,
+                fontWeight: 600,
+                outline: 'none',
+                cursor: 'pointer'
+              }}
+              title="切换要填入与按 IP 定位邮编的目标浏览器（切换后自动把对应窗口贴齐右侧置顶）"
+            >
+              {runningBrowsers.map((rb) => (
+                <option key={rb.sessionId} value={rb.sessionId}>
+                  {sessionNameMap.get(rb.sessionId) ?? rb.sessionId}
+                </option>
+              ))}
+            </select>
+            <span
+              className="cd-num"
+              style={{
+                flexShrink: 0,
+                fontSize: 10,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'rgba(16, 185, 129, 0.16)',
+                color: 'var(--cd-green)',
+                fontWeight: 700
+              }}
+            >
+              {runningBrowsers.length}窗
+            </span>
+          </>
+        )}
       </div>
 
       {/* 顶部模式切换：随机生成 | 常用地址 */}

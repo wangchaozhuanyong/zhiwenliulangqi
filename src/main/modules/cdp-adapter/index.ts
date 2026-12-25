@@ -446,6 +446,40 @@ export async function restoreAndFocusCdpWindow(port: number): Promise<boolean> {
   }
 }
 
+/** 跨平台静默最小化外置真实浏览器窗口（用于分屏单显联动时在 Windows/Linux 上收起后台窗口，保持进程和登录态在线） */
+export async function minimizeCdpWindow(port: number): Promise<boolean> {
+  const browser = await connectCdpBrowser(port, 2500)
+  if (!browser) return false
+  try {
+    const targetsRes = await browser.send<{
+      targetInfos?: Array<{ targetId?: string; type?: string }>
+    }>('Target.getTargets', {})
+    const pageTarget = (targetsRes.targetInfos ?? []).find(
+      (t) => (t.type === 'page' || t.type === 'app') && typeof t.targetId === 'string'
+    )
+    if (!pageTarget?.targetId) return false
+    const winRes = await browser
+      .send<{ windowId?: number; bounds?: { windowState?: string } }>(
+        'Browser.getWindowForTarget',
+        { targetId: pageTarget.targetId }
+      )
+      .catch(() => null)
+    if (typeof winRes?.windowId === 'number' && winRes.bounds?.windowState !== 'minimized') {
+      await browser
+        .send('Browser.setWindowBounds', {
+          windowId: winRes.windowId,
+          bounds: { windowState: 'minimized' }
+        })
+        .catch(() => undefined)
+    }
+    return true
+  } catch {
+    return false
+  } finally {
+    browser.close()
+  }
+}
+
 /** 为整个外置浏览器配置静默下载落盘目录（供 VT SA 3 份 JSON 自动下载拦截使用） */
 export async function setCdpDownloadBehavior(
   port: number,

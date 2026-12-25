@@ -316,6 +316,7 @@ export function createTwoFaModule(deps: {
   getActiveWebContents: () => WebContents | null
   getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
   listRunningBrowsers?: () => RunningBrowserWindowInfo[]
+  syncFrontmostBrowsers?: () => Promise<RunningBrowserWindowInfo[]>
   focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): TwoFaModule {
   function listLive(): TwoFaLiveItem[] {
@@ -630,9 +631,11 @@ export function createTwoFaModule(deps: {
   }
 
   function buildCandidateRunningBrowsers(
-    primaryIds: Array<string | null | undefined>
+    primaryIds: Array<string | null | undefined>,
+    runningList?: RunningBrowserWindowInfo[],
+    strictPreferred = false
   ): RunningBrowserWindowInfo[] {
-    const all = deps.listRunningBrowsers?.() ?? []
+    const all = runningList ?? deps.listRunningBrowsers?.() ?? []
     const byId = new Map(all.map((inst) => [inst.sessionId, inst]))
     const ordered: RunningBrowserWindowInfo[] = []
     const seen = new Set<string>()
@@ -643,6 +646,9 @@ export function createTwoFaModule(deps: {
         seen.add(hit.sessionId)
         ordered.push(hit)
       }
+    }
+    if (strictPreferred && ordered.length > 0) {
+      return ordered
     }
     for (const inst of all) {
       if (!seen.has(inst.sessionId)) {
@@ -669,8 +675,13 @@ export function createTwoFaModule(deps: {
     const live = toLiveItem(rec)
     clipboard.writeText(live.code)
 
-    // 优先顺序：该 2FA 绑定的运行环境 → 工作台当前选中的运行环境 → 其余已打开的真内核浏览器（跨窗自动寻址验证码框）
-    const candidates = buildCandidateRunningBrowsers([rec.sessionId, preferredSessionId])
+    const runningList =
+      (await deps.syncFrontmostBrowsers?.().catch(() => null)) ?? deps.listRunningBrowsers?.() ?? []
+    const explicitSid = preferredSessionId?.trim() || null
+    // 若前端明确传入目标运行窗口（含防误填确认后选择的窗口），严格只填该窗口，绝不跨窗误填到其他账号
+    const candidates = explicitSid
+      ? buildCandidateRunningBrowsers([explicitSid], runningList, true)
+      : buildCandidateRunningBrowsers([rec.sessionId], runningList, false)
     if (candidates.length > 0) {
       let lastReason: string | undefined
       for (const running of candidates) {
@@ -703,7 +714,10 @@ export function createTwoFaModule(deps: {
     }
     clipboard.writeText(clean)
 
-    const candidates = buildCandidateRunningBrowsers([preferredSessionId])
+    const runningList =
+      (await deps.syncFrontmostBrowsers?.().catch(() => null)) ?? deps.listRunningBrowsers?.() ?? []
+    const explicitSid = preferredSessionId?.trim() || null
+    const candidates = buildCandidateRunningBrowsers([explicitSid], runningList, Boolean(explicitSid))
     if (candidates.length > 0) {
       let lastReason: string | undefined
       for (const running of candidates) {
