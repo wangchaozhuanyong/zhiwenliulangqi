@@ -8,7 +8,7 @@ import {
   type StoredWorkspace
 } from '../../../../shared/sessions'
 import {
-  GOOGLE_QUICK_URLS,
+  DEFAULT_QUICK_LINKS,
   MAJOR_COUNTRIES,
   normalizeStartupUrls,
   type BrowserKernelMode,
@@ -16,6 +16,7 @@ import {
 } from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
 import { useSessionsStore } from '../../stores/sessions'
+import QuickLinksManageModal from './QuickLinksManageModal'
 
 type ProxySetupMode = 'auto' | 'manual' | 'direct_bypass' | 'unbound'
 
@@ -99,6 +100,17 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   const [launchAfterCreate, setLaunchAfterCreate] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [quickLinksModalOpen, setQuickLinksModalOpen] = useState(false)
+  const quickLinks = settings.quickLinks ?? DEFAULT_QUICK_LINKS
+
+  const togglePresetStartupUrl = (url: string): void => {
+    const current = normalizeStartupUrls(startupUrlsText)
+    const exists = current.some((u) => u.toLowerCase() === url.toLowerCase())
+    const next = exists
+      ? current.filter((u) => u.toLowerCase() !== url.toLowerCase())
+      : [...current, url]
+    setStartupUrlsText(next.join('\n'))
+  }
 
   const filteredProxies = useMemo(() => {
     const q = proxyQuery.trim().toLowerCase()
@@ -190,6 +202,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           allowDirectBypass: true,
           manualProxyOnly,
           kernelMode,
+          startupUrls: resolvedStartupUrls,
           ...(pinned ? { pinned: true } : {})
         })
         proxySummary = '，已设为本窗口直连（免熔断）'
@@ -200,7 +213,8 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           sessionId: newSessionId,
           ...(pinned ? { pinned: true } : {}),
           manualProxyOnly,
-          kernelMode
+          kernelMode,
+          startupUrls: resolvedStartupUrls
         })
       }
 
@@ -518,7 +532,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
         <div className="cd-create-section">
           <div className="cd-create-section-head">
             <span className="cd-create-label" style={{ fontWeight: 600, color: 'var(--cd-text)' }}>
-              启动默认打开网站（留空 = 不打开网站）
+              启动默认打开网站（留空 = 不打开网站，支持多行）
             </span>
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
               <button
@@ -529,33 +543,32 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
               >
                 空白页
               </button>
+              {quickLinks.map((ql) => {
+                const selected = normalizeStartupUrls(startupUrlsText).some(
+                  (u) => u.toLowerCase() === ql.url.toLowerCase()
+                )
+                return (
+                  <button
+                    key={ql.id}
+                    type="button"
+                    className={`cd-btn ${selected ? 'cd-btn-primary' : ''}`}
+                    style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                    title={`点击${selected ? '移除' : '加入'}：${ql.url}`}
+                    onClick={() => togglePresetStartupUrl(ql.url)}
+                  >
+                    {ql.icon ? `${ql.icon} ` : ''}
+                    {ql.label}
+                  </button>
+                )
+              })}
               <button
                 type="button"
                 className="cd-btn"
                 style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
-                onClick={() => setStartupUrlsText(GOOGLE_QUICK_URLS.gcpBilling)}
+                title="自定义增删改快捷操作网页"
+                onClick={() => setQuickLinksModalOpen(true)}
               >
-                GCP 结算
-              </button>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
-                onClick={() =>
-                  setStartupUrlsText(
-                    `${GOOGLE_QUICK_URLS.gcpBilling}\n${GOOGLE_QUICK_URLS.aiStudio}`
-                  )
-                }
-              >
-                GCP + AIS
-              </button>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
-                onClick={() => setStartupUrlsText('https://ip.me')}
-              >
-                ip.me
+                ⚙ 管理快捷网页
               </button>
             </div>
           </div>
@@ -567,6 +580,10 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
             style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
           />
         </div>
+        <QuickLinksManageModal
+          open={quickLinksModalOpen}
+          onClose={() => setQuickLinksModalOpen(false)}
+        />
 
         <div className="cd-create-opts" style={{ flexWrap: 'wrap', gap: 10 }}>
           <Checkbox

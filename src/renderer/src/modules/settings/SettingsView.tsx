@@ -2,9 +2,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { App as AntdApp, Input, InputNumber, Modal, Popconfirm, Radio, Slider, Switch } from 'antd'
 import {
-  GOOGLE_QUICK_URLS,
+  DEFAULT_QUICK_LINKS,
   normalizeStartupUrls,
   type NewWindowProxyMode,
+  type QuickLinkItem,
   type StorageDiagnosticsSnapshot,
   type VaultImportMode
 } from '../../../../shared/modules'
@@ -52,6 +53,55 @@ export default function SettingsView(): React.JSX.Element {
   const [storageScanning, setStorageScanning] = useState(false)
   const [storageCleaning, setStorageCleaning] = useState(false)
   const [pruningAllSa, setPruningAllSa] = useState(false)
+  const [newQlIcon, setNewQlIcon] = useState('🌐')
+  const [newQlLabel, setNewQlLabel] = useState('')
+  const [newQlUrl, setNewQlUrl] = useState('')
+  const savedQuickLinks: QuickLinkItem[] = settings.quickLinks ?? DEFAULT_QUICK_LINKS
+
+  const handleAddQuickLink = async (): Promise<void> => {
+    const trimmed = newQlUrl.trim()
+    if (!trimmed) {
+      message.warning('请输入要添加的快捷网址')
+      return
+    }
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    let validUrl: string
+    try {
+      const parsed = new URL(candidate)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('bad')
+      validUrl = parsed.toString()
+    } catch {
+      message.warning('请输入有效的 http / https 网址（如 https://ip.me）')
+      return
+    }
+    const label = newQlLabel.trim() || new URL(validUrl).hostname.replace(/^www\./i, '')
+    const nextItem: QuickLinkItem = {
+      id: `ql-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      icon: newQlIcon.trim().slice(0, 4) || '🌐',
+      label: label.slice(0, 24),
+      url: validUrl
+    }
+    await updateSettings({ quickLinks: [...savedQuickLinks, nextItem] })
+    setNewQlIcon('🌐')
+    setNewQlLabel('')
+    setNewQlUrl('')
+    message.success(`已添加快捷网页「${nextItem.label}」，工作台与新建预设已同步`)
+  }
+
+  const handleDeleteQuickLink = async (item: QuickLinkItem): Promise<void> => {
+    const next = savedQuickLinks.filter((x) => x.id !== item.id)
+    await updateSettings({ quickLinks: next })
+    message.success(`已删除快捷网页「${item.label}」`)
+  }
+
+  const handleMoveQuickLink = async (idx: number, delta: -1 | 1): Promise<void> => {
+    const target = idx + delta
+    if (target < 0 || target >= savedQuickLinks.length) return
+    const next = [...savedQuickLinks]
+    const [moved] = next.splice(idx, 1)
+    next.splice(target, 0, moved)
+    await updateSettings({ quickLinks: next })
+  }
 
   // 跨机加密备份包（.cdvault）导出/导入弹窗状态
   const [vaultExportOpen, setVaultExportOpen] = useState(false)
@@ -451,34 +501,29 @@ export default function SettingsView(): React.JSX.Element {
               >
                 不打开网站（空白页）
               </button>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
-                onClick={() => void handleSaveStartupUrls(GOOGLE_QUICK_URLS.gcpBilling)}
-              >
-                仅 GCP 结算
-              </button>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
-                onClick={() =>
-                  void handleSaveStartupUrls(
-                    `${GOOGLE_QUICK_URLS.gcpBilling}\n${GOOGLE_QUICK_URLS.aiStudio}`
-                  )
-                }
-              >
-                GCP + AI Studio 双标签
-              </button>
-              <button
-                type="button"
-                className="cd-btn"
-                style={{ height: 24, padding: '0 9px', fontSize: 11 }}
-                onClick={() => void handleSaveStartupUrls('https://ip.me')}
-              >
-                IP 检测 (ip.me)
-              </button>
+              {savedQuickLinks.map((ql) => {
+                const isSelected = savedStartupUrls.some(
+                  (u) => u.toLowerCase() === ql.url.toLowerCase()
+                )
+                return (
+                  <button
+                    key={ql.id}
+                    type="button"
+                    className={`cd-btn ${isSelected ? 'cd-btn-primary' : ''}`}
+                    style={{ height: 24, padding: '0 9px', fontSize: 11 }}
+                    title={`点击${isSelected ? '从默认启动网址移除' : '加入默认启动网址'}：${ql.url}`}
+                    onClick={() => {
+                      const next = isSelected
+                        ? savedStartupUrls.filter((u) => u.toLowerCase() !== ql.url.toLowerCase())
+                        : [...savedStartupUrls, ql.url]
+                      void handleSaveStartupUrls(next.join('\n'))
+                    }}
+                  >
+                    {ql.icon ? `${ql.icon} ` : ''}
+                    {ql.label}
+                  </button>
+                )
+              })}
             </div>
 
             <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
@@ -498,6 +543,147 @@ export default function SettingsView(): React.JSX.Element {
                 保存默认网站
               </button>
             </div>
+          </div>
+
+          <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--cd-border)' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                marginBottom: 8
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  🌐 快捷操作网页管理（共 {savedQuickLinks.length} 个）
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                  同步显示在左侧分屏栏、宽屏顶栏与新建环境预设，点击一键在右侧真内核打开，支持随时添加与删除
+                </div>
+              </div>
+              <button
+                type="button"
+                className="cd-btn"
+                style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                onClick={() => {
+                  void updateSettings({ quickLinks: [...DEFAULT_QUICK_LINKS] })
+                  message.success('已恢复默认快捷操作网页')
+                }}
+              >
+                恢复默认
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+              <Input
+                value={newQlIcon}
+                maxLength={4}
+                onChange={(e) => setNewQlIcon(e.target.value)}
+                style={{ width: 44, textAlign: 'center' }}
+                placeholder="🌐"
+              />
+              <Input
+                value={newQlLabel}
+                maxLength={24}
+                onChange={(e) => setNewQlLabel(e.target.value)}
+                style={{ width: 110 }}
+                placeholder="名称（如 ip.me）"
+              />
+              <Input
+                value={newQlUrl}
+                onChange={(e) => setNewQlUrl(e.target.value)}
+                onPressEnter={() => void handleAddQuickLink()}
+                style={{ flex: 1, minWidth: 150, fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+                placeholder="输入网址，如 https://ip.me"
+              />
+              <button
+                type="button"
+                className="cd-btn cd-btn-primary"
+                style={{ height: 32, padding: '0 12px', flexShrink: 0 }}
+                disabled={!newQlUrl.trim()}
+                onClick={() => void handleAddQuickLink()}
+              >
+                + 添加
+              </button>
+            </div>
+
+            {savedQuickLinks.length === 0 ? (
+              <div style={{ fontSize: 11.5, color: 'var(--cd-text-faint)', padding: '6px 0' }}>
+                暂无快捷操作网页，可在上方添加常用网址或点右上角恢复默认。
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 190, overflowY: 'auto' }}>
+                {savedQuickLinks.map((ql, idx) => (
+                  <div
+                    key={ql.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '5px 8px',
+                      borderRadius: 7,
+                      border: '1px solid var(--cd-border)',
+                      background: 'var(--cd-bg-subtle)'
+                    }}
+                  >
+                    <span style={{ fontSize: 13 }}>{ql.icon || '🌐'}</span>
+                    <span style={{ fontWeight: 600, fontSize: 12, whiteSpace: 'nowrap' }}>{ql.label}</span>
+                    <span
+                      className="cd-mono"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        fontSize: 11,
+                        color: 'var(--cd-text-muted)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                      }}
+                      title={ql.url}
+                    >
+                      {ql.url}
+                    </span>
+                    <button
+                      type="button"
+                      className="cd-btn-icon"
+                      style={{ width: 20, height: 20, fontSize: 11 }}
+                      disabled={idx === 0}
+                      title="上移"
+                      onClick={() => void handleMoveQuickLink(idx, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-btn-icon"
+                      style={{ width: 20, height: 20, fontSize: 11 }}
+                      disabled={idx === savedQuickLinks.length - 1}
+                      title="下移"
+                      onClick={() => void handleMoveQuickLink(idx, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="cd-btn"
+                      style={{
+                        height: 22,
+                        padding: '0 7px',
+                        fontSize: 11,
+                        color: 'var(--cd-red)',
+                        borderColor: 'rgba(239,68,68,0.3)'
+                      }}
+                      onClick={() => void handleDeleteQuickLink(ql)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="cd-setting-row" style={{ marginTop: 10 }}>

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { App as AntdApp } from 'antd'
-import { computeProxyPoolStats } from '../../../../shared/modules'
+import { computeProxyPoolStats, DEFAULT_QUICK_LINKS } from '../../../../shared/modules'
 import brandLogoUrl from '../../../../../resources/logo-transparent-256.png'
 import { useAppearanceStore } from '../../stores/appearance'
 import { windowTrafficControls } from '../../stores/browser'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
+import QuickLinksManageModal from '../workbench/QuickLinksManageModal'
 
 export default function TopHeader(): React.JSX.Element {
   const { message } = AntdApp.useApp()
@@ -30,12 +31,14 @@ export default function TopHeader(): React.JSX.Element {
   const toggleAddressDrawer = useCloudDockStore((s) => s.toggleAddressDrawer)
   const arrangeExternalWindows = useCloudDockStore((s) => s.arrangeExternalWindows)
   const closeAllExternalBrowsers = useCloudDockStore((s) => s.closeAllExternalBrowsers)
+  const openUrlInExternalBrowser = useCloudDockStore((s) => s.openUrlInExternalBrowser)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
   const [isOsFullscreen, setIsOsFullscreen] = useState(false)
   const [busyWindowOp, setBusyWindowOp] = useState(false)
+  const [quickLinksModalOpen, setQuickLinksModalOpen] = useState(false)
   const shortcutLabel = windowTrafficControls ? '⌘K' : 'Ctrl+K'
 
   useEffect(() => {
@@ -122,6 +125,34 @@ export default function TopHeader(): React.JSX.Element {
     void setMode(resolvedTheme === 'dark' ? 'light' : 'dark')
   }
 
+  const handleOpenQuickLinksMenu = async (e: React.MouseEvent<HTMLButtonElement>): Promise<void> => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const items = settings.quickLinks ?? DEFAULT_QUICK_LINKS
+    const picked = await window.api.cloudDock.showQuickLinksMenu({
+      items,
+      x: Math.round(rect.left),
+      y: Math.round(rect.bottom + 2)
+    })
+    if (!picked) return
+    if (picked.action === 'add' || picked.action === 'manage') {
+      setQuickLinksModalOpen(true)
+      return
+    }
+    const targetSessionId = activeId ?? runningBrowsers[0]?.sessionId ?? sessions[0]?.id ?? null
+    if (!targetSessionId) {
+      message.warning('请先创建一个账号环境')
+      return
+    }
+    const res = await openUrlInExternalBrowser({
+      sessionId: targetSessionId,
+      url: picked.link.url,
+      activate: true
+    })
+    if (!res.ok) {
+      message.warning(res.error || '打开快捷网页失败')
+    }
+  }
+
   const handleToggleSplitDock = async (): Promise<void> => {
     if (busyWindowOp) return
     setBusyWindowOp(true)
@@ -172,7 +203,16 @@ export default function TopHeader(): React.JSX.Element {
         </div>
 
         <div className="cd-header-right" style={{ gap: 4 }}>
-          {hasSavedCredsForActive && (
+          <button
+          type="button"
+          className="cd-pill-btn"
+          onClick={(e) => void handleOpenQuickLinksMenu(e)}
+          title="在当前选中账号的真内核浏览器中一键打开常用快捷网页，并支持自定义增删改"
+        >
+          <span>🌐 快捷网页 ▾</span>
+        </button>
+
+        {hasSavedCredsForActive && (
             <button
               type="button"
               className="cd-pill-btn"
@@ -300,6 +340,15 @@ export default function TopHeader(): React.JSX.Element {
           <span>📐 分屏联动</span>
         </button>
 
+        <button
+          type="button"
+          className="cd-pill-btn"
+          onClick={(e) => void handleOpenQuickLinksMenu(e)}
+          title="在当前选中账号的真内核浏览器中一键打开常用快捷网页，并支持自定义增删改"
+        >
+          <span>🌐 快捷网页 ▾</span>
+        </button>
+
         {hasSavedCredsForActive && (
           <button
             type="button"
@@ -410,6 +459,10 @@ export default function TopHeader(): React.JSX.Element {
           <span>{resolvedTheme === 'dark' ? '☀️ 浅色' : '🌙 暗黑'}</span>
         </button>
       </div>
+      <QuickLinksManageModal
+        open={quickLinksModalOpen}
+        onClose={() => setQuickLinksModalOpen(false)}
+      />
     </header>
   )
 }

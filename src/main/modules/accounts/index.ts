@@ -118,6 +118,11 @@ export function createCloudDockAccountsModule(deps: {
       } else if (payload.kernelMode === null) {
         delete entry.kernelMode
       }
+      if (Array.isArray(payload.startupUrls)) {
+        entry.startupUrls = normalizeStartupUrls(payload.startupUrls)
+      } else if (payload.startupUrls === null) {
+        delete entry.startupUrls
+      }
       if (
         payload.accountStatus === 'active' ||
         payload.accountStatus === 'need_login' ||
@@ -164,6 +169,7 @@ export function createCloudDockAccountsModule(deps: {
         allowDirectBypass: src?.allowDirectBypass,
         manualProxyOnly: src?.manualProxyOnly,
         ...(src?.kernelMode ? { kernelMode: src.kernelMode } : {}),
+        ...(Array.isArray(src?.startupUrls) ? { startupUrls: [...src.startupUrls] } : {}),
         fingerprintSeed: generateFingerprintSeed(),
         accountStatus: 'active',
         createdAt: now,
@@ -291,6 +297,7 @@ export function createCloudDockAccountsModule(deps: {
           pinned: false,
           proxyId: null,
           manualProxyOnly: Boolean(db.settings.defaultNewWindowManualProxyOnly),
+          startupUrls: [...resolvedStartupUrls],
           fingerprintSeed: generateFingerprintSeed(),
           accountStatus: 'active',
           createdAt: now,

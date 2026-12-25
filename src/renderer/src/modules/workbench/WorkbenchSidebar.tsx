@@ -7,6 +7,7 @@ import {
   type StoredSession
 } from '../../../../shared/sessions'
 import {
+  DEFAULT_QUICK_LINKS,
   GOOGLE_QUICK_URLS,
   normalizeStartupUrls,
   type BatchImportAccountRow,
@@ -17,6 +18,7 @@ import { confirmSessionDelete, showWorkspacePicker } from '../../dialogs'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 import CreateAccountModal from './CreateAccountModal'
+import QuickLinksManageModal from './QuickLinksManageModal'
 import WorkbenchExpandedTable, { type ExpandedStatusFilter } from './WorkbenchExpandedTable'
 import WorkbenchSplitDockPanel from './WorkbenchSplitDockPanel'
 
@@ -82,6 +84,7 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
   const focusExternalBrowser = useCloudDockStore((s) => s.focusExternalBrowser)
   const closeExternalBrowser = useCloudDockStore((s) => s.closeExternalBrowser)
+  const openUrlInExternalBrowser = useCloudDockStore((s) => s.openUrlInExternalBrowser)
   const migrateLegacyCookies = useCloudDockStore((s) => s.migrateLegacyCookies)
   const importRawCookies = useCloudDockStore((s) => s.importRawCookies)
   const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
@@ -129,14 +132,16 @@ export default function WorkbenchSidebar(): React.JSX.Element {
   } | null>(null)
   const [deletingGroup, setDeletingGroup] = useState(false)
 
-  // 统一编辑资料弹窗（窗口名称 + 备注 + 谷歌邮箱 + 银行卡 + 浏览器内核）
+  // 统一编辑资料弹窗（窗口名称 + 备注 + 谷歌邮箱 + 银行卡 + 启动网址 + 浏览器内核）
   const [editTarget, setEditTarget] = useState<StoredSession | null>(null)
   const [editNameInput, setEditNameInput] = useState('')
   const [noteInput, setNoteInput] = useState('')
   const [emailInput, setEmailInput] = useState('')
   const [bankCardInput, setBankCardInput] = useState('')
+  const [editStartupUrlsInput, setEditStartupUrlsInput] = useState('')
   const [kernelModeInput, setKernelModeInput] = useState<'' | BrowserKernelMode>('')
   const [savingProfile, setSavingProfile] = useState(false)
+  const [quickLinksManageOpen, setQuickLinksManageOpen] = useState(false)
 
   // 导入 Cookie 弹窗（直接写入真内核 Profile）
   const [cookieTarget, setCookieTarget] = useState<StoredSession | null>(null)
@@ -150,6 +155,12 @@ export default function WorkbenchSidebar(): React.JSX.Element {
     setNoteInput(target.note || '')
     setEmailInput(meta?.email || '')
     setBankCardInput(meta?.bankCard || '')
+    const initialStartup = Array.isArray(meta?.startupUrls)
+      ? meta.startupUrls
+      : Array.isArray(target.tabs)
+        ? target.tabs.map((t) => t.url).filter((u) => /^https?:\/\//i.test(u))
+        : []
+    setEditStartupUrlsInput(initialStartup.join('\n'))
     setKernelModeInput(meta?.kernelMode ?? '')
   }, [])
 
@@ -159,7 +170,8 @@ export default function WorkbenchSidebar(): React.JSX.Element {
     groupManageOpen ||
     deleteGroupTarget !== null ||
     editTarget !== null ||
-    cookieTarget !== null
+    cookieTarget !== null ||
+    quickLinksManageOpen
   useEffect(() => {
     setOverlayModalOpen(anyModalOpen, 'sidebar')
     return () => setOverlayModalOpen(false, 'sidebar')
@@ -708,10 +720,11 @@ export default function WorkbenchSidebar(): React.JSX.Element {
         sessionId: editTarget.id,
         email: emailInput.trim(),
         bankCard: bankCardInput.trim(),
+        startupUrls: normalizeStartupUrls(editStartupUrlsInput),
         kernelMode: kernelModeInput === '' ? null : kernelModeInput
       })
       setEditTarget(null)
-      message.success('环境名称、备注、邮箱、银行卡与内核设置已保存并实时同步')
+      message.success('环境资料、启动网址与内核设置已保存并实时同步')
     } finally {
       setSavingProfile(false)
     }
@@ -743,10 +756,33 @@ export default function WorkbenchSidebar(): React.JSX.Element {
     }
   }
 
+  const handleOpenQuickLink = useCallback(
+    async (url: string): Promise<void> => {
+      const targetSessionId = activeId ?? runningBrowsers[0]?.sessionId ?? sessions[0]?.id ?? null
+      if (!targetSessionId) {
+        message.warning('请先创建一个账号环境')
+        return
+      }
+      const res = await openUrlInExternalBrowser({
+        sessionId: targetSessionId,
+        url,
+        activate: true
+      })
+      if (!res.ok) {
+        message.warning(res.error || '打开快捷网页失败')
+        if (res.error && (res.error.includes('硬熔断') || res.error.includes('代理'))) {
+          openProxyPicker(targetSessionId)
+        }
+      }
+    },
+    [activeId, runningBrowsers, sessions, openUrlInExternalBrowser, message, openProxyPicker]
+  )
+
   const globalDefaultKernelLabel =
     (settings.defaultBrowserKernel ?? 'fingerprint') === 'genuine_chrome'
       ? '🌐 本机正版 Chrome'
       : '🧬 C++ 指纹内核'
+  const quickLinks = settings.quickLinks ?? DEFAULT_QUICK_LINKS
 
   return (
     <>
@@ -773,6 +809,8 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           onRestartAccount={(sid) => void handleRestartAccount(sid)}
           onCloseAccount={(sid) => void handleCloseAccount(sid)}
           onCollectOne={(sid) => void handleCollectOne(sid)}
+          onOpenQuickLink={(url) => void handleOpenQuickLink(url)}
+          onOpenManageQuickLinks={() => setQuickLinksManageOpen(true)}
           onOpenCreate={() => setCreateOpen(true)}
           onOpenEditMeta={openProfileEditModal}
           onOpenManageGroups={() => setGroupManageOpen(true)}
@@ -1153,6 +1191,51 @@ export default function WorkbenchSidebar(): React.JSX.Element {
             />
           </div>
           <div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                启动默认打开网站（留空 = 不打开网站，下次打开生效）
+              </span>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`cd-btn ${!editStartupUrlsInput.trim() ? 'cd-btn-primary' : ''}`}
+                  style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                  onClick={() => setEditStartupUrlsInput('')}
+                >
+                  空白页
+                </button>
+                {quickLinks.map((ql) => {
+                  const cur = normalizeStartupUrls(editStartupUrlsInput)
+                  const selected = cur.some((u) => u.toLowerCase() === ql.url.toLowerCase())
+                  return (
+                    <button
+                      key={ql.id}
+                      type="button"
+                      className={`cd-btn ${selected ? 'cd-btn-primary' : ''}`}
+                      style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                      onClick={() => {
+                        const next = selected
+                          ? cur.filter((u) => u.toLowerCase() !== ql.url.toLowerCase())
+                          : [...cur, ql.url]
+                        setEditStartupUrlsInput(next.join('\n'))
+                      }}
+                    >
+                      {ql.icon ? `${ql.icon} ` : ''}
+                      {ql.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <Input.TextArea
+              autoSize={{ minRows: 1, maxRows: 3 }}
+              value={editStartupUrlsInput}
+              onChange={(e) => setEditStartupUrlsInput(e.target.value)}
+              placeholder="留空 = 仅打开空白新标签页；如需自动打开，每行输入一个网址（如 https://ip.me）"
+              style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+            />
+          </div>
+          <div>
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
               浏览器内核（下次打开生效；不同内核独立 Profile 隔离）
             </div>
@@ -1214,6 +1297,10 @@ export default function WorkbenchSidebar(): React.JSX.Element {
           />
         </div>
       </Modal>
+      <QuickLinksManageModal
+        open={quickLinksManageOpen}
+        onClose={() => setQuickLinksManageOpen(false)}
+      />
     </>
   )
 }

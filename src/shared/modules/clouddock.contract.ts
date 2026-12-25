@@ -162,6 +162,8 @@ export interface AccountMeta {
   manualProxyOnly?: boolean
   /** 该账号专属浏览器内核（未设置时继承全局 settings.defaultBrowserKernel，默认 C++ 指纹内核） */
   kernelMode?: BrowserKernelMode
+  /** 该账号专属启动默认打开网站（未设置时兼容历史 tabs 或继承全局 defaultStartupUrls；[] = 仅空白页） */
+  startupUrls?: string[]
   fingerprintSeed: string
   accountStatus: AccountHealthStatus
   createdAt: number
@@ -266,6 +268,7 @@ export interface UpdateAccountMetaPayload {
   allowDirectBypass?: boolean
   manualProxyOnly?: boolean
   kernelMode?: BrowserKernelMode | null
+  startupUrls?: string[] | null
   accountStatus?: AccountHealthStatus
 }
 

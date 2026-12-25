@@ -46,6 +46,7 @@ import {
   type SyncExternalCookiesResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
+import { loadSnapshot } from '../../store'
 import {
   createCdpTab,
   listCdpPageTargets,
@@ -2775,10 +2776,39 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    // 默认启动网址严格遵循设置项 defaultStartupUrls（空数组 [] = 不强开网站，直接开干净新标签页 / 恢复上次会话）
-    const defaultUrls = Array.isArray(db.settings.defaultStartupUrls)
-      ? db.settings.defaultStartupUrls.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))
-      : []
+    // 启动网址解析优先级：
+    // 1. 显式传入的 payload.urls（例如快捷网页 / 自动化打开指定页）
+    // 2. 该账号专属 accountMeta.startupUrls（新建/编辑环境时填写的网址，[] 表示显式留空仅开空白页）
+    // 3. 兼容旧数据：若账号从未写入 startupUrls 字段，回退读取 sessions.json 里该账号保存的 tabs 网址
+    // 4. 全局设置 defaultStartupUrls（留空 = 不强开网站）
+    const metaStartup = db.accountMeta[sessionId]?.startupUrls
+    let accountDefaultUrls: string[]
+    if (Array.isArray(metaStartup)) {
+      accountDefaultUrls = metaStartup.filter(
+        (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
+      )
+    } else {
+      let legacyTabUrls: string[] = []
+      try {
+        const snap = await loadSnapshot()
+        const sess = snap.sessions.find((s) => s.id === sessionId)
+        if (sess && Array.isArray(sess.tabs) && sess.tabs.length > 0) {
+          legacyTabUrls = sess.tabs
+            .map((t) => (typeof t?.url === 'string' ? t.url.trim() : ''))
+            .filter((u) => /^https?:\/\//i.test(u))
+        }
+      } catch {
+        legacyTabUrls = []
+      }
+      accountDefaultUrls =
+        legacyTabUrls.length > 0
+          ? legacyTabUrls
+          : Array.isArray(db.settings.defaultStartupUrls)
+            ? db.settings.defaultStartupUrls.filter(
+                (u) => typeof u === 'string' && /^https?:\/\//i.test(u)
+              )
+            : []
+    }
     const sanitizedInputUrls = Array.isArray(payload.urls)
       ? payload.urls
           .map((raw) => {
@@ -2806,7 +2836,7 @@ export function createAntiLeakModule(deps: {
           })
           .filter((u): u is string => Boolean(u))
       : []
-    const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : defaultUrls
+    const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : accountDefaultUrls
 
     const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
 

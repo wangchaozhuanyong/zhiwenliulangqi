@@ -7,6 +7,7 @@ import {
   type StoredWorkspace
 } from '../../../../shared/sessions'
 import {
+  DEFAULT_QUICK_LINKS,
   formatCurrencyAmount,
   resolveGcpCurrency,
   type ProxyPoolItem,
@@ -37,6 +38,8 @@ export interface WorkbenchSplitDockPanelProps {
   onRestartAccount: (sessionId: string) => void
   onCloseAccount: (sessionId: string) => void
   onCollectOne: (sessionId: string) => void
+  onOpenQuickLink: (url: string) => void
+  onOpenManageQuickLinks: () => void
   onOpenCreate: () => void
   onOpenEditMeta: (session: StoredSession) => void
   onOpenManageGroups: () => void
@@ -72,6 +75,8 @@ export default function WorkbenchSplitDockPanel(
     onRestartAccount,
     onCloseAccount,
     onCollectOne,
+    onOpenQuickLink,
+    onOpenManageQuickLinks,
     onOpenCreate,
     onOpenEditMeta,
     onOpenManageGroups,
@@ -93,6 +98,7 @@ export default function WorkbenchSplitDockPanel(
 
   const isCompact = sidebarDensity === 'compact'
   const globalDefaultKernel = settings.defaultBrowserKernel ?? 'fingerprint'
+  const quickLinks = settings.quickLinks ?? DEFAULT_QUICK_LINKS
 
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -241,6 +247,30 @@ export default function WorkbenchSplitDockPanel(
         <div className="cd-split-tip">
           ✨ 左侧切换 · 右侧显示：单击已运行秒切右侧置顶，未运行自动在右侧打开真内核
         </div>
+      </div>
+
+      {/* 快捷操作网页直达栏（支持自由添加、修改、排序与删除） */}
+      <div className="cd-split-quicklinks">
+        {quickLinks.map((ql) => (
+          <button
+            key={ql.id}
+            type="button"
+            className="cd-split-ql-pill"
+            title={`在当前账号右侧浏览器中打开：${ql.url}`}
+            onClick={() => onOpenQuickLink(ql.url)}
+          >
+            <span>{ql.icon || '🌐'}</span>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{ql.label}</span>
+          </button>
+        ))}
+        <button
+          type="button"
+          className="cd-split-ql-pill manage"
+          title="添加、修改或删除快捷操作网页"
+          onClick={onOpenManageQuickLinks}
+        >
+          {quickLinks.length === 0 ? '+ 添加快捷网页' : '⚙ 快捷管理'}
+        </button>
       </div>
 
       {/* 账号列表区 */}
