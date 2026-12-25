@@ -139,6 +139,7 @@ export default function QuickLinksManageModal({
         </div>
       }
       width={540}
+      style={{ maxWidth: 'calc(100vw - 16px)' }}
       centered
       destroyOnHidden
     >
@@ -171,14 +172,14 @@ export default function QuickLinksManageModal({
             value={newLabel}
             maxLength={24}
             onChange={(e) => setNewLabel(e.target.value)}
-            style={{ width: 120 }}
+            style={{ width: 112, flex: '1 1 100px' }}
             placeholder="名称（如 IP检测）"
           />
           <Input
             value={newUrl}
             onChange={(e) => setNewUrl(e.target.value)}
             onPressEnter={() => void handleAdd()}
-            style={{ flex: 1, minWidth: 160, fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+            style={{ flex: '2 1 140px', minWidth: 120, fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
             placeholder="网址（如 https://ip.me）"
           />
           <button
@@ -208,6 +209,7 @@ export default function QuickLinksManageModal({
                     display: 'flex',
                     alignItems: 'center',
                     gap: 6,
+                    flexWrap: 'wrap',
                     padding: '7px 9px',
                     borderRadius: 8,
                     border: '1px solid var(--cd-border)',

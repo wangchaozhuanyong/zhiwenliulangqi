@@ -97,7 +97,7 @@ export default function QuickAccountJumpModal(): React.JSX.Element {
       footer={null}
       width={600}
       closable={false}
-      style={{ top: 72 }}
+      style={{ top: 56, maxWidth: 'calc(100vw - 16px)' }}
       styles={{ body: { padding: '14px 16px' } }}
       destroyOnHidden
     >

@@ -44,6 +44,7 @@ export default function ProxyPoolView(): React.JSX.Element {
   const proxies = useCloudDockStore((s) => s.proxies)
   const settings = useCloudDockStore((s) => s.settings)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
   const batchImportProxies = useCloudDockStore((s) => s.batchImportProxies)
   const updateProxy = useCloudDockStore((s) => s.updateProxy)
   const deleteProxy = useCloudDockStore((s) => s.deleteProxy)
@@ -51,6 +52,7 @@ export default function ProxyPoolView(): React.JSX.Element {
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
   const testProxyOne = useCloudDockStore((s) => s.testProxyOne)
   const simulateProxyStatus = useCloudDockStore((s) => s.simulateProxyStatus)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
   const sessions = useSessionsStore((s) => s.sessions)
@@ -360,15 +362,24 @@ export default function ProxyPoolView(): React.JSX.Element {
 
   const handleAutoAssignAll = async (): Promise<void> => {
     const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
+    const directRunningAssigned = res.assignments.filter((a) =>
+      runningBrowsers.some(
+        (inst) => inst.sessionId === a.sessionId && inst.launchedProxyMode === 'direct'
+      )
+    ).length
     const skipDetails: string[] = []
     if (res.skippedManualOnlyCount) skipDetails.push(`仅手动指定 ${res.skippedManualOnlyCount} 个`)
     if (res.skippedDirectBypassCount) skipDetails.push(`直连免熔断 ${res.skippedDirectBypassCount} 个`)
     const skipTail = skipDetails.length > 0 ? `（已自动跳过：${skipDetails.join('、')}）` : ''
+    const restartTail =
+      directRunningAssigned > 0
+        ? `；其中 ${directRunningAssigned} 个正在以本地直连运行，请在工作台点击「⚠ 重开生效」切换走代理`
+        : ''
     if (res.assignedCount === 0 && res.insufficientCount === 0) {
       message.info(`所有参与自动分配的窗口均已就绪，无需补配${skipTail}`)
-    } else if (res.insufficientCount > 0) {
+    } else if (res.insufficientCount > 0 || directRunningAssigned > 0) {
       message.warning(
-        `已自动分配 ${res.assignedCount} 个窗口，仍有 ${res.insufficientCount} 个窗口因可自动分配的代理空位不足未分配${skipTail}`
+        `已自动分配 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，仍有 ${res.insufficientCount} 个窗口因可自动分配的代理空位不足未分配` : ''}${skipTail}${restartTail}`
       )
     } else {
       message.success(`自动匹配完成：已为 ${res.assignedCount} 个窗口均衡分配可用代理${skipTail}`)
@@ -1248,10 +1259,17 @@ export default function ProxyPoolView(): React.JSX.Element {
                                 key={sid}
                                 className="cd-mini-tag"
                                 style={{ cursor: 'pointer' }}
-                                title="点击跳转到该账号窗口"
+                                title="点击切回工作台并聚焦/打开该账号右侧真内核浏览器"
                                 onClick={() => {
                                   void selectSession(sid)
                                   setActiveView('workbench')
+                                  void launchExternalBrowser({ sessionId: sid, mode: 'auto' }).then(
+                                    (res) => {
+                                      if (!res.ok) {
+                                        message.warning(res.error || '打开该账号真内核浏览器失败')
+                                      }
+                                    }
+                                  )
                                 }}
                               >
                                 {sessionNameMap.get(sid) ?? sid}

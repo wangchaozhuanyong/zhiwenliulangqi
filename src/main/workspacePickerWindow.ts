@@ -20,7 +20,7 @@ import type { UpdateSnapshot } from '../shared/updates'
 // 语言首帧注入防闪变），后续亮暗翻转由 appearance 广播链自动覆盖
 //（getAllWindows setBackgroundColor，设置窗同款零接线）。
 
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain, screen } from 'electron'
 import { randomUUID } from 'crypto'
 import { join, resolve } from 'path'
 import { is } from '@electron-toolkit/utils'
@@ -854,11 +854,31 @@ function openSheet(
         : context.kind === 'session-proxy'
           ? SHEET_FORM_WIDTH
           : PICKER_WINDOW_WIDTH
+  const parentBounds = mainWindow.getBounds()
+  const darwinNarrowParent =
+    process.platform === 'darwin' && parentBounds.width < width + 24
+  const isDarwinSheet = process.platform === 'darwin' && !darwinNarrowParent
+  const narrowCenteredPos = darwinNarrowParent
+    ? (() => {
+        const wa = screen.getDisplayMatching(parentBounds).workArea
+        const winH = contentHeight
+        const x = Math.max(
+          wa.x + 8,
+          Math.min(wa.x + wa.width - width - 8, Math.round(wa.x + (wa.width - width) / 2))
+        )
+        const y = Math.max(
+          wa.y + 8,
+          Math.min(wa.y + wa.height - winH - 8, Math.round(wa.y + (wa.height - winH) / 3))
+        )
+        return { x, y }
+      })()
+    : null
   const sheet = new BrowserWindow({
     width,
-    // darwin 创建期补偿（实测 sheet 附加扣减 28px，见 ready-to-show 复核注释）——
-    // 首帧即正确尺寸，滑出动画不带二次形变
-    height: contentHeight + (process.platform === 'darwin' ? 28 : 0),
+    // darwin 原生 sheet 创建期补偿（实测 sheet 附加扣减 28px，见 ready-to-show 复核注释）；
+    // 分屏窄窗下改用屏幕安全区居中独立子窗，避免 480px Sheet 超出 380px 左贴边父窗裁切
+    height: contentHeight + (isDarwinSheet ? 28 : 0),
+    ...(narrowCenteredPos ? { x: narrowCenteredPos.x, y: narrowCenteredPos.y } : {}),
     useContentSize: true,
     resizable: false,
     minimizable: false,
@@ -891,8 +911,9 @@ function openSheet(
     ...(process.platform === 'darwin'
       ? {
           frame: false as const,
-          vibrancy: 'sheet' as const,
-          visualEffectState: 'active' as const
+          vibrancy: (isDarwinSheet ? 'sheet' : 'popover') as 'sheet' | 'popover',
+          visualEffectState: 'active' as const,
+          ...(darwinNarrowParent ? { hasShadow: true, alwaysOnTop: true } : {})
         }
       : {}),
     backgroundColor:
@@ -900,7 +921,7 @@ function openSheet(
         ? '#00000000'
         : getAppearanceBackgroundColor(deps.getResolvedTheme()),
     parent: mainWindow,
-    modal: true,
+    modal: !darwinNarrowParent,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
@@ -918,7 +939,10 @@ function openSheet(
   sheet.on('page-title-updated', (event) => event.preventDefault())
   sheet.once('ready-to-show', () => {
     if (sheet.isDestroyed()) return
-    if (!(context.kind === 'app-update' && process.argv.includes('--agent-debug'))) sheet.show()
+    if (!(context.kind === 'app-update' && process.argv.includes('--agent-debug'))) {
+      sheet.show()
+      if (darwinNarrowParent) sheet.focus()
+    }
     // macOS sheet 附加时系统扣减标准标题条高度（实测恒定 −28px，frame:false 亦然；
     // Windows/Linux 理论不失配）——显窗后复核内容高度，失配即重申，flex 列布局
     // 才不会被压缩出内滚

@@ -2741,5 +2741,61 @@
   background: var(--cd-red-soft);
 }
 
+/* Narrow viewport (Split-Dock 368–410px) modal & portal responsiveness */
+@media (max-width: 560px) {
+  .ant-modal {
+    max-width: calc(100vw - 16px) !important;
+    margin: 8px auto !important;
+  }
+  .ant-modal .ant-modal-content {
+    padding: 12px 14px !important;
+  }
+  .ant-modal .ant-modal-header {
+    margin-bottom: 10px !important;
+  }
+  .ant-modal .ant-modal-body {
+    max-height: calc(100vh - 156px);
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .ant-modal .ant-modal-footer {
+    margin-top: 10px !important;
+  }
+  .cd-create-modal {
+    max-height: none;
+    overflow-y: visible;
+    padding-right: 0;
+  }
+  .cd-create-grid,
+  .cd-create-proxy-modes {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .cd-create-section {
+    padding: 8px 10px;
+  }
+  .cd-picker-status-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .cd-picker-list {
+    max-height: 40vh;
+  }
+  .cd-picker-item {
+    padding: 8px 10px;
+  }
+  .cd-qj-list {
+    max-height: 55vh;
+  }
+  .cd-qj-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+}
+
+
 
 

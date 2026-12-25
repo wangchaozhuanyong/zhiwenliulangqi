@@ -751,12 +751,21 @@ export function createCloudDockSettingsModule(deps: {
             : null
           const cleanCard = typeof rawMeta.bankCard === 'string' ? rawMeta.bankCard.trim().slice(0, 64) : ''
           const existing = db.accountMeta[sid]
+          const cleanStartupUrls = Array.isArray(rawMeta.startupUrls)
+            ? normalizeStartupUrls(rawMeta.startupUrls)
+            : undefined
+          const cleanKernelMode =
+            rawMeta.kernelMode === 'fingerprint' || rawMeta.kernelMode === 'genuine_chrome'
+              ? rawMeta.kernelMode
+              : undefined
           if (!existing || mode === 'replace') {
             db.accountMeta[sid] = {
               ...rawMeta,
               sessionId: sid,
               proxyId: mappedProxyId,
               bankCard: cleanCard || undefined,
+              ...(cleanKernelMode ? { kernelMode: cleanKernelMode } : { kernelMode: undefined }),
+              ...(cleanStartupUrls !== undefined ? { startupUrls: cleanStartupUrls } : {}),
               fingerprintSeed: rawMeta.fingerprintSeed || generateFingerprintSeed(),
               updatedAt: Date.now()
             }
@@ -770,6 +779,22 @@ export function createCloudDockSettingsModule(deps: {
             if (!existing.proxyId && mappedProxyId) existing.proxyId = mappedProxyId
             if (!existing.preferredCountry && rawMeta.preferredCountry) {
               existing.preferredCountry = rawMeta.preferredCountry
+            }
+            if (!existing.kernelMode && cleanKernelMode) {
+              existing.kernelMode = cleanKernelMode
+            }
+            if (existing.startupUrls === undefined && cleanStartupUrls !== undefined) {
+              existing.startupUrls = cleanStartupUrls
+            }
+            if (existing.manualProxyOnly === undefined && typeof rawMeta.manualProxyOnly === 'boolean') {
+              existing.manualProxyOnly = rawMeta.manualProxyOnly
+            }
+            if (
+              existing.allowDirectBypass === undefined &&
+              typeof rawMeta.allowDirectBypass === 'boolean' &&
+              !existing.proxyId
+            ) {
+              existing.allowDirectBypass = rawMeta.allowDirectBypass
             }
             existing.updatedAt = Date.now()
           }
@@ -892,6 +917,10 @@ export function createCloudDockSettingsModule(deps: {
                 typeof incoming.settings.strictDnsOnGenuineChrome === 'boolean'
                   ? incoming.settings.strictDnsOnGenuineChrome
                   : false,
+              defaultSplitDock:
+                typeof incoming.settings.defaultSplitDock === 'boolean'
+                  ? incoming.settings.defaultSplitDock
+                  : DEFAULT_CLOUDDOCK_SETTINGS.defaultSplitDock,
               quickLinks: normalizeQuickLinks(incoming.settings.quickLinks),
               externalKernelPath: samePlatform
                 ? incoming.settings.externalKernelPath || curKernelPath
@@ -917,6 +946,18 @@ export function createCloudDockSettingsModule(deps: {
             if (typeof incoming.settings.defaultNewWindowManualProxyOnly === 'boolean') {
               db.settings.defaultNewWindowManualProxyOnly =
                 incoming.settings.defaultNewWindowManualProxyOnly
+            }
+            if (
+              incoming.settings.defaultBrowserKernel === 'fingerprint' ||
+              incoming.settings.defaultBrowserKernel === 'genuine_chrome'
+            ) {
+              db.settings.defaultBrowserKernel = incoming.settings.defaultBrowserKernel
+            }
+            if (typeof incoming.settings.strictDnsOnGenuineChrome === 'boolean') {
+              db.settings.strictDnsOnGenuineChrome = incoming.settings.strictDnsOnGenuineChrome
+            }
+            if (typeof incoming.settings.defaultSplitDock === 'boolean') {
+              db.settings.defaultSplitDock = incoming.settings.defaultSplitDock
             }
             if (
               db.settings.appName === DEFAULT_CLOUDDOCK_SETTINGS.appName &&

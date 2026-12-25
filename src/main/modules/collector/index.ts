@@ -274,8 +274,13 @@ export function createCollectorModule(deps: {
     sessionId: string,
     cfg: CollectorConfig,
     viewport: { width: number; height: number },
-    signal: AbortSignal
+    signal: AbortSignal,
+    onPreempted?: () => void
   ): Promise<{ ok: true; session: RealCollectorSession } | { ok: false; error: string }> {
+    if (signal.aborted) return { ok: false, error: '采集任务已中止' }
+
+    // 若用户刚刚在左侧点击启动/重启该账号，等待其启动锁释放后优先走同实例后台标签页，杜绝 SingletonLock 冲突
+    await deps.antiLeak.waitForSessionProfileIdle(sessionId)
     if (signal.aborted) return { ok: false, error: '采集任务已中止' }
 
     const applyCdpBandwidth = async (
@@ -370,38 +375,62 @@ export function createCollectorModule(deps: {
       stdio: 'ignore'
     })
 
+    let shutdownPromise: Promise<void> | null = null
+    let unregisterHolder: (() => void) | null = null
     const shutdownHeadless = async (): Promise<void> => {
-      if (child.exitCode === null && !child.killed) {
-        try {
-          const browser = await connectCdpBrowser(plan.cdpPort, 1800)
-          if (browser) {
-            await browser.send('Browser.close', {}, 1500).catch(() => undefined)
-            browser.close()
-          }
-        } catch {
-          // ignore
-        }
-        const waitEnd = Date.now() + 900
-        while (child.exitCode === null && !child.killed && Date.now() < waitEnd) {
-          await new Promise((r) => setTimeout(r, 80))
-        }
-      }
-      if (child.exitCode === null && !child.killed) {
-        try {
-          child.kill('SIGTERM')
-        } catch {
-          // ignore
-        }
-        await new Promise((r) => setTimeout(r, 400))
+      if (shutdownPromise) return shutdownPromise
+      shutdownPromise = (async () => {
+        unregisterHolder?.()
+        unregisterHolder = null
         if (child.exitCode === null && !child.killed) {
           try {
-            child.kill('SIGKILL')
+            const browser = await connectCdpBrowser(plan.cdpPort, 1800)
+            if (browser) {
+              await browser.send('Browser.close', {}, 1500).catch(() => undefined)
+              browser.close()
+            }
           } catch {
             // ignore
           }
+          const waitEnd = Date.now() + 900
+          while (child.exitCode === null && !child.killed && Date.now() < waitEnd) {
+            await new Promise((r) => setTimeout(r, 80))
+          }
         }
-      }
+        if (child.exitCode === null && !child.killed) {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            // ignore
+          }
+          const termWaitEnd = Date.now() + 500
+          while (child.exitCode === null && !child.killed && Date.now() < termWaitEnd) {
+            await new Promise((r) => setTimeout(r, 50))
+          }
+          if (child.exitCode === null && !child.killed) {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+            const killWaitEnd = Date.now() + 400
+            while (child.exitCode === null && !child.killed && Date.now() < killWaitEnd) {
+              await new Promise((r) => setTimeout(r, 40))
+            }
+          }
+        }
+      })()
+      return shutdownPromise
     }
+
+    unregisterHolder = deps.antiLeak.registerHeadlessProfileHolder(sessionId, async () => {
+      onPreempted?.()
+      await shutdownHeadless()
+    })
+    child.once('exit', () => {
+      unregisterHolder?.()
+      unregisterHolder = null
+    })
 
     const wsUrl = await waitForCdpBrowserWsUrl(plan.cdpPort, 12_000)
     if (!wsUrl || signal.aborted) {
@@ -861,6 +890,7 @@ export function createCollectorModule(deps: {
     // 单号硬超时（直连 60s / 代理 90s）并与本轮中止信号联动
     const accountController = new AbortController()
     const accountSignal = accountController.signal
+    let preemptedByForeground = false
     let runner: RealCollectorSession | null = null
     const onParentAbort = (): void => {
       accountController.abort()
@@ -874,10 +904,26 @@ export function createCollectorModule(deps: {
       void runner?.dispose()
     }, accountTimeoutMs)
 
-    const opened = await openRealKernelCollectorSession(sessionId, cfg, viewport, accountSignal)
+    const opened = await openRealKernelCollectorSession(
+      sessionId,
+      cfg,
+      viewport,
+      accountSignal,
+      () => {
+        preemptedByForeground = true
+        accountController.abort()
+      }
+    )
     if (!opened.ok) {
       clearTimeout(accountTimeout)
       signal.removeEventListener('abort', onParentAbort)
+      if (preemptedByForeground) {
+        appendLog('info', `[让路·前台打开] ${accountName} — 检测到手动打开浏览器，已释放后台采集锁`, {
+          sessionId,
+          accountName
+        })
+        return
+      }
       if (!signal.aborted) {
         state.failedCount += 1
         pushFlagged({
@@ -1100,6 +1146,11 @@ export function createCollectorModule(deps: {
 
       if (gotSuccess) {
         state.okCount += 1
+      } else if (preemptedByForeground) {
+        appendLog('info', `[让路·前台打开] ${accountName} — 检测到手动打开浏览器，已释放后台采集锁`, {
+          sessionId,
+          accountName
+        })
       } else if (!hitNeedLogin && !signal.aborted) {
         state.failedCount += 1
         pushFlagged({
@@ -1492,6 +1543,7 @@ export function createCollectorModule(deps: {
       const releaseSlot = await acquireManualReadSlot()
       const controller = new AbortController()
       const signal = controller.signal
+      let preemptedByForeground = false
       let runner: RealCollectorSession | null = null
 
       const overallTimeout = setTimeout(() => {
@@ -1508,10 +1560,24 @@ export function createCollectorModule(deps: {
         { sessionId, accountName }
       )
 
-      const opened = await openRealKernelCollectorSession(sessionId, cfg, viewport, signal)
+      const opened = await openRealKernelCollectorSession(
+        sessionId,
+        cfg,
+        viewport,
+        signal,
+        () => {
+          preemptedByForeground = true
+          controller.abort()
+        }
+      )
       if (!opened.ok) {
         clearTimeout(overallTimeout)
         releaseSlot()
+        if (preemptedByForeground) {
+          const tip = `「${accountName}」已手动打开浏览器，后台采集已自动让路（可稍后再次点采集，届时将复用当前打开的浏览器）`
+          appendLog('info', `[单号直读让路] ${tip}`, { sessionId, accountName })
+          return { ok: false, sessionId, error: tip }
+        }
         appendLog('warn', `[真内核直读失败] ${accountName} — ${opened.error}`, {
           sessionId,
           accountName
@@ -1683,6 +1749,11 @@ export function createCollectorModule(deps: {
           }
         }
 
+        if (preemptedByForeground) {
+          const tip = `「${accountName}」已手动打开浏览器，后台采集已自动让路（可再次点击采集复用当前浏览器）`
+          appendLog('info', `[单号直读让路] ${tip}`, { sessionId, accountName })
+          return { ok: false, sessionId, error: tip }
+        }
         const errMsg = noBillingAccount
           ? `「${accountName}」暂未开通 Google Cloud 结算账号，请先打开真内核浏览器完成开通/绑卡后再采集`
           : lastErr || `未能从「${accountName}」读取到有效 GCP 或 AI Studio 账单金额`

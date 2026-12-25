@@ -824,6 +824,8 @@ export interface AntiLeakModule {
   snapRightBrowser(sessionId?: string): Promise<boolean>
   migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult>
   resolveHeadlessLaunchPlan(sessionId: string): Promise<HeadlessKernelLaunchPlan | { ok: false; error: string }>
+  waitForSessionProfileIdle(sessionId: string): Promise<void>
+  registerHeadlessProfileHolder(sessionId: string, release: () => Promise<void>): () => void
   cloneProfiles(srcId: string, dstId: string): Promise<void>
   onSessionsDeleted(ids: string[]): Promise<void>
   syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult>
@@ -842,6 +844,60 @@ export function createAntiLeakModule(deps: {
   let acceptLangBySession = new WeakMap<Electron.Session, string>()
   const headerHookedSessions = new WeakSet<Electron.Session>()
   const activeExternalInstances = new Map<string, ActiveExternalInstance[]>()
+  const sessionProfileLocks = new Map<string, Promise<void>>()
+  const activeHeadlessHolders = new Map<string, Set<() => Promise<void>>>()
+
+  async function withSessionProfileLock<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const prev = sessionProfileLocks.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.catch(() => undefined).then(() => gate)
+    sessionProfileLocks.set(sessionId, tail)
+    await prev.catch(() => undefined)
+    try {
+      return await task()
+    } finally {
+      release()
+      if (sessionProfileLocks.get(sessionId) === tail) {
+        sessionProfileLocks.delete(sessionId)
+      }
+    }
+  }
+
+  async function waitForSessionProfileIdle(sessionId: string): Promise<void> {
+    const pending = sessionProfileLocks.get(sessionId)
+    if (pending) {
+      await pending.catch(() => undefined)
+    }
+  }
+
+  function registerHeadlessProfileHolder(
+    sessionId: string,
+    release: () => Promise<void>
+  ): () => void {
+    let set = activeHeadlessHolders.get(sessionId)
+    if (!set) {
+      set = new Set()
+      activeHeadlessHolders.set(sessionId, set)
+    }
+    set.add(release)
+    return () => {
+      const cur = activeHeadlessHolders.get(sessionId)
+      if (!cur) return
+      cur.delete(release)
+      if (cur.size === 0) activeHeadlessHolders.delete(sessionId)
+    }
+  }
+
+  async function preemptHeadlessHolders(sessionId: string): Promise<void> {
+    const holders = activeHeadlessHolders.get(sessionId)
+    if (!holders || holders.size === 0) return
+    const fns = [...holders]
+    activeHeadlessHolders.delete(sessionId)
+    await Promise.allSettled(fns.map((fn) => fn()))
+  }
   const lastExternalCookieCache = new Map<
     string,
     { cookies: NormalizedTransferCookie[]; capturedAt: number; engineName: string }
@@ -1185,7 +1241,8 @@ export function createAntiLeakModule(deps: {
     })
   }
 
-  async function closeExternal(sessionId: string): Promise<CloseExternalBrowserResult> {
+  async function closeExternalUnlocked(sessionId: string): Promise<CloseExternalBrowserResult> {
+    await preemptHeadlessHolders(sessionId)
     const list = [...(activeExternalInstances.get(sessionId) ?? [])]
     if (list.length === 0) {
       return { ok: true, closedCount: 0 }
@@ -1195,7 +1252,14 @@ export function createAntiLeakModule(deps: {
     return { ok: true, closedCount: list.length }
   }
 
+  async function closeExternal(sessionId: string): Promise<CloseExternalBrowserResult> {
+    return withSessionProfileLock(sessionId, () => closeExternalUnlocked(sessionId))
+  }
+
   async function closeAllExternal(): Promise<CloseExternalBrowserResult> {
+    for (const sid of [...activeHeadlessHolders.keys()]) {
+      await preemptHeadlessHolders(sid)
+    }
     const allInsts: ActiveExternalInstance[] = []
     for (const list of activeExternalInstances.values()) {
       allInsts.push(...list)
@@ -1351,8 +1415,10 @@ export function createAntiLeakModule(deps: {
   }
 
   async function migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult> {
-    try {
-      const targetSes = session.fromPartition(partitionFor(sessionId))
+    return withSessionProfileLock(sessionId, async () => {
+      try {
+        await preemptHeadlessHolders(sessionId)
+        const targetSes = session.fromPartition(partitionFor(sessionId))
       const allLegacy = await targetSes.cookies.get({})
       if (allLegacy.length === 0) {
         return {
@@ -1455,15 +1521,16 @@ export function createAntiLeakModule(deps: {
       } finally {
         await waitAndTerminateHeadlessChild(cdpPort, child)
       }
-    } catch (error) {
-      return {
-        ok: false,
-        sessionId,
-        migratedCount: 0,
-        googleAuthCount: 0,
-        error: `迁移旧 Cookie 异常：${error instanceof Error ? error.message : String(error)}`
+      } catch (error) {
+        return {
+          ok: false,
+          sessionId,
+          migratedCount: 0,
+          googleAuthCount: 0,
+          error: `迁移旧 Cookie 异常：${error instanceof Error ? error.message : String(error)}`
+        }
       }
-    }
+    })
   }
 
   async function resolveHeadlessLaunchPlan(
@@ -1554,57 +1621,61 @@ export function createAntiLeakModule(deps: {
   async function onSessionsDeleted(ids: string[]): Promise<void> {
     const externalRoot = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
     for (const id of ids) {
-      await closeExternal(id).catch(() => undefined)
-      if (!SESSION_ID_RE.test(id)) continue
-      const candidates = [
-        getExternalProfileDir(id, 'fp'),
-        getExternalProfileDir(id, 'chrome'),
-        getExternalProfileDir(id, 'legacy')
-      ]
-      for (const dir of candidates) {
-        const resolved = resolve(dir)
-        if (!resolved.startsWith(`${externalRoot}${sep}`)) continue
-        if (!existsSync(resolved)) continue
-        await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(
-          (err) => {
-            console.warn(`[clouddock:anti-leak] 清理已删账号真内核目录失败 (${id}):`, err)
-          }
-        )
-      }
+      await withSessionProfileLock(id, async () => {
+        await closeExternalUnlocked(id).catch(() => undefined)
+        if (!SESSION_ID_RE.test(id)) return
+        const candidates = [
+          getExternalProfileDir(id, 'fp'),
+          getExternalProfileDir(id, 'chrome'),
+          getExternalProfileDir(id, 'legacy')
+        ]
+        for (const dir of candidates) {
+          const resolved = resolve(dir)
+          if (!resolved.startsWith(`${externalRoot}${sep}`)) continue
+          if (!existsSync(resolved)) continue
+          await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(
+            (err) => {
+              console.warn(`[clouddock:anti-leak] 清理已删账号真内核目录失败 (${id}):`, err)
+            }
+          )
+        }
+      })
     }
   }
 
   async function cloneProfiles(srcId: string, dstId: string): Promise<void> {
     if (!SESSION_ID_RE.test(srcId) || !SESSION_ID_RE.test(dstId) || srcId === dstId) return
-    // 先安全关闭源环境真内核浏览器，确保 Cookies / LocalStorage WAL 已完全落盘
-    await closeExternal(srcId).catch(() => undefined)
-    const externalRoot = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
-    const kinds: Array<'fp' | 'chrome' | 'legacy'> = ['fp', 'chrome', 'legacy']
-    const createdTargets: string[] = []
-    try {
-      for (const kind of kinds) {
-        const srcDir = resolve(getExternalProfileDir(srcId, kind))
-        const dstDir = resolve(getExternalProfileDir(dstId, kind))
-        if (!srcDir.startsWith(`${externalRoot}${sep}`) || !dstDir.startsWith(`${externalRoot}${sep}`)) {
-          continue
+    await withSessionProfileLock(srcId, async () => {
+      // 先安全关闭源环境真内核浏览器，确保 Cookies / LocalStorage WAL 已完全落盘
+      await closeExternalUnlocked(srcId).catch(() => undefined)
+      const externalRoot = resolve(join(app.getPath('userData'), 'ExternalProfiles'))
+      const kinds: Array<'fp' | 'chrome' | 'legacy'> = ['fp', 'chrome', 'legacy']
+      const createdTargets: string[] = []
+      try {
+        for (const kind of kinds) {
+          const srcDir = resolve(getExternalProfileDir(srcId, kind))
+          const dstDir = resolve(getExternalProfileDir(dstId, kind))
+          if (!srcDir.startsWith(`${externalRoot}${sep}`) || !dstDir.startsWith(`${externalRoot}${sep}`)) {
+            continue
+          }
+          if (!existsSync(srcDir)) continue
+          if (existsSync(dstDir)) {
+            await rm(dstDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 150 })
+          }
+          createdTargets.push(dstDir)
+          await cp(srcDir, dstDir, {
+            recursive: true,
+            force: true,
+            filter: (sourcePath) => !CLONE_EXCLUDED_BASENAMES.has(basename(sourcePath))
+          })
         }
-        if (!existsSync(srcDir)) continue
-        if (existsSync(dstDir)) {
-          await rm(dstDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 150 })
+      } catch (error) {
+        for (const dir of createdTargets) {
+          await rm(dir, { recursive: true, force: true }).catch(() => undefined)
         }
-        createdTargets.push(dstDir)
-        await cp(srcDir, dstDir, {
-          recursive: true,
-          force: true,
-          filter: (sourcePath) => !CLONE_EXCLUDED_BASENAMES.has(basename(sourcePath))
-        })
+        throw error
       }
-    } catch (error) {
-      for (const dir of createdTargets) {
-        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
-      }
-      throw error
-    }
+    })
   }
 
   function getExternalProfileDir(sessionId: string, kind: 'legacy' | 'chrome' | 'fp' = 'legacy'): string {
@@ -2673,20 +2744,15 @@ export function createAntiLeakModule(deps: {
       return count ?? 0
     }
 
-    let importedCount = 0
-    const running = getRunningInstance(sessionId)
-    if (running) {
-      importedCount = await writeCdpBatch(running.cdpPort)
-    } else {
+    const importedCount = await withSessionProfileLock(sessionId, async () => {
+      await preemptHeadlessHolders(sessionId)
+      const running = getRunningInstance(sessionId)
+      if (running) {
+        return writeCdpBatch(running.cdpPort)
+      }
       const resolved = resolveKernelBinaryForSession(sessionId, 'auto')
       if (!resolved.binaryPath) {
-        return {
-          ok: false,
-          sessionId,
-          importedCount: 0,
-          failedCount: cdpParams.length,
-          error: resolved.error || '未检测到可用真内核浏览器'
-        }
+        return -1
       }
       mkdirSync(resolved.profileDir, { recursive: true })
       const cdpPort = await findFreeLocalPort()
@@ -2704,10 +2770,22 @@ export function createAntiLeakModule(deps: {
         { detached: false, stdio: 'ignore' }
       )
       try {
-        importedCount = await writeCdpBatch(cdpPort)
+        const cnt = await writeCdpBatch(cdpPort)
         await waitAndTerminateHeadlessChild(cdpPort, child)
+        return cnt
       } finally {
         await waitAndTerminateHeadlessChild(cdpPort, child)
+      }
+    })
+
+    if (importedCount === -1) {
+      const resolved = resolveKernelBinaryForSession(sessionId, 'auto')
+      return {
+        ok: false,
+        sessionId,
+        importedCount: 0,
+        failedCount: cdpParams.length,
+        error: resolved.error || '未检测到可用真内核浏览器'
       }
     }
 
@@ -2728,7 +2806,15 @@ export function createAntiLeakModule(deps: {
     if (!sessionId) {
       return { ok: false, error: '缺少目标账号 sessionId' }
     }
+    return withSessionProfileLock(sessionId, () => launchExternalLocked(sessionId, payload))
+  }
 
+  async function launchExternalLocked(
+    sessionId: string,
+    payload: LaunchExternalBrowserPayload
+  ): Promise<LaunchExternalBrowserResult> {
+    // 若后台无头采集正占用同一账号的 Profile 目录，先优雅停止无头进程释放 SingletonLock，确保前台打开必弹可见窗口
+    await preemptHeadlessHolders(sessionId)
     const mode = payload.mode ?? 'auto'
 
     // 1. 检查硬熔断：严禁外置内核在开启硬熔断且未绑在线代理时裸奔直连
@@ -3188,6 +3274,8 @@ export function createAntiLeakModule(deps: {
     snapRightBrowser,
     migrateLegacyCookies,
     resolveHeadlessLaunchPlan,
+    waitForSessionProfileIdle,
+    registerHeadlessProfileHolder,
     cloneProfiles,
     onSessionsDeleted,
     syncExternalCookies,

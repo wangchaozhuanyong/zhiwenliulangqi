@@ -277,6 +277,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
       open={open}
       title="新建指纹浏览器环境"
       width={580}
+      style={{ maxWidth: 'calc(100vw - 16px)' }}
       centered
       confirmLoading={submitting}
       okText={launchAfterCreate ? '创建并启动浏览器' : '创建环境'}

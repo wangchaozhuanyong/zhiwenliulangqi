@@ -353,11 +353,20 @@ export default function WorkbenchExpandedTable(
         sessionIds: eligibleIds,
         onlyUnboundOrOffline: true
       })
+      const directRunningAssigned = res.assignments.filter(
+        (a) => runningMap.get(a.sessionId)?.launchedProxyMode === 'direct'
+      ).length
       const skipTail =
         skippedManual > 0 ? `，已跳过 ${skippedManual} 个「仅手动指定 IP」环境` : ''
-      message.success(
-        `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipTail}`
-      )
+      if (directRunningAssigned > 0) {
+        message.warning(
+          `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipTail}；其中 ${directRunningAssigned} 个正以本地直连运行，请点「⚠ 重开生效」切到新代理`
+        )
+      } else {
+        message.success(
+          `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipTail}`
+        )
+      }
     } finally {
       setBatchBusy(false)
     }

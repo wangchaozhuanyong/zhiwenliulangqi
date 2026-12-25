@@ -435,9 +435,20 @@ export default function WorkbenchSidebar(): React.JSX.Element {
                   : res.mode === 'pool_switched'
                     ? `已切换至代理「${res.proxyName || '新代理'}」`
                     : '已刷新动态代理出口'
-            message.success(
-              `${modePrefix}：${ipChange}${metaTail ? `（${metaTail}）` : ''}，连接池已热重置`
-            )
+            const isRunningDirect = useCloudDockStore
+              .getState()
+              .runningBrowsers.some(
+                (inst) => inst.sessionId === target.id && inst.launchedProxyMode === 'direct'
+              )
+            if (isRunningDirect) {
+              message.warning(
+                `${modePrefix}：${ipChange}${metaTail ? `（${metaTail}）` : ''}，但该环境正以本地直连运行中，请点击「⚠ 重开生效」重启窗口以走新代理`
+              )
+            } else {
+              message.success(
+                `${modePrefix}：${ipChange}${metaTail ? `（${metaTail}）` : ''}，连接池已热重置`
+              )
+            }
           })
           .catch((err) => {
             message.error(`换新 IP 异常：${err instanceof Error ? err.message : String(err)}`)

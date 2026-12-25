@@ -600,7 +600,12 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
 
   updateSettings: async (patch) => {
     const next = await window.api.cloudDock.settings.update(patch)
-    set({ settings: next })
+    set((state) => ({
+      settings: next,
+      ...(typeof patch.defaultSplitDock === 'boolean' && state.activeView !== 'workbench'
+        ? { returnToSplitDockOnWorkbench: patch.defaultSplitDock }
+        : {})
+    }))
     return next
   },
 
@@ -1036,6 +1041,8 @@ if (import.meta.hot) {
     unsubVtSaRecords?.()
     unsubTwoFa?.()
     unsubSavedAddresses?.()
+    unsubRunningBrowsers?.()
+    unsubSplitDock?.()
     unsubTelegramConfig?.()
     unsubTelegramLogs?.()
     inited = false

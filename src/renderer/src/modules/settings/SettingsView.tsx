@@ -34,8 +34,6 @@ export default function SettingsView(): React.JSX.Element {
   const refreshBootstrap = useCloudDockStore((s) => s.refreshBootstrap)
   const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
   const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
-  const splitDockActive = useCloudDockStore((s) => s.splitDockActive)
-  const setSplitDock = useCloudDockStore((s) => s.setSplitDock)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
@@ -381,22 +379,20 @@ export default function SettingsView(): React.JSX.Element {
             <div style={{ display: 'flex', gap: 6 }}>
               <button
                 type="button"
-                className={`cd-btn ${settings.defaultSplitDock !== false || splitDockActive ? 'cd-btn-primary' : ''}`}
+                className={`cd-btn ${settings.defaultSplitDock !== false ? 'cd-btn-primary' : ''}`}
                 onClick={() => {
                   void updateSettings({ defaultSplitDock: true })
-                  void setSplitDock(true, undefined, true)
-                  message.success('已切换为「📐 左右分屏联动」并设为默认启动模式')
+                  message.success('已设为默认「📐 左右分屏联动」，切回工作台或重启软件自动生效')
                 }}
               >
                 📐 左右分屏联动
               </button>
               <button
                 type="button"
-                className={`cd-btn ${settings.defaultSplitDock === false && !splitDockActive ? 'cd-btn-primary' : ''}`}
+                className={`cd-btn ${settings.defaultSplitDock === false ? 'cd-btn-primary' : ''}`}
                 onClick={() => {
                   void updateSettings({ defaultSplitDock: false })
-                  void setSplitDock(false, undefined, true)
-                  message.success('已切换为「宽屏总览」并设为默认启动模式')
+                  message.success('已设为默认「宽屏总览」，切回工作台或重启软件自动生效')
                 }}
               >
                 宽屏总览

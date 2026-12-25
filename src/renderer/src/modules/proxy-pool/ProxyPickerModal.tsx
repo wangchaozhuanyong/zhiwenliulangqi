@@ -259,9 +259,15 @@ export default function ProxyPickerModal(): React.JSX.Element {
         res.oldExitIp && res.newExitIp && res.oldExitIp !== res.newExitIp
           ? `${res.oldExitIp} → ${res.newExitIp}`
           : res.newExitIp || res.proxyName || '新出口'
-      message.success(
-        `已换新 IP：${ipText}${res.country ? ` (${res.country})` : ''}${res.latencyMs ? ` · ${res.latencyMs}ms` : ''}（连接池已热重置）`
-      )
+      if (targetRunningDirect) {
+        message.warning(
+          `已换新 IP：${ipText}${res.country ? ` (${res.country})` : ''}，但该环境当前正以本地直连运行中，请点击工作台「⚠ 重开生效」重启窗口以走新代理`
+        )
+      } else {
+        message.success(
+          `已换新 IP：${ipText}${res.country ? ` (${res.country})` : ''}${res.latencyMs ? ` · ${res.latencyMs}ms` : ''}（连接池已热重置）`
+        )
+      }
       closeProxyPicker()
     } finally {
       hide()
@@ -311,6 +317,8 @@ export default function ProxyPickerModal(): React.JSX.Element {
       }
       onCancel={closeProxyPicker}
       width={720}
+      centered
+      style={{ maxWidth: 'calc(100vw - 16px)' }}
       styles={{ body: { paddingTop: 10 } }}
       footer={
         <div
@@ -340,7 +348,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
             </Checkbox>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {targetBoundProxyId !== null && (
               <button
                 type="button"
@@ -413,7 +421,7 @@ export default function ProxyPickerModal(): React.JSX.Element {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
           {targetBoundProxy && (
             <button
               type="button"
@@ -581,7 +589,8 @@ export default function ProxyPickerModal(): React.JSX.Element {
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      gap: 10
+                      gap: 8,
+                      flexWrap: 'wrap'
                     }}
                   >
                     <div

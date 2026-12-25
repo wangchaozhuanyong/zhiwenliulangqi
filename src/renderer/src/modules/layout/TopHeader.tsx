@@ -189,122 +189,119 @@ export default function TopHeader(): React.JSX.Element {
 
   if (splitDockActive && activeView === 'workbench') {
     return (
-      <header className="cd-header cd-header-split">
-        <div className="cd-header-left" style={{ gap: 6 }}>
-          {windowTrafficControls && !isOsFullscreen && (
-            <span className="cd-traffic-pad" aria-hidden="true" />
-          )}
-          <span className="cd-brand-logo" style={{ width: 20, height: 20 }} aria-hidden="true">
-            <img src={brandLogoUrl} alt="" draggable={false} />
-          </span>
-          <span className="cd-brand-name" style={{ fontSize: 12, maxWidth: 90 }}>
-            分屏联动
-          </span>
-        </div>
+      <>
+        <header className="cd-header cd-header-split">
+          <div className="cd-header-left" style={{ gap: 6 }}>
+            {windowTrafficControls && !isOsFullscreen && (
+              <span className="cd-traffic-pad" aria-hidden="true" />
+            )}
+            <span className="cd-brand-logo" style={{ width: 20, height: 20 }} aria-hidden="true">
+              <img src={brandLogoUrl} alt="" draggable={false} />
+            </span>
+            <span className="cd-brand-name" style={{ fontSize: 12, maxWidth: 90 }}>
+              分屏联动
+            </span>
+          </div>
 
-        <div className="cd-header-right" style={{ gap: 4 }}>
-          <button
-          type="button"
-          className="cd-pill-btn"
-          onClick={(e) => void handleOpenQuickLinksMenu(e)}
-          title="在当前选中账号的真内核浏览器中一键打开常用快捷网页，并支持自定义增删改"
-        >
-          <span>🌐 快捷网页 ▾</span>
-        </button>
-
-        {hasSavedCredsForActive && (
+          <div className="cd-header-right" style={{ gap: 4 }}>
+            {hasSavedCredsForActive && (
+              <button
+                type="button"
+                className="cd-pill-btn"
+                style={{
+                  height: 24,
+                  padding: '0 6px',
+                  fontSize: 11,
+                  ...(vtCredBarOpen
+                    ? {
+                        borderColor: 'var(--cd-purple)',
+                        color: 'var(--cd-purple)',
+                        background: 'var(--cd-purple-soft)'
+                      }
+                    : {})
+                }}
+                onClick={toggleVtCredBarOpen}
+                title={`展开/收起当前账号已交付的 ${credPillLabel}`}
+              >
+                📦
+              </button>
+            )}
+            {runningBrowsers.length > 0 && (
+              <button
+                type="button"
+                className="cd-pill-btn"
+                style={{ height: 24, padding: '0 7px', fontSize: 11 }}
+                onClick={() => void handleSnapRight()}
+                title="将当前右侧真内核浏览器重新贴齐右侧区域"
+              >
+                📐 对齐
+              </button>
+            )}
             <button
               type="button"
               className="cd-pill-btn"
               style={{
                 height: 24,
-                padding: '0 6px',
+                padding: '0 7px',
                 fontSize: 11,
-                ...(vtCredBarOpen
+                ...(twoFaDrawerOpen
                   ? {
-                      borderColor: 'var(--cd-purple)',
-                      color: 'var(--cd-purple)',
-                      background: 'var(--cd-purple-soft)'
+                      borderColor: 'var(--cd-brand)',
+                      color: 'var(--cd-brand)',
+                      background: 'var(--cd-brand-soft)'
                     }
                   : {})
               }}
-              onClick={toggleVtCredBarOpen}
-              title={`展开/收起当前账号已交付的 ${credPillLabel}`}
+              onClick={toggleTwoFaDrawer}
+              title="展开/收起 2FA 验证码工具（可一键填入右侧正在操作的真内核浏览器）"
             >
-              📦
+              2FA
             </button>
-          )}
-          {runningBrowsers.length > 0 && (
             <button
               type="button"
               className="cd-pill-btn"
-              style={{ height: 24, padding: '0 7px', fontSize: 11 }}
-              onClick={() => void handleSnapRight()}
-              title="将当前右侧真内核浏览器重新贴齐右侧区域"
+              style={{
+                height: 24,
+                padding: '0 7px',
+                fontSize: 11,
+                ...(addressDrawerOpen
+                  ? {
+                      borderColor: 'var(--cd-brand)',
+                      color: 'var(--cd-brand)',
+                      background: 'var(--cd-brand-soft)'
+                    }
+                  : {})
+              }}
+              onClick={toggleAddressDrawer}
+              title="展开/收起多国地址生成器（可一键填入右侧真内核浏览器）"
             >
-              📐 对齐
+              地址
             </button>
-          )}
-          <button
-            type="button"
-            className="cd-pill-btn"
-            style={{
-              height: 24,
-              padding: '0 7px',
-              fontSize: 11,
-              ...(twoFaDrawerOpen
-                ? {
-                    borderColor: 'var(--cd-brand)',
-                    color: 'var(--cd-brand)',
-                    background: 'var(--cd-brand-soft)'
-                  }
-                : {})
-            }}
-            onClick={toggleTwoFaDrawer}
-            title="展开/收起 2FA 验证码工具（可一键填入右侧正在操作的真内核浏览器）"
-          >
-            2FA
-          </button>
-          <button
-            type="button"
-            className="cd-pill-btn"
-            style={{
-              height: 24,
-              padding: '0 7px',
-              fontSize: 11,
-              ...(addressDrawerOpen
-                ? {
-                    borderColor: 'var(--cd-brand)',
-                    color: 'var(--cd-brand)',
-                    background: 'var(--cd-brand-soft)'
-                  }
-                : {})
-            }}
-            onClick={toggleAddressDrawer}
-            title="展开/收起多国地址生成器（可一键填入右侧真内核浏览器）"
-          >
-            地址
-          </button>
-          <button
-            type="button"
-            className="cd-pill-btn"
-            disabled={busyWindowOp}
-            style={{
-              height: 24,
-              padding: '0 8px',
-              fontSize: 11,
-              borderColor: 'var(--cd-brand)',
-              color: 'var(--cd-brand)',
-              background: 'var(--cd-brand-soft)',
-              fontWeight: 600
-            }}
-            onClick={() => void handleToggleSplitDock()}
-            title="退出分屏联动并恢复宽屏总览工作台（已打开的真内核浏览器不会关闭）"
-          >
-            ⤢ 宽屏
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              className="cd-pill-btn"
+              disabled={busyWindowOp}
+              style={{
+                height: 24,
+                padding: '0 8px',
+                fontSize: 11,
+                borderColor: 'var(--cd-brand)',
+                color: 'var(--cd-brand)',
+                background: 'var(--cd-brand-soft)',
+                fontWeight: 600
+              }}
+              onClick={() => void handleToggleSplitDock()}
+              title="退出分屏联动并恢复宽屏总览工作台（已打开的真内核浏览器不会关闭）"
+            >
+              ⤢ 宽屏
+            </button>
+          </div>
+        </header>
+        <QuickLinksManageModal
+          open={quickLinksModalOpen}
+          onClose={() => setQuickLinksModalOpen(false)}
+        />
+      </>
     )
   }
 
