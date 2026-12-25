@@ -10,6 +10,7 @@ import {
   type AddressCountryOption,
   type AddressGenerationSource,
   type AddressProfileData,
+  type FillAddressFieldHint,
   type IpGeoLocationInfo,
   type SavedAddressRecord
 } from '../../../../shared/modules'
@@ -359,8 +360,23 @@ export default function AddressDrawer(): React.JSX.Element {
     }
   }
 
+  const inferFieldHintFromKey = (key: string): FillAddressFieldHint | undefined => {
+    const k = key.toLowerCase()
+    if (k.includes('postal') || k.includes('zip')) return 'postal'
+    if (k.includes('street')) return 'street'
+    if (k.includes('city')) return 'city'
+    if (k.includes('state')) return 'state'
+    if (k.includes('phone')) return 'phone'
+    if (k.includes('email')) return 'email'
+    if (k.includes('fullname')) return 'fullName'
+    if (k.includes('firstname')) return 'firstName'
+    if (k.includes('lastname')) return 'lastName'
+    return undefined
+  }
+
   const handleFill = async (key: string, value: string): Promise<void> => {
-    const res = await fillAddressText(value, activeSessionId)
+    const fieldHint = inferFieldHintFromKey(key)
+    const res = await fillAddressText(value, activeSessionId, fieldHint)
     if (!res.ok) {
       message.error(res.error || '填入失败')
       return

@@ -27,6 +27,7 @@ export interface CdpFrameRunner {
   readonly isTop: boolean
   isDestroyed: () => boolean
   executeJavaScript: <T = unknown>(expression: string, userGesture?: boolean) => Promise<T>
+  insertText?: (text: string) => Promise<void>
 }
 
 export interface CdpBrowserClient {
@@ -523,6 +524,7 @@ export async function connectCdpPage(
     string,
     { sessionId: string; targetId: string; url: string; closed: boolean }
   >()
+  const pendingAutoAttachPromises = new Set<Promise<unknown>>()
   let autoAttachInitialized = false
 
   const handleAttachedToTarget = (params: Record<string, unknown>): void => {
@@ -538,8 +540,8 @@ export async function connectCdpPage(
         url: typeof info.url === 'string' ? info.url : '',
         closed: false
       })
-      // 递归监控嵌套的下一级跨源 iframe（如 payments 内部的 3DS 验证框）
-      void client
+      // 递归监控嵌套的下一级跨源 iframe（如 console.cloud.google.com → pangolin → payments.google.com → 3DS）
+      const p = client
         .send(
           'Target.setAutoAttach',
           { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
@@ -547,6 +549,10 @@ export async function connectCdpPage(
           childSessionId
         )
         .catch(() => undefined)
+        .finally(() => {
+          pendingAutoAttachPromises.delete(p)
+        })
+      pendingAutoAttachPromises.add(p)
     }
   }
 
@@ -579,8 +585,12 @@ export async function connectCdpPage(
         4000
       )
       .catch(() => undefined)
-    // 稍作等待让 Chromium 推送完当前页面已挂载的 OOPIF attachedToTarget 事件
-    await new Promise((r) => setTimeout(r, 90))
+    // 等待多层嵌套 OOPIF（如 GCP 结算 → pangolin → payments.google.com）全部附着完成
+    for (let round = 0; round < 3; round += 1) {
+      await new Promise((r) => setTimeout(r, 80))
+      if (pendingAutoAttachPromises.size === 0) break
+      await Promise.all([...pendingAutoAttachPromises])
+    }
   }
 
   const getURL = async (): Promise<string> => {
@@ -813,7 +823,10 @@ export async function connectCdpPage(
         isTop: false,
         isDestroyed: () => client.isClosed() || captured.closed,
         executeJavaScript: <T = unknown>(expression: string, userGesture = true) =>
-          evalInTargetSession<T>(expression, userGesture, captured.sessionId, 8000)
+          evalInTargetSession<T>(expression, userGesture, captured.sessionId, 8000),
+        insertText: async (text: string) => {
+          await client.send('Input.insertText', { text }, 5000, captured.sessionId)
+        }
       })
     }
 

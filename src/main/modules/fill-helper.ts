@@ -7,9 +7,11 @@
 // 4. OTP 模式在页面未手动点中输入框时（如 Google 2-Step Verification），自动定位并聚焦唯一/最佳验证码框
 //    （支持单框 totpPin/one-time-code 与 4–8 格分格 OTP 输入框），重填时自动覆盖过期旧码。
 import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
+import type { FillAddressFieldHint } from '../../shared/modules'
 import { connectVisibleCdpPages } from './cdp-adapter'
 
 export type FillMode = 'otp' | 'text'
+export type FillFieldHint = FillAddressFieldHint
 
 export interface FillWebContentsResult {
   inserted: boolean
@@ -20,6 +22,7 @@ export interface FillWebContentsResult {
 interface FillFrameAdapter {
   isDestroyed(): boolean
   executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>
+  insertText?(text: string): Promise<void>
 }
 
 interface FillHostAdapter {
@@ -35,10 +38,14 @@ interface FrameProbeResult {
   activeIsOtpLike: boolean
   activeIsSplitOtpMember: boolean
   activeSplitIndices: number[]
+  activeHintScore: number
+  activeConflictsWithHint: boolean
   bestScore: number
   bestKind: 'single' | 'otp-split' | null
   bestIndex: number
   splitIndices: number[]
+  hintBestScore: number
+  hintBestIndex: number
   visibleNonSearchCount: number
   firstNonSearchIndex: number
   visibleNonSearchNonEmailCount: number
@@ -186,11 +193,20 @@ const DOM_HELPERS_SNIPPET = `
     pushAttr('id');
     pushAttr('autocomplete');
     pushAttr('data-testid');
+    pushAttr('data-name');
+    pushAttr('data-field-id');
     const labelledBy = el.getAttribute && el.getAttribute('aria-labelledby');
     if (labelledBy) {
       for (const id of labelledBy.split(/\\s+/)) {
         const ref = id ? document.getElementById(id) : null;
         if (ref && ref.textContent) parts.push(ref.textContent);
+      }
+    }
+    const describedBy = el.getAttribute && el.getAttribute('aria-describedby');
+    if (describedBy) {
+      for (const id of describedBy.split(/\\s+/)) {
+        const ref = id ? document.getElementById(id) : null;
+        if (ref && ref.textContent && ref.textContent.trim().length <= 80) parts.push(ref.textContent);
       }
     }
     if (el.id) {
@@ -202,7 +218,77 @@ const DOM_HELPERS_SNIPPET = `
     }
     const parentLabel = el.closest ? el.closest('label') : null;
     if (parentLabel && parentLabel.textContent) parts.push(parentLabel.textContent);
+    // 兼容 Google Payments (b3-input) / Google Material (VfPpkd / mdc-text-field / mat-form-field) 浮动标签
+    const fieldWrap = el.closest
+      ? el.closest('.mdc-text-field, .VfPpkd-fmcmS-yrriRe, .b3-input, .b3id-widget, mat-form-field, [data-field-id]')
+      : null;
+    if (fieldWrap) {
+      try {
+        const labelNodes = fieldWrap.querySelectorAll(
+          'label, .mdc-floating-label, .VfPpkd-NLUYnc-V67aGc, .b3-input-label, .b3id-field-label, mat-label, [data-label]'
+        );
+        for (const ln of labelNodes) {
+          const txt = (ln.textContent || '').trim();
+          if (txt && txt.length <= 64) parts.push(txt);
+        }
+      } catch {}
+    }
     return parts.join(' ').replace(/\\s+/g, ' ').trim();
+  };
+
+  const scoreFieldHintCandidate = (el, hint) => {
+    if (!hint) return -100;
+    const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').trim().toLowerCase();
+    const idName = (String(el.id || '') + ' ' + String(el.name || '') + ' ' + String((el.getAttribute && el.getAttribute('data-name')) || '')).toLowerCase();
+    const meta = getLabelText(el).toLowerCase();
+    if (isSearchInput(el, meta)) return -120;
+
+    let score = 0;
+    if (hint === 'postal') {
+      if (ac.includes('postal-code')) score += 140;
+      if (/(postal|postcode|zip|zipcode|zip_code|postal_code)/i.test(idName)) score += 110;
+      if (/(postal\\s*code|post\\s*code|zip\\s*code|\\bzip\\b|邮编|邮政编码|郵遞區號|郵便番号|우편번호)/i.test(meta)) score += 100;
+      if (/(street|address.?line|city|locality|state|province|phone|tel|email|card|cvv|expir)/i.test(idName) && score < 80) score -= 80;
+    } else if (hint === 'street') {
+      if (ac.includes('address-line1') || ac.includes('street-address')) score += 140;
+      if (/(address.?line.?1|address1|street|addr1|route)/i.test(idName)) score += 110;
+      if (/(street\\s*address|address\\s*line\\s*1|address\\s*1|街道|详细地址|地址\\s*1|地址第\\s*1\\s*行|住址)/i.test(meta)) score += 95;
+      if (/(postal|zip|city|state|province|phone|email|line.?2|address2|apt|suite|building)/i.test(idName)) score -= 70;
+    } else if (hint === 'city') {
+      if (ac.includes('address-level2')) score += 140;
+      if (/(\\bcity\\b|locality|town|suburb)/i.test(idName)) score += 110;
+      if (/(\\bcity\\b|\\btown\\b|locality|城市|所在城市|市\\/区|市区)/i.test(meta)) score += 95;
+      if (/(postal|zip|street|state|province|phone|email)/i.test(idName)) score -= 70;
+    } else if (hint === 'state') {
+      if (ac.includes('address-level1')) score += 140;
+      if (/(administrative.?area|\\bstate\\b|province|region|prefecture)/i.test(idName)) score += 110;
+      if (/(\\bstate\\b|province|region|州|省|省份|直辖市)/i.test(meta)) score += 95;
+      if (/(postal|zip|street|city|phone|email|country)/i.test(idName)) score -= 70;
+    } else if (hint === 'phone') {
+      const t = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+      if (t === 'tel' || ac.includes('tel')) score += 130;
+      if (/(phone|mobile|tel|contact.?number)/i.test(idName)) score += 105;
+      if (/(phone|mobile|telephone|电话|手机号|联系电话)/i.test(meta)) score += 95;
+    } else if (hint === 'email') {
+      const t = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+      if (t === 'email' || ac.includes('email')) score += 130;
+      if (/(email|e-mail)/i.test(idName)) score += 105;
+      if (/(email|e-mail|邮箱|电子邮件)/i.test(meta)) score += 95;
+    } else if (hint === 'fullName') {
+      if (ac === 'name' || ac === 'cc-name') score += 135;
+      if (/(full.?name|recipient|cardholder|contact.?name|^name$)/i.test(idName)) score += 100;
+      if (/(full\\s*name|legal\\s*name|recipient|cardholder|姓名|收件人|持卡人|联系人)/i.test(meta)) score += 95;
+      if (/(company|org|business|user|project|postal|zip|street|city|state|phone|email)/i.test(idName)) score -= 70;
+    } else if (hint === 'firstName') {
+      if (ac.includes('given-name')) score += 140;
+      if (/(first.?name|given.?name|fname)/i.test(idName)) score += 110;
+      if (/(first\\s*name|given\\s*name|名字)/i.test(meta)) score += 95;
+    } else if (hint === 'lastName') {
+      if (ac.includes('family-name')) score += 140;
+      if (/(last.?name|family.?name|surname|lname)/i.test(idName)) score += 110;
+      if (/(last\\s*name|family\\s*name|surname|姓氏)/i.test(meta)) score += 95;
+    }
+    return score;
   };
 
   const isSearchInput = (el, metaText) => {
@@ -326,13 +412,15 @@ const DOM_HELPERS_SNIPPET = `
 async function probeFrame(
   frame: FillFrameAdapter,
   mode: FillMode,
-  cleanText: string
+  cleanText: string,
+  fieldHint?: FillFieldHint
 ): Promise<FrameProbeResult | null> {
   if (frame.isDestroyed()) return null
   const script = `(() => {
     try {
       ${DOM_HELPERS_SNIPPET}
       const mode = ${JSON.stringify(mode)};
+      const fieldHint = ${JSON.stringify(fieldHint ?? null)};
       const targetLen = ${JSON.stringify(normalizeOtp(cleanText).length)};
       const hasFocus = Boolean(document.hasFocus && document.hasFocus());
       const activeEl = deepActiveElement(document);
@@ -341,12 +429,26 @@ async function probeFrame(
       const activeIsSearch = activeEditable ? isSearchInput(activeEl, activeMeta) : false;
       const activeScore = activeEditable && activeEl.tagName === 'INPUT' ? scoreOtpCandidate(activeEl) : -1;
       const activeIsOtpLike = activeScore >= 40;
+      const activeHintScore = activeEditable && fieldHint ? scoreFieldHintCandidate(activeEl, fieldHint) : -1;
+      let activeConflictsWithHint = false;
+      if (activeEditable && fieldHint && activeHintScore < 40) {
+        const otherHints = ['postal', 'street', 'city', 'state', 'phone', 'email', 'fullName', 'firstName', 'lastName']
+          .filter((h) => h !== fieldHint);
+        for (const oh of otherHints) {
+          if (scoreFieldHintCandidate(activeEl, oh) >= 85) {
+            activeConflictsWithHint = true;
+            break;
+          }
+        }
+      }
 
       const editables = collectVisibleEditables(document);
       let visibleNonSearchCount = 0;
       let firstNonSearchIndex = -1;
       let visibleNonSearchNonEmailCount = 0;
       let firstNonSearchNonEmailIndex = -1;
+      let hintBestScore = -999;
+      let hintBestIndex = -1;
 
       for (let i = 0; i < editables.length; i += 1) {
         const el = editables[i];
@@ -357,6 +459,13 @@ async function probeFrame(
         if (el.tagName === 'INPUT' && !isEmailOrAccountInput(el, meta)) {
           visibleNonSearchNonEmailCount += 1;
           if (firstNonSearchNonEmailIndex === -1) firstNonSearchNonEmailIndex = i;
+        }
+        if (fieldHint) {
+          const hs = scoreFieldHintCandidate(el, fieldHint);
+          if (hs > hintBestScore) {
+            hintBestScore = hs;
+            hintBestIndex = i;
+          }
         }
       }
 
@@ -398,10 +507,14 @@ async function probeFrame(
         activeIsOtpLike,
         activeIsSplitOtpMember,
         activeSplitIndices,
+        activeHintScore,
+        activeConflictsWithHint,
         bestScore,
         bestKind,
         bestIndex,
         splitIndices,
+        hintBestScore,
+        hintBestIndex,
         visibleNonSearchCount,
         firstNonSearchIndex,
         visibleNonSearchNonEmailCount,
@@ -425,7 +538,8 @@ async function focusSingleTarget(
   useActive: boolean,
   candidateIndex: number,
   mode: FillMode,
-  cleanText: string
+  cleanText: string,
+  replaceExisting = false
 ): Promise<FocusTargetResult> {
   if (frame.isDestroyed()) return { ok: false, beforeValue: '' }
   const script = `(() => {
@@ -435,6 +549,7 @@ async function focusSingleTarget(
       const candidateIndex = ${JSON.stringify(candidateIndex)};
       const mode = ${JSON.stringify(mode)};
       const expected = ${JSON.stringify(cleanText)};
+      const replaceExisting = ${JSON.stringify(replaceExisting)};
 
       let el = null;
       if (useActive) {
@@ -450,7 +565,10 @@ async function focusSingleTarget(
       scrollAndFocus(el);
       const beforeValue = readEditableValue(el);
       const norm = (s) => String(s || '').replace(/[\\s\\-_·]+/g, '').trim();
-      if (mode === 'otp' && norm(beforeValue) === norm(expected) && norm(expected).length > 0) {
+      if (
+        (mode === 'otp' && norm(beforeValue) === norm(expected) && norm(expected).length > 0) ||
+        (replaceExisting && beforeValue.trim() === expected.trim() && expected.trim().length > 0)
+      ) {
         return {
           ok: true,
           beforeValue,
@@ -458,8 +576,12 @@ async function focusSingleTarget(
           kind: el.tagName === 'INPUT' ? 'input' : el.tagName === 'TEXTAREA' ? 'textarea' : 'contenteditable'
         };
       }
-      // OTP 重填时若框内已有旧的过期短码，先全选避免拼成 12 位
-      if (mode === 'otp' && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && beforeValue.length > 0 && beforeValue.length <= 16) {
+      // OTP 或地址语义字段重填时若框内已有旧值（如受 maxlength 限制的邮编），先全选覆盖，防止超出长度被吞
+      const shouldSelectAll =
+        (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') &&
+        beforeValue.length > 0 &&
+        ((mode === 'otp' && beforeValue.length <= 16) || replaceExisting);
+      if (shouldSelectAll) {
         try { el.select(); } catch {}
         try {
           if (typeof el.setSelectionRange === 'function') {
@@ -527,7 +649,8 @@ async function fallbackInsertSingleInFrame(
   candidateIndex: number,
   mode: FillMode,
   cleanText: string,
-  strategy: 'execCommand' | 'nativeSetter'
+  strategy: 'execCommand' | 'nativeSetter',
+  replaceExisting = false
 ): Promise<ReadValueResult> {
   if (frame.isDestroyed()) return { ok: false, value: '' }
   const script = `(() => {
@@ -538,6 +661,7 @@ async function fallbackInsertSingleInFrame(
       const mode = ${JSON.stringify(mode)};
       const text = ${JSON.stringify(cleanText)};
       const strategy = ${JSON.stringify(strategy)};
+      const replaceExisting = ${JSON.stringify(replaceExisting)};
 
       let el = null;
       if (useActive) {
@@ -553,7 +677,11 @@ async function fallbackInsertSingleInFrame(
       scrollAndFocus(el);
 
       if (strategy === 'execCommand') {
-        if (mode === 'otp' && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.value.length > 0 && el.value.length <= 16) {
+        const shouldSelAll =
+          (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') &&
+          el.value.length > 0 &&
+          ((mode === 'otp' && el.value.length <= 16) || replaceExisting);
+        if (shouldSelAll) {
           try { el.select(); } catch {}
           try { document.execCommand('selectAll', false); } catch {}
         }
@@ -568,7 +696,7 @@ async function fallbackInsertSingleInFrame(
         const cur = typeof el.value === 'string' ? el.value : '';
         let nextVal = text;
         let caretEnd = text.length;
-        if (mode !== 'otp' || cur.length > 16) {
+        if (!replaceExisting && (mode !== 'otp' || cur.length > 16)) {
           const sStart = typeof el.selectionStart === 'number' ? el.selectionStart : cur.length;
           const sEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : cur.length;
           nextVal = cur.slice(0, sStart) + text + cur.slice(sEnd);
@@ -755,11 +883,12 @@ async function fillWithAdapter(
   host: FillHostAdapter,
   frames: FillFrameAdapter[],
   cleanText: string,
-  mode: FillMode
+  mode: FillMode,
+  fieldHint?: FillFieldHint
 ): Promise<FillWebContentsResult> {
   const probes: Array<{ frame: FillFrameAdapter; probe: FrameProbeResult }> = []
   for (const frame of frames) {
-    const p = await probeFrame(frame, mode, cleanText)
+    const p = await probeFrame(frame, mode, cleanText, fieldHint)
     if (p) probes.push({ frame, probe: p })
   }
 
@@ -772,6 +901,7 @@ async function fillWithAdapter(
   let soleNonSearch: { frame: FillFrameAdapter; index: number } | null = null
   let totalNonSearchNonEmail = 0
   let soleNonSearchNonEmail: { frame: FillFrameAdapter; index: number } | null = null
+  let bestHintMatch: { frame: FillFrameAdapter; index: number; score: number } | null = null
   for (const item of probes) {
     totalNonSearch += item.probe.visibleNonSearchCount
     if (item.probe.visibleNonSearchCount === 1 && item.probe.firstNonSearchIndex >= 0) {
@@ -784,12 +914,30 @@ async function fillWithAdapter(
     ) {
       soleNonSearchNonEmail = { frame: item.frame, index: item.probe.firstNonSearchNonEmailIndex }
     }
+    if (
+      fieldHint &&
+      item.probe.hintBestIndex >= 0 &&
+      item.probe.hintBestScore >= 70 &&
+      (!bestHintMatch || item.probe.hintBestScore > bestHintMatch.score)
+    ) {
+      bestHintMatch = {
+        frame: item.frame,
+        index: item.probe.hintBestIndex,
+        score: item.probe.hintBestScore
+      }
+    }
   }
 
   // 选出唯一目标（frame + 填入策略）
   type ChosenTarget =
     | { kind: 'otp-split'; frame: FillFrameAdapter; splitIndices: number[] }
-    | { kind: 'single'; frame: FillFrameAdapter; useActive: boolean; candidateIndex: number }
+    | {
+        kind: 'single'
+        frame: FillFrameAdapter
+        useActive: boolean
+        candidateIndex: number
+        replaceExisting: boolean
+      }
 
   let chosen: ChosenTarget | null = null
 
@@ -803,7 +951,13 @@ async function fillWithAdapter(
           splitIndices: focusedActive.probe.activeSplitIndices
         }
       } else {
-        chosen = { kind: 'single', frame: focusedActive.frame, useActive: true, candidateIndex: -1 }
+        chosen = {
+          kind: 'single',
+          frame: focusedActive.frame,
+          useActive: true,
+          candidateIndex: -1,
+          replaceExisting: false
+        }
       }
     }
 
@@ -828,7 +982,8 @@ async function fillWithAdapter(
             kind: 'single',
             frame: bestItem.frame,
             useActive: false,
-            candidateIndex: bestItem.probe.bestIndex
+            candidateIndex: bestItem.probe.bestIndex,
+            replaceExisting: false
           }
         }
       }
@@ -844,7 +999,13 @@ async function fillWithAdapter(
             splitIndices: anyActive.probe.activeSplitIndices
           }
         } else {
-          chosen = { kind: 'single', frame: anyActive.frame, useActive: true, candidateIndex: -1 }
+          chosen = {
+            kind: 'single',
+            frame: anyActive.frame,
+            useActive: true,
+            candidateIndex: -1,
+            replaceExisting: false
+          }
         }
       }
     }
@@ -854,24 +1015,48 @@ async function fillWithAdapter(
         kind: 'single',
         frame: soleNonSearchNonEmail.frame,
         useActive: false,
-        candidateIndex: soleNonSearchNonEmail.index
+        candidateIndex: soleNonSearchNonEmail.index,
+        replaceExisting: false
       }
     }
   } else {
     const focusedActive = probes.find((x) => x.probe.hasFocus && x.probe.activeEditable)
-    if (focusedActive) {
-      chosen = { kind: 'single', frame: focusedActive.frame, useActive: true, candidateIndex: -1 }
-    } else {
-      const anyActive = probes.find((x) => x.probe.activeEditable)
-      if (anyActive) {
-        chosen = { kind: 'single', frame: anyActive.frame, useActive: true, candidateIndex: -1 }
-      } else if (totalNonSearch === 1 && soleNonSearch) {
-        chosen = {
-          kind: 'single',
-          frame: soleNonSearch.frame,
-          useActive: false,
-          candidateIndex: soleNonSearch.index
-        }
+    const anyActive = focusedActive ?? probes.find((x) => x.probe.activeEditable)
+    const shouldJumpToSemanticHint =
+      Boolean(bestHintMatch) &&
+      (!anyActive || anyActive.probe.activeIsSearch || anyActive.probe.activeConflictsWithHint)
+
+    if (shouldJumpToSemanticHint && bestHintMatch) {
+      chosen = {
+        kind: 'single',
+        frame: bestHintMatch.frame,
+        useActive: false,
+        candidateIndex: bestHintMatch.index,
+        replaceExisting: true
+      }
+    } else if (anyActive) {
+      chosen = {
+        kind: 'single',
+        frame: anyActive.frame,
+        useActive: true,
+        candidateIndex: -1,
+        replaceExisting: Boolean(fieldHint && anyActive.probe.activeHintScore >= 40)
+      }
+    } else if (bestHintMatch) {
+      chosen = {
+        kind: 'single',
+        frame: bestHintMatch.frame,
+        useActive: false,
+        candidateIndex: bestHintMatch.index,
+        replaceExisting: true
+      }
+    } else if (totalNonSearch === 1 && soleNonSearch) {
+      chosen = {
+        kind: 'single',
+        frame: soleNonSearch.frame,
+        useActive: false,
+        candidateIndex: soleNonSearch.index,
+        replaceExisting: Boolean(fieldHint)
       }
     }
   }
@@ -892,7 +1077,8 @@ async function fillWithAdapter(
     chosen.useActive,
     chosen.candidateIndex,
     mode,
-    cleanText
+    cleanText,
+    chosen.replaceExisting
   )
   if (!focused.ok) {
     return { inserted: false, reason: 'target-lost' }
@@ -906,17 +1092,21 @@ async function fillWithAdapter(
     return { inserted: false, reason: 'destroyed' }
   }
 
-  // 尝试 1：Chromium 原生可信输入 insertText（完全等价于用户键盘/输入法键入）
+  // 尝试 1：Chromium 原生可信输入 insertText（OOPIF 跨源帧优先直发子帧 sessionId，完全等价于用户键入）
   await host.focus()
-  await delay(35)
-  if (!host.isDestroyed()) {
+  await delay(45)
+  if (!host.isDestroyed() && !chosen.frame.isDestroyed()) {
     try {
-      await host.insertText(cleanText)
+      if (chosen.frame.insertText) {
+        await chosen.frame.insertText(cleanText)
+      } else {
+        await host.insertText(cleanText)
+      }
     } catch {
       // 交由下方校验与兜底接管
     }
-    await delay(30)
-    const after1 = await readSingleTargetValue(chosen.frame, true, chosen.candidateIndex)
+    await delay(35)
+    const after1 = await readSingleTargetValue(chosen.frame, chosen.useActive, chosen.candidateIndex)
     if (after1.ok && didSingleInsertSucceed(mode, focused.beforeValue, after1.value, cleanText)) {
       return { inserted: true, method: 'insertText' }
     }
@@ -930,7 +1120,8 @@ async function fillWithAdapter(
       chosen.candidateIndex,
       mode,
       cleanText,
-      'execCommand'
+      'execCommand',
+      chosen.replaceExisting
     )
     if (after2.ok && didSingleInsertSucceed(mode, focused.beforeValue, after2.value, cleanText)) {
       if (!host.isDestroyed()) await host.focus()
@@ -946,7 +1137,8 @@ async function fillWithAdapter(
       chosen.candidateIndex,
       mode,
       cleanText,
-      'nativeSetter'
+      'nativeSetter',
+      chosen.replaceExisting
     )
     if (after3.ok && didSingleInsertSucceed(mode, focused.beforeValue, after3.value, cleanText)) {
       if (!host.isDestroyed()) await host.focus()
@@ -962,7 +1154,8 @@ export async function fillIntoCdpBrowser(
   cdpPort: number,
   text: string,
   mode: FillMode,
-  focusBrowserWindow?: () => Promise<void> | void
+  focusBrowserWindow?: () => Promise<void> | void,
+  fieldHint?: FillFieldHint
 ): Promise<FillWebContentsResult> {
   const cleanText = typeof text === 'string' ? text : ''
   if (!cleanText || !cdpPort) {
@@ -983,10 +1176,15 @@ export async function fillIntoCdpBrowser(
 
       const host: FillHostAdapter = {
         isDestroyed: () => page.isClosed(),
-        focus: () => page.bringToFront(),
+        focus: async () => {
+          await page.bringToFront().catch(() => undefined)
+          if (focusBrowserWindow) {
+            await Promise.resolve(focusBrowserWindow()).catch(() => undefined)
+          }
+        },
         insertText: (val) => page.insertText(val)
       }
-      const res = await fillWithAdapter(host, frames, cleanText, mode)
+      const res = await fillWithAdapter(host, frames, cleanText, mode, fieldHint)
       if (res.inserted) {
         await page.bringToFront().catch(() => undefined)
         if (focusBrowserWindow) {
@@ -1008,7 +1206,8 @@ export async function fillIntoWebContents(
   wc: WebContents | null,
   mainWin: BrowserWindow | null,
   text: string,
-  mode: FillMode
+  mode: FillMode,
+  fieldHint?: FillFieldHint
 ): Promise<FillWebContentsResult> {
   const cleanText = typeof text === 'string' ? text : ''
   if (!cleanText || !wc || wc.isDestroyed()) {
@@ -1051,5 +1250,5 @@ export async function fillIntoWebContents(
     },
     insertText: (val) => wc.insertText(val)
   }
-  return await fillWithAdapter(host, frames, cleanText, mode)
+  return await fillWithAdapter(host, frames, cleanText, mode, fieldHint)
 }

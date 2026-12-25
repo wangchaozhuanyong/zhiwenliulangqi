@@ -34,6 +34,7 @@ import {
   type ExportBillingCsvResult,
   type ExportTwoFaResult,
   type ExternalKernelCheckResult,
+  type FillAddressFieldHint,
   type FillAddressFieldResult,
   type FillTwoFaResult,
   type GenerateAddressPayload,
@@ -255,7 +256,8 @@ interface CloudDockState {
   deleteSavedAddress: (id: string) => Promise<SavedAddressActionResult>
   fillAddressText: (
     text: string,
-    preferredSessionId?: string | null
+    preferredSessionId?: string | null,
+    fieldHint?: FillAddressFieldHint
   ) => Promise<FillAddressFieldResult>
   // Phase 9 Telegram Auto Notifications & Group Alerts
   updateTelegramConfig: (payload: TelegramUpdateConfigPayload) => Promise<TelegramNotifyConfig>
@@ -1011,8 +1013,8 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     return res
   },
 
-  fillAddressText: async (text, preferredSessionId) => {
-    return window.api.cloudDock.address.fillText(text, preferredSessionId)
+  fillAddressText: async (text, preferredSessionId, fieldHint) => {
+    return window.api.cloudDock.address.fillText(text, preferredSessionId, fieldHint)
   },
 
   updateTelegramConfig: async (payload) => {

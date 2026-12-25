@@ -148,6 +148,17 @@ export interface SavedAddressActionResult {
   error?: string
 }
 
+export type FillAddressFieldHint =
+  | 'postal'
+  | 'street'
+  | 'city'
+  | 'state'
+  | 'phone'
+  | 'email'
+  | 'fullName'
+  | 'firstName'
+  | 'lastName'
+
 export interface FillAddressFieldResult {
   ok: boolean
   inserted?: boolean

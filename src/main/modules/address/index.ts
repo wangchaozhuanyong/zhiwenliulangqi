@@ -26,6 +26,7 @@ import {
   type AddressCountryOption,
   type AddressProfileData,
   type CreateSavedAddressPayload,
+  type FillAddressFieldHint,
   type FillAddressFieldResult,
   type GenerateAddressPayload,
   type GenerateByIpPayload,
@@ -1306,7 +1307,8 @@ export function createAddressModule(deps: {
 
   async function fillText(
     text: string,
-    preferredSessionId?: string | null
+    preferredSessionId?: string | null,
+    fieldHint?: FillAddressFieldHint
   ): Promise<FillAddressFieldResult> {
     const clean = typeof text === 'string' ? text : ''
     if (!clean) return { ok: false, error: '内容为空' }
@@ -1339,9 +1341,15 @@ export function createAddressModule(deps: {
     if (ordered.length > 0) {
       let lastReason: string | undefined
       for (const running of ordered) {
-        const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'text', async () => {
-          await deps.focusRunningBrowser?.(running.sessionId)
-        })
+        const res = await fillIntoCdpBrowser(
+          running.cdpPort,
+          clean,
+          'text',
+          async () => {
+            await deps.focusRunningBrowser?.(running.sessionId)
+          },
+          fieldHint
+        )
         if (res.inserted) {
           return { ok: true, inserted: true }
         }
@@ -1354,7 +1362,7 @@ export function createAddressModule(deps: {
     if (!wc || wc.isDestroyed()) {
       return { ok: true, inserted: false, reason: 'no-running-browser' }
     }
-    const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'text')
+    const res = await fillIntoWebContents(wc, deps.getMainWindow(), clean, 'text', fieldHint)
     return { ok: true, inserted: res.inserted, reason: res.reason }
   }
 
@@ -1408,9 +1416,14 @@ export function createAddressModule(deps: {
     })
     ipcMain.handle(
       ADDRESS_CHANNELS.fillText,
-      (e, text: string, preferredSessionId?: string | null) => {
+      (
+        e,
+        text: string,
+        preferredSessionId?: string | null,
+        fieldHint?: FillAddressFieldHint
+      ) => {
         assertMainWindowSender(e.sender, deps.getMainWindow)
-        return fillText(text, preferredSessionId)
+        return fillText(text, preferredSessionId, fieldHint)
       }
     )
   }

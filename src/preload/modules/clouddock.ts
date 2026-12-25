@@ -40,6 +40,7 @@ import {
   type ExportBillingCsvResult,
   type ExportTwoFaResult,
   type ExternalKernelCheckResult,
+  type FillAddressFieldHint,
   type FillAddressFieldResult,
   type FillTwoFaResult,
   type GenerateAddressPayload,
@@ -266,7 +267,11 @@ export interface CloudDockPreloadApi {
     createSaved: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
     updateSaved: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
     deleteSaved: (id: string) => Promise<SavedAddressActionResult>
-    fillText: (text: string, preferredSessionId?: string | null) => Promise<FillAddressFieldResult>
+    fillText: (
+      text: string,
+      preferredSessionId?: string | null,
+      fieldHint?: FillAddressFieldHint
+    ) => Promise<FillAddressFieldResult>
     onSavedChanged: (callback: (items: SavedAddressRecord[]) => void) => () => void
   }
   telegram: {
@@ -557,8 +562,8 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       createSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.createSaved, payload),
       updateSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.updateSaved, payload),
       deleteSaved: (id) => ipcRenderer.invoke(ADDRESS_CHANNELS.deleteSaved, id),
-      fillText: (text, preferredSessionId) =>
-        ipcRenderer.invoke(ADDRESS_CHANNELS.fillText, text, preferredSessionId),
+      fillText: (text, preferredSessionId, fieldHint) =>
+        ipcRenderer.invoke(ADDRESS_CHANNELS.fillText, text, preferredSessionId, fieldHint),
       onSavedChanged: (callback) => {
         const listener = (_event: IpcRendererEvent, items: SavedAddressRecord[]): void => {
           callback(items)
