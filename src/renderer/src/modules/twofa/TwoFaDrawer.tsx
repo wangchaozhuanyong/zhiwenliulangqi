@@ -603,10 +603,11 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   const handleSubmitSingle = async (): Promise<void> => {
     const cleanRemark = remarkInput.trim()
+    const trimmedSecret = rawInput.trim()
     setSaving(true)
     try {
-      if (editingId) {
-        const trimmedSecret = rawInput.trim()
+      const canUpdateExisting = Boolean(editingId && items.some((x) => x.id === editingId))
+      if (editingId && canUpdateExisting) {
         const secretToSave =
           trimmedSecret && trimmedSecret !== loadedSecret ? trimmedSecret : undefined
         const res = await updateTwoFa({
@@ -617,17 +618,25 @@ export default function TwoFaDrawer(): React.JSX.Element {
           sessionId: bindSessionId,
           secret: secretToSave
         })
-        if (!res.ok) {
+        if (res.ok) {
+          message.success('2FA 条目已更新')
+          closeForm()
+          return
+        }
+        // 极端竞态下原条目已被删时，若表单里有有效密钥则平滑兜底为新建保存，不让用户白填
+        if (!trimmedSecret) {
           message.error(res.error || '保存修改失败')
           return
         }
-        message.success('2FA 条目已更新')
-        closeForm()
+      }
+
+      if (!trimmedSecret) {
+        message.warning('请输入 2FA 密钥或 otpauth:// 链接')
         return
       }
 
       const res = await createTwoFa({
-        rawInput: rawInput.trim(),
+        rawInput: trimmedSecret,
         issuer: cleanRemark ? '未分类' : undefined,
         label: cleanRemark || undefined,
         note: '',
@@ -637,7 +646,7 @@ export default function TwoFaDrawer(): React.JSX.Element {
         message.error(res.error || '添加失败')
         return
       }
-      message.success('已加密保存 2FA')
+      message.success(editingId ? '原条目已删除，已将当前密钥另存为新 2FA' : '已加密保存 2FA')
       closeForm()
       setPage(1)
     } finally {
@@ -677,6 +686,9 @@ export default function TwoFaDrawer(): React.JSX.Element {
     const res = await deleteTwoFa(id)
     setConfirmDeleteId(null)
     if (res.ok) {
+      if (editingId === id) {
+        setEditingId(null)
+      }
       message.success('已删除该 2FA 条目')
     } else {
       message.error(res.error || '删除失败')

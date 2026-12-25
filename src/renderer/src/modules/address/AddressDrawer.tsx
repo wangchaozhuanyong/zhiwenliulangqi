@@ -540,6 +540,7 @@ export default function AddressDrawer(): React.JSX.Element {
     if (res.ok) {
       message.success('已删除该常用地址')
       if (expandedSavedId === id) setExpandedSavedId(null)
+      if (editingId === id) setEditingId(null)
     } else {
       message.error(res.error || '删除失败')
     }
