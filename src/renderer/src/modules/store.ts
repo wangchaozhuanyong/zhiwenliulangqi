@@ -114,6 +114,8 @@ interface CloudDockState {
   vtCredBarOpen: boolean
   /** 左右分屏联动模式：主程序自动靠左停靠，点击左侧账号右侧自动贴靠切出真内核浏览器 */
   splitDockActive: boolean
+  /** 从分屏模式临时切到代理池/对账/设置宽页后，点回「工作台」时自动恢复分屏联动 */
+  returnToSplitDockOnWorkbench: boolean
   settings: CloudDockSettings
   accountMeta: Record<string, AccountMeta>
   proxies: ProxyPoolItem[]
@@ -181,7 +183,11 @@ interface CloudDockState {
   arrangeExternalWindows: (
     mode: ArrangeExternalWindowsMode
   ) => Promise<ArrangeExternalWindowsResult>
-  setSplitDock: (enabled: boolean, preferredSessionId?: string) => Promise<SplitDockState>
+  setSplitDock: (
+    enabled: boolean,
+    preferredSessionId?: string,
+    persist?: boolean
+  ) => Promise<SplitDockState>
   snapRightBrowser: (sessionId?: string) => Promise<boolean>
   migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
   syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
@@ -300,6 +306,7 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
   quickJumpOpen: false,
   vtCredBarOpen: readInitialVtCredBarOpen(),
   splitDockActive: false,
+  returnToSplitDockOnWorkbench: false,
   settings: { ...DEFAULT_CLOUDDOCK_SETTINGS },
   accountMeta: {},
   proxies: [],
@@ -490,8 +497,16 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
   },
 
   setActiveView: (view) => {
-    if (view !== 'workbench' && get().splitDockActive) {
-      void get().setSplitDock(false)
+    const state = get()
+    if (view !== 'workbench' && state.splitDockActive) {
+      set({ activeView: view, returnToSplitDockOnWorkbench: true })
+      void state.setSplitDock(false, undefined, false)
+      return
+    }
+    if (view === 'workbench' && state.returnToSplitDockOnWorkbench && !state.splitDockActive) {
+      set({ activeView: view, returnToSplitDockOnWorkbench: false })
+      void state.setSplitDock(true, undefined, false)
+      return
     }
     set({ activeView: view })
   },
@@ -692,11 +707,17 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     return window.api.cloudDock.antiLeak.arrangeWindows(mode)
   },
 
-  setSplitDock: async (enabled, preferredSessionId) => {
+  setSplitDock: async (enabled, preferredSessionId, persist = true) => {
     if (enabled) {
-      set({ activeView: 'workbench' })
+      set({ activeView: 'workbench', returnToSplitDockOnWorkbench: false })
+    } else if (persist) {
+      set({ returnToSplitDockOnWorkbench: false })
     }
-    const st = await window.api.cloudDock.antiLeak.setSplitDock(enabled, preferredSessionId)
+    const st = await window.api.cloudDock.antiLeak.setSplitDock(
+      enabled,
+      preferredSessionId,
+      persist
+    )
     set({ splitDockActive: Boolean(st?.active) })
     return st
   },

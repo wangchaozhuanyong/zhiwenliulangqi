@@ -270,7 +270,7 @@ interface ActiveExternalInstance {
  * 系统常把新窗口压在主窗口背后。通过 AppKit NSRunningApplication 按精确 PID 置顶，
  * 无需辅助功能权限，也不会误激活用户日常正在用的那份 Chrome。
  */
-function activateProcessWindowOnMac(pid: number | undefined): void {
+function activateProcessWindowOnMac(pid: number | undefined, immediate = false): void {
   if (process.platform !== 'darwin' || !pid || !Number.isInteger(pid) || pid <= 0) return
   const script = `ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); if (a) { a.activateWithOptions(3); }`
   const runOnce = (): void => {
@@ -280,8 +280,13 @@ function activateProcessWindowOnMac(pid: number | undefined): void {
       // 忽略置顶失败
     }
   }
-  setTimeout(runOnce, 350)
-  setTimeout(runOnce, 1100)
+  if (immediate) {
+    runOnce()
+    setTimeout(runOnce, 180)
+  } else {
+    setTimeout(runOnce, 300)
+    setTimeout(runOnce, 950)
+  }
 }
 
 function isGoogleDomain(host: string): boolean {
@@ -812,8 +817,10 @@ export interface AntiLeakModule {
   focusExternal(sessionId: string): Promise<boolean>
   openUrlInExternal(payload: OpenUrlInExternalPayload): Promise<OpenUrlInExternalResult>
   arrangeWindows(mode: ArrangeExternalWindowsMode): Promise<ArrangeExternalWindowsResult>
-  setSplitDock(enabled: boolean, preferredSessionId?: string): Promise<SplitDockState>
+  setSplitDock(enabled: boolean, preferredSessionId?: string, persist?: boolean): Promise<SplitDockState>
   getSplitDock(): SplitDockState
+  shouldStartInSplitDock(): boolean
+  syncInitialSplitDockWindow(win: BrowserWindow): void
   snapRightBrowser(sessionId?: string): Promise<boolean>
   migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult>
   resolveHeadlessLaunchPlan(sessionId: string): Promise<HeadlessKernelLaunchPlan | { ok: false; error: string }>
@@ -900,21 +907,71 @@ export function createAntiLeakModule(deps: {
     return false
   }
 
+  function attachSplitDockWindowListeners(win: BrowserWindow): void {
+    if (splitBoundWindow === win) return
+    splitBoundWindow = win
+    const scheduleResnap = (): void => {
+      if (!splitDockActive) return
+      if (splitSnapDebounceTimer) clearTimeout(splitSnapDebounceTimer)
+      splitSnapDebounceTimer = setTimeout(() => {
+        splitSnapDebounceTimer = null
+        if (!splitDockActive) return
+        broadcastSplitDockChanged()
+        const topRunning = getRunningInstance()
+        if (topRunning) {
+          const nextBounds = computeSplitRightBounds()
+          if (nextBounds) {
+            void setCdpWindowBounds(topRunning.cdpPort, nextBounds).catch(() => false)
+          }
+        }
+      }, 240)
+    }
+    win.on('resize', scheduleResnap)
+    win.on('move', scheduleResnap)
+    win.once('closed', () => {
+      if (splitBoundWindow === win) {
+        splitBoundWindow = null
+        splitDockActive = false
+      }
+    })
+  }
+
+  function shouldStartInSplitDock(): boolean {
+    return deps.storage.getCached().settings.defaultSplitDock !== false
+  }
+
+  function syncInitialSplitDockWindow(win: BrowserWindow): void {
+    splitDockActive = true
+    attachSplitDockWindowListeners(win)
+  }
+
   async function snapRightBrowser(sessionId?: string): Promise<boolean> {
     const rightBounds = computeSplitRightBounds()
     if (!rightBounds) return false
     const target = getRunningInstance(sessionId)
     if (!target) return false
     const ok = await setCdpWindowBounds(target.cdpPort, rightBounds).catch(() => false)
-    activateProcessWindowOnMac(target.pid)
+    activateProcessWindowOnMac(target.pid, true)
     return ok
   }
 
-  async function setSplitDock(enabled: boolean, preferredSessionId?: string): Promise<SplitDockState> {
+  async function setSplitDock(
+    enabled: boolean,
+    preferredSessionId?: string,
+    persist = true
+  ): Promise<SplitDockState> {
     const win = deps.getMainWindow?.()
     if (!win || win.isDestroyed()) {
       splitDockActive = false
       return getSplitDock()
+    }
+
+    if (persist) {
+      await deps.storage
+        .mutate((db) => {
+          db.settings.defaultSplitDock = enabled
+        })
+        .catch(() => undefined)
     }
 
     if (enabled) {
@@ -933,34 +990,7 @@ export function createAntiLeakModule(deps: {
       win.setMinimumSize(320, 560)
       win.setBounds({ x: wa.x, y: wa.y, width: dockWidth, height: wa.height }, true)
       splitDockActive = true
-
-      if (splitBoundWindow !== win) {
-        splitBoundWindow = win
-        const scheduleResnap = (): void => {
-          if (!splitDockActive) return
-          if (splitSnapDebounceTimer) clearTimeout(splitSnapDebounceTimer)
-          splitSnapDebounceTimer = setTimeout(() => {
-            splitSnapDebounceTimer = null
-            if (!splitDockActive) return
-            broadcastSplitDockChanged()
-            const topRunning = getRunningInstance()
-            if (topRunning) {
-              const nextBounds = computeSplitRightBounds()
-              if (nextBounds) {
-                void setCdpWindowBounds(topRunning.cdpPort, nextBounds).catch(() => false)
-              }
-            }
-          }, 260)
-        }
-        win.on('resize', scheduleResnap)
-        win.on('move', scheduleResnap)
-        win.once('closed', () => {
-          if (splitBoundWindow === win) {
-            splitBoundWindow = null
-            splitDockActive = false
-          }
-        })
-      }
+      attachSplitDockWindowListeners(win)
 
       broadcastSplitDockChanged()
       const initialTarget =
@@ -971,7 +1001,7 @@ export function createAntiLeakModule(deps: {
           void setCdpWindowBounds(initialTarget.cdpPort, rightBounds)
             .catch(() => false)
             .finally(() => {
-              activateProcessWindowOnMac(initialTarget.pid)
+              activateProcessWindowOnMac(initialTarget.pid, true)
             })
         }
       }
@@ -986,7 +1016,7 @@ export function createAntiLeakModule(deps: {
     }
     win.setMinimumSize(1080, 680)
     const wa = screen.getDisplayMatching(win.getBounds()).workArea
-    if (savedNormalWindowBounds) {
+    if (savedNormalWindowBounds && savedNormalWindowBounds.width >= 960) {
       const targetW = Math.max(1080, Math.min(wa.width, savedNormalWindowBounds.width))
       const targetH = Math.max(680, Math.min(wa.height, savedNormalWindowBounds.height))
       const targetX = Math.max(wa.x, Math.min(wa.x + wa.width - targetW, savedNormalWindowBounds.x))
@@ -1233,7 +1263,7 @@ export function createAntiLeakModule(deps: {
     } else {
       await restoreAndFocusCdpWindow(target.cdpPort).catch(() => false)
     }
-    activateProcessWindowOnMac(target.child.pid)
+    activateProcessWindowOnMac(target.child.pid, true)
     const pages = await listCdpPageTargets(target.cdpPort, 2000)
     if (pages[0]?.id) {
       await activateCdpTab(target.cdpPort, pages[0].id)
@@ -2828,7 +2858,7 @@ export function createAntiLeakModule(deps: {
             await activateCdpTab(liveSameProfile.cdpPort, pages[0].id)
           }
         }
-        activateProcessWindowOnMac(liveSameProfile.child.pid)
+        activateProcessWindowOnMac(liveSameProfile.child.pid, true)
         let localProxyPort: number | undefined
         if (wantProxyMode === 'bridged') {
           localProxyPort =
@@ -3082,9 +3112,13 @@ export function createAntiLeakModule(deps: {
     )
     ipcMain.handle(
       ANTI_LEAK_CHANNELS.setSplitDock,
-      (e, payload: { enabled: boolean; preferredSessionId?: string }) => {
+      (e, payload: { enabled: boolean; preferredSessionId?: string; persist?: boolean }) => {
         assertMainWindowSender(e.sender, deps.getMainWindow)
-        return setSplitDock(Boolean(payload?.enabled), payload?.preferredSessionId)
+        return setSplitDock(
+          Boolean(payload?.enabled),
+          payload?.preferredSessionId,
+          payload?.persist !== false
+        )
       }
     )
     ipcMain.handle(ANTI_LEAK_CHANNELS.getSplitDock, (e) => {
@@ -3128,6 +3162,8 @@ export function createAntiLeakModule(deps: {
     arrangeWindows,
     setSplitDock,
     getSplitDock,
+    shouldStartInSplitDock,
+    syncInitialSplitDockWindow,
     snapRightBrowser,
     migrateLegacyCookies,
     resolveHeadlessLaunchPlan,

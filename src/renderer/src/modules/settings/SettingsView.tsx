@@ -33,6 +33,8 @@ export default function SettingsView(): React.JSX.Element {
   const refreshBootstrap = useCloudDockStore((s) => s.refreshBootstrap)
   const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
   const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
+  const splitDockActive = useCloudDockStore((s) => s.splitDockActive)
+  const setSplitDock = useCloudDockStore((s) => s.setSplitDock)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
@@ -315,6 +317,39 @@ export default function SettingsView(): React.JSX.Element {
                 onClick={() => void setMode('dark')}
               >
                 暗黑
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>工作台默认布局模式</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                推荐开启「左右分屏联动」：主程序自动靠左停靠，单击左侧账号右侧即刻贴齐切出或启动真内核浏览器
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`cd-btn ${settings.defaultSplitDock !== false || splitDockActive ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ defaultSplitDock: true })
+                  void setSplitDock(true, undefined, true)
+                  message.success('已切换为「📐 左右分屏联动」并设为默认启动模式')
+                }}
+              >
+                📐 左右分屏联动
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${settings.defaultSplitDock === false && !splitDockActive ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ defaultSplitDock: false })
+                  void setSplitDock(false, undefined, true)
+                  message.success('已切换为「宽屏总览」并设为默认启动模式')
+                }}
+              >
+                宽屏总览
               </button>
             </div>
           </div>

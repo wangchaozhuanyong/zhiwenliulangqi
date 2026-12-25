@@ -229,6 +229,9 @@ export function createCloudDockSettingsModule(deps: {
       if (typeof patch.vtCredBarDefaultOpen === 'boolean') {
         db.settings.vtCredBarDefaultOpen = patch.vtCredBarDefaultOpen
       }
+      if (typeof patch.defaultSplitDock === 'boolean') {
+        db.settings.defaultSplitDock = patch.defaultSplitDock
+      }
       return { ...db.settings }
     })
 

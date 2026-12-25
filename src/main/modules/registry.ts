@@ -27,6 +27,8 @@ export interface CloudDockMainRuntime {
   applyCustomProxy(sessionId: string): Promise<boolean>
   resolveManagedProxy(sessionId: string): Promise<ManagedSessionProxyRoute | null>
   cloneSessionProfiles(srcId: string, dstId: string): Promise<void>
+  shouldStartInSplitDock(): boolean
+  syncInitialSplitDockWindow(win: BrowserWindow): void
   getRunningBrowserCount(): number
   closeAllExternalBrowsers(): Promise<void>
   onSessionsDeleted(ids: string[]): void
@@ -273,6 +275,8 @@ export async function registerCloudDockModules(deps: {
       await antiLeak.cloneProfiles(srcId, dstId)
       await accounts.cloneMeta(srcId, dstId)
     },
+    shouldStartInSplitDock: () => antiLeak.shouldStartInSplitDock(),
+    syncInitialSplitDockWindow: (win: BrowserWindow) => antiLeak.syncInitialSplitDockWindow(win),
     getRunningBrowserCount: () => antiLeak.listRunning().length,
     closeAllExternalBrowsers: async () => {
       await antiLeak.closeAllExternal().catch(() => undefined)

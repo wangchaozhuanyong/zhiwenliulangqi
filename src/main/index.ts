@@ -4,7 +4,7 @@ import { createUpdateTestContext } from './updateTestContext'
 import { isExtensionCaptureBusy } from './extensions/shims'
 import { isExtensionSessionUnavailable } from './extensions/runtime/lifecycle'
 import { isUpdatePreparing, isUpdateInstalling, trackUpdateWork } from './updatePreparation'
-import { app, shell, BrowserWindow, Menu, webContents, dialog, session } from 'electron'
+import { app, shell, BrowserWindow, Menu, webContents, dialog, session, screen } from 'electron'
 import { appendFileSync, mkdirSync, statSync, truncateSync } from 'fs'
 import { join } from 'path'
 import { electronApp, is } from '@electron-toolkit/utils'
@@ -452,11 +452,25 @@ function createWindow(): void {
   // env(titlebar-area-width) 避让（app.css，fallback 天然平台门控），无 query。
   // Linux 保持系统框原形态
   const darwin = process.platform === 'darwin'
+  const startSplitDock = cloudDockRuntime?.shouldStartInSplitDock() ?? false
+  const primaryWa = screen.getPrimaryDisplay().workArea
+  const initialDockWidth = Math.max(368, Math.min(410, Math.round(primaryWa.width * 0.25)))
   const win = new BrowserWindow({
-    width: 1280,
-    height: 820,
-    minWidth: 1080,
-    minHeight: 680,
+    ...(startSplitDock
+      ? {
+          x: primaryWa.x,
+          y: primaryWa.y,
+          width: initialDockWidth,
+          height: primaryWa.height,
+          minWidth: 320,
+          minHeight: 560
+        }
+      : {
+          width: 1280,
+          height: 820,
+          minWidth: 1080,
+          minHeight: 680
+        }),
     show: false,
     autoHideMenuBar: true,
     title: displayTitle,
@@ -513,6 +527,9 @@ function createWindow(): void {
   })
   // 回填主窗口显式引用（多窗口后此引用是 'main' 作用域的唯一身份判据）
   mainWindow = win
+  if (startSplitDock) {
+    cloudDockRuntime?.syncInitialSplitDockWindow(win)
+  }
 
   // 显示兜底（Electron #42409，2026-10-30 WCO 专项引入）：show:false +
   // titleBarOverlay + 打包 loadFile 下 ready-to-show 有概率不触发（窗口永不显示），

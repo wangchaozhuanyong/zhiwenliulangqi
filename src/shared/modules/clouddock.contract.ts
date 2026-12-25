@@ -121,6 +121,8 @@ export interface CloudDockSettings {
   sidebarDensity?: 'card' | 'compact'
   /** 顶部历史凭证栏（JSON / VT Key）默认展开状态（false = 默认收起释放浏览器高度） */
   vtCredBarDefaultOpen?: boolean
+  /** 启动工作台时是否默认进入「左右分屏联动模式」（左侧账号切换 + 右侧自动贴靠显示真内核浏览器，默认 true） */
+  defaultSplitDock?: boolean
 }
 
 export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
@@ -141,7 +143,8 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   autoTranslateHosts: [],
   quickLinks: DEFAULT_QUICK_LINKS,
   sidebarDensity: 'card',
-  vtCredBarDefaultOpen: false
+  vtCredBarDefaultOpen: false,
+  defaultSplitDock: true
 }
 
 /** 1:1 映射上游 StoredSession.id 的谷歌账号扩展元数据 */

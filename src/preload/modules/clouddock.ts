@@ -165,7 +165,11 @@ export interface CloudDockPreloadApi {
     focusExternal: (sessionId: string) => Promise<boolean>
     openUrlInExternal: (payload: OpenUrlInExternalPayload) => Promise<OpenUrlInExternalResult>
     arrangeWindows: (mode: ArrangeExternalWindowsMode) => Promise<ArrangeExternalWindowsResult>
-    setSplitDock: (enabled: boolean, preferredSessionId?: string) => Promise<SplitDockState>
+    setSplitDock: (
+      enabled: boolean,
+      preferredSessionId?: string,
+      persist?: boolean
+    ) => Promise<SplitDockState>
     getSplitDock: () => Promise<SplitDockState>
     snapRightBrowser: (sessionId?: string) => Promise<boolean>
     migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
@@ -363,8 +367,12 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       openUrlInExternal: (payload) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.openUrlInExternal, payload),
       arrangeWindows: (mode) => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.arrangeWindows, mode),
-      setSplitDock: (enabled, preferredSessionId) =>
-        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.setSplitDock, { enabled, preferredSessionId }),
+      setSplitDock: (enabled, preferredSessionId, persist) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.setSplitDock, {
+          enabled,
+          preferredSessionId,
+          persist
+        }),
       getSplitDock: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.getSplitDock),
       snapRightBrowser: (sessionId) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.snapRightBrowser, sessionId),

@@ -239,7 +239,7 @@ export default function WorkbenchSplitDockPanel(
         </div>
 
         <div className="cd-split-tip">
-          单击账号：已运行秒切右侧置顶 · 未运行自动在右侧打开
+          ✨ 左侧切换 · 右侧显示：单击已运行秒切右侧置顶，未运行自动在右侧打开真内核
         </div>
       </div>
 
