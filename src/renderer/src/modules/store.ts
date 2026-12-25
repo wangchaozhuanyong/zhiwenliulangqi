@@ -37,6 +37,8 @@ import {
   type FillAddressFieldResult,
   type FillTwoFaResult,
   type GenerateAddressPayload,
+  type GenerateByIpPayload,
+  type GenerateByIpResult,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
   type LaunchExternalBrowserPayload,
@@ -61,6 +63,7 @@ import {
   type SessionEnvProfile,
   type SplitDockState,
   type SyncExternalCookiesResult,
+  type ToggleTranslateExternalPageResult,
   type TelegramConnectionOverride,
   type TelegramDeliveryLogEntry,
   type TelegramDiscoverChatsResult,
@@ -192,6 +195,9 @@ interface CloudDockState {
   migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
   syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
   importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
+  toggleTranslateExternalPage: (
+    preferredSessionId?: string | null
+  ) => Promise<ToggleTranslateExternalPageResult>
   // Phase 4 Billing Actions
   readActivePageBilling: (sessionId: string) => Promise<ReadActivePageBillingResult>
   manualUpsertBilling: (payload: ManualUpsertBillingPayload) => Promise<BillingSnapshot>
@@ -242,6 +248,7 @@ interface CloudDockState {
   // Phase 8 Multi-Country Address Generator & Favorite Addresses Actions
   listAddressCountries: () => Promise<AddressCountryOption[]>
   generateAddress: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
+  generateAddressByIp: (payload?: GenerateByIpPayload) => Promise<GenerateByIpResult>
   refreshSavedAddresses: () => Promise<SavedAddressRecord[]>
   createSavedAddress: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
   updateSavedAddress: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
@@ -746,6 +753,10 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     return window.api.cloudDock.antiLeak.importRawCookies(payload)
   },
 
+  toggleTranslateExternalPage: async (preferredSessionId) => {
+    return window.api.cloudDock.antiLeak.toggleTranslatePage(preferredSessionId)
+  },
+
   readActivePageBilling: async (sessionId) => {
     return window.api.cloudDock.billing.readActivePage(sessionId)
   },
@@ -970,6 +981,10 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
 
   generateAddress: async (payload) => {
     return window.api.cloudDock.address.generate(payload)
+  },
+
+  generateAddressByIp: async (payload) => {
+    return window.api.cloudDock.address.generateByIp(payload)
   },
 
   refreshSavedAddresses: async () => {

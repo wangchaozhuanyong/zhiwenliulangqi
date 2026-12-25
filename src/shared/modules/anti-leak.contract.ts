@@ -122,6 +122,17 @@ export interface ImportRawCookiesResult {
   error?: string
 }
 
+export interface ToggleTranslateExternalPageResult {
+  ok: boolean
+  mode?: 'translated' | 'original'
+  translatedCount?: number
+  restoredCount?: number
+  pageTitle?: string
+  hostname?: string
+  sessionId?: string
+  error?: string
+}
+
 export const ANTI_LEAK_CHANNELS = {
   getSessionEnv: 'clouddock:anti-leak:get-session-env',
   inspectKernel: 'clouddock:anti-leak:inspect-kernel',
@@ -139,6 +150,7 @@ export const ANTI_LEAK_CHANNELS = {
   migrateLegacyCookies: 'clouddock:anti-leak:migrate-legacy-cookies',
   syncExternalCookies: 'clouddock:anti-leak:sync-external-cookies',
   importRawCookies: 'clouddock:anti-leak:import-raw-cookies',
+  toggleTranslatePage: 'clouddock:anti-leak:toggle-translate-page',
   cookiesSynced: 'clouddock:anti-leak:cookies-synced',
   runningChanged: 'clouddock:anti-leak:running-changed'
 } as const

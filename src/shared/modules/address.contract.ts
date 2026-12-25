@@ -1,7 +1,40 @@
 // 多国地址/测试资料生成器与常用地址库共享契约（基于 MIT 开源 @faker-js/faker + 13 国城市/邮编映射）
 
-export type AddressCountryCode =
-  'US' | 'GB' | 'CA' | 'AU' | 'JP' | 'SG' | 'MY' | 'HK' | 'TW' | 'DE' | 'FR' | 'NL' | 'KR'
+export type PresetAddressCountryCode =
+  | 'US'
+  | 'GB'
+  | 'CA'
+  | 'AU'
+  | 'JP'
+  | 'SG'
+  | 'MY'
+  | 'HK'
+  | 'TW'
+  | 'DE'
+  | 'FR'
+  | 'NL'
+  | 'KR'
+
+export type AddressCountryCode = PresetAddressCountryCode | (string & {})
+
+export type AddressGenerationSource = 'real_street' | 'zip_verified' | 'geo_fallback'
+
+export interface IpGeoLocationInfo {
+  ip: string
+  countryCode: string
+  countryName: string
+  region: string
+  regionCode: string
+  city: string
+  postalCode: string
+  latitude?: number
+  longitude?: number
+  timezone?: string
+  routeMode: 'proxy' | 'direct'
+  sessionId?: string
+  provider: string
+  note?: string
+}
 
 export interface AddressCityPreset {
   id: string
@@ -70,6 +103,29 @@ export interface GenerateAddressPayload {
   taxFreeOnly?: boolean
 }
 
+export interface GenerateByIpPayload {
+  /** 目标浏览器账号 sessionId（缺省优先当前右侧运行的真内核浏览器） */
+  preferredSessionId?: string | null
+  /** 手动指定邮编（传入时跳过 IP 探针，直接按该邮编反查真实城市/州省与真实街道） */
+  manualPostalCode?: string
+  /** 手动指定邮编时的国家代码（如 US / SG / JP / GB） */
+  countryCode?: string
+  /** 复用最近一次已探测的 IP 归属信息（同邮编快速换一条真实街道，无需重复查 IP） */
+  cachedGeo?: IpGeoLocationInfo | null
+  /** 强制重新探测当前右侧浏览器真实出口 IP（如动态 IP 轮换后） */
+  forceRefreshIp?: boolean
+}
+
+export interface GenerateByIpResult {
+  ok: boolean
+  profile?: AddressProfileData
+  geo?: IpGeoLocationInfo
+  source?: AddressGenerationSource
+  sourceLabel?: string
+  note?: string
+  error?: string
+}
+
 export interface CreateSavedAddressPayload extends Partial<AddressProfileData> {
   alias?: string
   note?: string
@@ -102,6 +158,7 @@ export interface FillAddressFieldResult {
 export const ADDRESS_CHANNELS = {
   listCountries: 'clouddock:address:list-countries',
   generate: 'clouddock:address:generate',
+  generateByIp: 'clouddock:address:generate-by-ip',
   listSaved: 'clouddock:address:list-saved',
   createSaved: 'clouddock:address:create-saved',
   updateSaved: 'clouddock:address:update-saved',

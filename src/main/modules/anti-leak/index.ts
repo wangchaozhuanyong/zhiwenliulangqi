@@ -10,6 +10,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  net,
   screen,
   session,
   webContents,
@@ -43,7 +44,8 @@ import {
   type RunningBrowserWindowInfo,
   type SessionEnvProfile,
   type SplitDockState,
-  type SyncExternalCookiesResult
+  type SyncExternalCookiesResult,
+  type ToggleTranslateExternalPageResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
 import { loadSnapshot } from '../../store'
@@ -57,6 +59,8 @@ import {
   waitForCdpBrowserWsUrl
 } from '../cdp-adapter'
 import { assertMainWindowSender } from '../ipc-guard'
+import { toggleTranslateCdpBrowser } from '../context-menu/cdp-translator'
+import type { TranslateHttpFetcher } from '../context-menu/translate-api'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
 import type { ProxyPoolModule } from '../proxy-pool'
@@ -1002,6 +1006,7 @@ export interface AntiLeakModule {
   onSessionsDeleted(ids: string[]): Promise<void>
   syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult>
   importRawCookies(payload: ImportRawCookiesPayload): Promise<ImportRawCookiesResult>
+  toggleTranslatePage(preferredSessionId?: string | null): Promise<ToggleTranslateExternalPageResult>
   registerIpc(): void
 }
 
@@ -3350,6 +3355,66 @@ export function createAntiLeakModule(deps: {
     }
   }
 
+  async function toggleTranslatePage(
+    preferredSessionId?: string | null
+  ): Promise<ToggleTranslateExternalPageResult> {
+    const runningList = listRunning()
+    const preferred = preferredSessionId?.trim() || null
+    const target =
+      (preferred ? runningList.find((x) => x.sessionId === preferred) : null) ??
+      runningList[0] ??
+      null
+    if (!target) {
+      return {
+        ok: false,
+        error: '当前没有运行中的右侧真内核浏览器，请先在左侧点击账号打开网页'
+      }
+    }
+
+    const useProxyRoute = target.launchedProxyMode === 'bridged'
+    if (useProxyRoute) {
+      await deps.proxyBridge.applyForSession(target.sessionId).catch(() => undefined)
+    }
+
+    const targetSes = useProxyRoute ? session.fromPartition(partitionFor(target.sessionId)) : null
+    const fetcher: TranslateHttpFetcher = async (url, init) => {
+      const safeInit: RequestInit = {
+        ...init,
+        credentials: 'omit',
+        signal: AbortSignal.timeout(9000)
+      }
+      if (targetSes) {
+        try {
+          const resp = await targetSes.fetch(url, safeInit)
+          if (resp.ok) {
+            const ct = (resp.headers.get('content-type') || '').toLowerCase()
+            if (ct.includes('json') || ct.includes('javascript') || !ct.includes('text/html')) {
+              return resp
+            }
+          }
+        } catch {
+          // 翻译接口为无 Cookie 纯文本请求，代理偶发限流/超时时平滑降级到本机网络保证翻译可用
+        }
+      }
+      const fallbackResp = await net.fetch(url, safeInit)
+      if (!fallbackResp.ok) {
+        throw new Error(`HTTP ${fallbackResp.status}`)
+      }
+      const ct = (fallbackResp.headers.get('content-type') || '').toLowerCase()
+      if (ct.includes('text/html')) {
+        throw new Error(`翻译接口返回验证拦截页 (${fallbackResp.status})`)
+      }
+      return fallbackResp
+    }
+
+    return toggleTranslateCdpBrowser({
+      cdpPort: target.cdpPort,
+      sessionId: target.sessionId,
+      fetcher,
+      targetLang: 'zh-CN'
+    })
+  }
+
   function registerIpc(): void {
     ipcMain.handle(ANTI_LEAK_CHANNELS.getSessionEnv, (e, sessionId: string) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
@@ -3430,6 +3495,13 @@ export function createAntiLeakModule(deps: {
         return importRawCookies(payload)
       }
     )
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.toggleTranslatePage,
+      (e, preferredSessionId?: string | null) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return toggleTranslatePage(preferredSessionId)
+      }
+    )
   }
 
   return {
@@ -3459,6 +3531,7 @@ export function createAntiLeakModule(deps: {
     onSessionsDeleted,
     syncExternalCookies,
     importRawCookies,
+    toggleTranslatePage,
     registerIpc
   }
 }

@@ -43,6 +43,8 @@ import {
   type FillAddressFieldResult,
   type FillTwoFaResult,
   type GenerateAddressPayload,
+  type GenerateByIpPayload,
+  type GenerateByIpResult,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
   type LaunchExternalBrowserPayload,
@@ -69,6 +71,7 @@ import {
   type SplitDockState,
   type StorageDiagnosticsSnapshot,
   type SyncExternalCookiesResult,
+  type ToggleTranslateExternalPageResult,
   type TelegramConnectionOverride,
   type TelegramDeliveryLogEntry,
   type TelegramDiscoverChatsResult,
@@ -175,6 +178,9 @@ export interface CloudDockPreloadApi {
     migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
     syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
     importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
+    toggleTranslatePage: (
+      preferredSessionId?: string | null
+    ) => Promise<ToggleTranslateExternalPageResult>
     onCookiesSynced: (callback: (result: SyncExternalCookiesResult) => void) => () => void
     onRunningChanged: (callback: (items: RunningBrowserWindowInfo[]) => void) => () => void
     onSplitDockChanged: (callback: (state: SplitDockState) => void) => () => void
@@ -255,6 +261,7 @@ export interface CloudDockPreloadApi {
   address: {
     listCountries: () => Promise<AddressCountryOption[]>
     generate: (payload?: GenerateAddressPayload) => Promise<AddressProfileData>
+    generateByIp: (payload?: GenerateByIpPayload) => Promise<GenerateByIpResult>
     listSaved: () => Promise<SavedAddressRecord[]>
     createSaved: (payload: CreateSavedAddressPayload) => Promise<SavedAddressActionResult>
     updateSaved: (payload: UpdateSavedAddressPayload) => Promise<SavedAddressActionResult>
@@ -382,6 +389,8 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.syncExternalCookies, sessionId),
       importRawCookies: (payload) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.importRawCookies, payload),
+      toggleTranslatePage: (preferredSessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.toggleTranslatePage, preferredSessionId),
       onCookiesSynced: (callback) => {
         const listener = (_event: IpcRendererEvent, res: SyncExternalCookiesResult): void => {
           callback(res)
@@ -543,6 +552,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
     address: {
       listCountries: () => ipcRenderer.invoke(ADDRESS_CHANNELS.listCountries),
       generate: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.generate, payload),
+      generateByIp: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.generateByIp, payload),
       listSaved: () => ipcRenderer.invoke(ADDRESS_CHANNELS.listSaved),
       createSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.createSaved, payload),
       updateSaved: (payload) => ipcRenderer.invoke(ADDRESS_CHANNELS.updateSaved, payload),

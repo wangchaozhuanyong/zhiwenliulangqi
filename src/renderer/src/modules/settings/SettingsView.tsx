@@ -810,7 +810,7 @@ export default function SettingsView(): React.JSX.Element {
             <div>
               <div style={{ fontWeight: 600 }}>全局默认浏览器内核</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                所有未单独指定内核的环境将使用此引擎；也可在每个环境的「资料」中单独切换（C++ 指纹内核首次启动会自动把默认搜索引擎设为 Google 搜索，且不覆盖你的手动更改）
+                所有未单独指定内核的环境将使用此引擎；也可在每个环境的「资料」中单独切换（C++ 指纹内核首次启动会自动把默认搜索引擎设为 Google 搜索；右侧网页支持顶栏「🌐 译」零扩展按需翻译/还原原文，保持内核 100% 纯净无插件）
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>

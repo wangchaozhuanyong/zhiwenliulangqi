@@ -32,12 +32,14 @@ export default function TopHeader(): React.JSX.Element {
   const arrangeExternalWindows = useCloudDockStore((s) => s.arrangeExternalWindows)
   const closeAllExternalBrowsers = useCloudDockStore((s) => s.closeAllExternalBrowsers)
   const openUrlInExternalBrowser = useCloudDockStore((s) => s.openUrlInExternalBrowser)
+  const toggleTranslateExternalPage = useCloudDockStore((s) => s.toggleTranslateExternalPage)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
   const [isOsFullscreen, setIsOsFullscreen] = useState(false)
   const [busyWindowOp, setBusyWindowOp] = useState(false)
+  const [translatingPage, setTranslatingPage] = useState(false)
   const [quickLinksModalOpen, setQuickLinksModalOpen] = useState(false)
   const shortcutLabel = windowTrafficControls ? '⌘K' : 'Ctrl+K'
 
@@ -176,6 +178,30 @@ export default function TopHeader(): React.JSX.Element {
     }
   }
 
+  const handleToggleTranslateExternalPage = async (): Promise<void> => {
+    if (translatingPage) return
+    setTranslatingPage(true)
+    try {
+      const targetSessionId = activeId ?? runningBrowsers[0]?.sessionId ?? null
+      const res = await toggleTranslateExternalPage(targetSessionId)
+      if (!res.ok) {
+        message.warning(res.error || '翻译右侧网页失败')
+        return
+      }
+      if (res.mode === 'translated') {
+        message.success(
+          `已将右侧网页翻译为中文（共 ${res.translatedCount ?? 0} 处，再点一次恢复原文）`
+        )
+      } else if ((res.restoredCount ?? 0) > 0) {
+        message.success(`已无损还原右侧网页原文（共 ${res.restoredCount} 处）`)
+      } else {
+        message.info('当前右侧网页已是中文或暂无可翻译的外文文本')
+      }
+    } finally {
+      setTranslatingPage(false)
+    }
+  }
+
   const activeVtApiRec = activeId && !vtApiState ? (vtApiRecords[activeId] ?? null) : null
   const activeVtSaList = activeId && !vtSaState ? (vtSaRecords[activeId] ?? []) : []
   const hasSavedCredsForActive =
@@ -198,19 +224,19 @@ export default function TopHeader(): React.JSX.Element {
             <span className="cd-brand-logo" style={{ width: 20, height: 20 }} aria-hidden="true">
               <img src={brandLogoUrl} alt="" draggable={false} />
             </span>
-            <span className="cd-brand-name" style={{ fontSize: 12, maxWidth: 90 }}>
-              分屏联动
+            <span className="cd-brand-name cd-split-brand-label" style={{ fontSize: 12, maxWidth: 64 }}>
+              分屏
             </span>
           </div>
 
-          <div className="cd-header-right" style={{ gap: 4 }}>
+          <div className="cd-header-right" style={{ gap: 3 }}>
             {hasSavedCredsForActive && (
               <button
                 type="button"
                 className="cd-pill-btn"
                 style={{
                   height: 24,
-                  padding: '0 6px',
+                  padding: '0 5px',
                   fontSize: 11,
                   ...(vtCredBarOpen
                     ? {
@@ -227,22 +253,34 @@ export default function TopHeader(): React.JSX.Element {
               </button>
             )}
             {runningBrowsers.length > 0 && (
-              <button
-                type="button"
-                className="cd-pill-btn"
-                style={{ height: 24, padding: '0 7px', fontSize: 11 }}
-                onClick={() => void handleSnapRight()}
-                title="将当前右侧真内核浏览器重新贴齐右侧区域"
-              >
-                📐 对齐
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="cd-pill-btn"
+                  style={{ height: 24, padding: '0 5px', fontSize: 11 }}
+                  onClick={() => void handleSnapRight()}
+                  title="将当前右侧真内核浏览器重新贴齐右侧区域"
+                >
+                  📐
+                </button>
+                <button
+                  type="button"
+                  className="cd-pill-btn"
+                  disabled={translatingPage}
+                  style={{ height: 24, padding: '0 6px', fontSize: 11 }}
+                  onClick={() => void handleToggleTranslateExternalPage()}
+                  title="方案 A1 零扩展纯净翻译：点击将右侧当前网页整页翻成中文，再点一次恢复原文（零插件、零常驻注入）"
+                >
+                  {translatingPage ? '译…' : '🌐译'}
+                </button>
+              </>
             )}
             <button
               type="button"
               className="cd-pill-btn"
               style={{
                 height: 24,
-                padding: '0 7px',
+                padding: '0 6px',
                 fontSize: 11,
                 ...(twoFaDrawerOpen
                   ? {
@@ -262,7 +300,7 @@ export default function TopHeader(): React.JSX.Element {
               className="cd-pill-btn"
               style={{
                 height: 24,
-                padding: '0 7px',
+                padding: '0 6px',
                 fontSize: 11,
                 ...(addressDrawerOpen
                   ? {
@@ -273,7 +311,7 @@ export default function TopHeader(): React.JSX.Element {
                   : {})
               }}
               onClick={toggleAddressDrawer}
-              title="展开/收起多国地址生成器（可一键填入右侧真内核浏览器）"
+              title="展开/收起多国地址生成器（支持按右侧 IP 邮编生成真实地址并一键填入）"
             >
               地址
             </button>
@@ -283,7 +321,7 @@ export default function TopHeader(): React.JSX.Element {
               disabled={busyWindowOp}
               style={{
                 height: 24,
-                padding: '0 8px',
+                padding: '0 6px',
                 fontSize: 11,
                 borderColor: 'var(--cd-brand)',
                 color: 'var(--cd-brand)',
@@ -293,7 +331,7 @@ export default function TopHeader(): React.JSX.Element {
               onClick={() => void handleToggleSplitDock()}
               title="退出分屏联动并恢复宽屏总览工作台（已打开的真内核浏览器不会关闭）"
             >
-              ⤢ 宽屏
+              ⤢宽屏
             </button>
           </div>
         </header>
@@ -395,6 +433,15 @@ export default function TopHeader(): React.JSX.Element {
 
         {runningBrowsers.length > 0 && (
           <>
+            <button
+              type="button"
+              className="cd-pill-btn"
+              disabled={translatingPage}
+              onClick={() => void handleToggleTranslateExternalPage()}
+              title="方案 A1 零扩展纯净翻译：点击将右侧真内核当前网页整页翻成中文，再点一次恢复原文（零插件、零常驻注入）"
+            >
+              <span>{translatingPage ? '🌐 翻译中…' : '🌐 翻译网页'}</span>
+            </button>
             <button
               type="button"
               className="cd-pill-btn"

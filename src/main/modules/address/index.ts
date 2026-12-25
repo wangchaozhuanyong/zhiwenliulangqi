@@ -2,7 +2,7 @@
 // 基于 MIT 开源 @faker-js/faker + 13 国真实城市/州省/邮编/区号映射；
 // 测试卡区块仅提供公开文档标准的沙盒测试卡号（仅用于前端/沙盒表单校验，非真实银行卡）。
 
-import { clipboard, ipcMain, type BrowserWindow, type WebContents } from 'electron'
+import { clipboard, ipcMain, net, session, type BrowserWindow, type WebContents } from 'electron'
 import { randomBytes, randomInt } from 'node:crypto'
 import {
   fakerDE,
@@ -20,6 +20,7 @@ import {
 } from '@faker-js/faker'
 import {
   ADDRESS_CHANNELS,
+  getCountryInfo,
   type AddressCityPreset,
   type AddressCountryCode,
   type AddressCountryOption,
@@ -27,14 +28,28 @@ import {
   type CreateSavedAddressPayload,
   type FillAddressFieldResult,
   type GenerateAddressPayload,
+  type GenerateByIpPayload,
+  type GenerateByIpResult,
+  type IpGeoLocationInfo,
   type RunningBrowserWindowInfo,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type UpdateSavedAddressPayload
 } from '../../../shared/modules'
+import { partitionFor } from '../../browser/registry'
 import { fillIntoCdpBrowser, fillIntoWebContents } from '../fill-helper'
 import { assertMainWindowSender } from '../ipc-guard'
+import type { ProxyBridgeService } from '../proxy-bridge'
+import type { ProxyPoolModule } from '../proxy-pool'
 import type { CloudDockStorage } from '../storage'
+import {
+  COUNTRY_DIAL_CODES,
+  lookupRealAddressForPostal,
+  normalizeCaProvince,
+  normalizeUsState,
+  probeExitIpGeo,
+  type GeoHttpFetcher
+} from './geo-address'
 
 interface InternalCityPreset extends AddressCityPreset {
   streets: string[]
@@ -696,7 +711,40 @@ function buildPhone(country: InternalCountryConfig, city: InternalCityPreset): s
       return `+31 ${area} ${randomDigits(3)} ${randomDigits(4)}`
     case 'KR':
       return `+82 ${area}-${randomDigits(4)}-${randomDigits(4)}`
+    default:
+      return `${country.dialCode} ${area} ${randomDigits(3)}-${randomDigits(4)}`
   }
+}
+
+function buildPhoneForGeo(countryCode: string, state: string, stateCode: string): string {
+  const cc = countryCode.trim().toUpperCase()
+  if (cc === 'US') {
+    const norm = normalizeUsState(state, stateCode)
+    const area = pickOne(norm.areaCodes)
+    return `+1 (${area}) ${randomInt(200, 999)}-${randomDigits(4)}`
+  }
+  if (cc === 'CA') {
+    const norm = normalizeCaProvince(state, stateCode)
+    const area = pickOne(norm.areaCodes)
+    return `+1 (${area}) ${randomInt(200, 999)}-${randomDigits(4)}`
+  }
+  const preset = COUNTRY_CONFIGS.find((c) => c.code === cc)
+  if (preset) {
+    return buildPhone(preset, pickOne(preset.cities))
+  }
+  const dial = COUNTRY_DIAL_CODES[cc] || '+1'
+  return `${dial} ${randomInt(20, 99)} ${randomDigits(4)} ${randomDigits(4)}`
+}
+
+function pickFakerForCountry(countryCode: string): Faker {
+  const cc = countryCode.trim().toUpperCase()
+  const preset = COUNTRY_CONFIGS.find((c) => c.code === cc)
+  if (preset) return preset.faker
+  if (cc === 'AT' || cc === 'CH') return fakerDE
+  if (cc === 'BE') return fakerFR
+  if (cc === 'NZ') return fakerEN_AU
+  if (cc === 'IE') return fakerEN_GB
+  return fakerEN_US
 }
 
 function buildStreet(country: InternalCountryConfig, city: InternalCityPreset): string {
@@ -774,6 +822,7 @@ function sortSaved(list: SavedAddressRecord[]): SavedAddressRecord[] {
 export interface AddressModule {
   listCountries(): AddressCountryOption[]
   generate(payload?: GenerateAddressPayload): AddressProfileData
+  generateByIp(payload?: GenerateByIpPayload): Promise<GenerateByIpResult>
   listSaved(): SavedAddressRecord[]
   onSessionsDeleted(ids: string[]): Promise<void>
   registerIpc(): void
@@ -783,6 +832,8 @@ export function createAddressModule(deps: {
   storage: CloudDockStorage
   getMainWindow: () => BrowserWindow | null
   getActiveWebContents: () => WebContents | null
+  proxyPool?: ProxyPoolModule
+  proxyBridge?: ProxyBridgeService
   getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
   listRunningBrowsers?: () => RunningBrowserWindowInfo[]
   focusRunningBrowser?: (sessionId: string) => Promise<boolean>
@@ -850,6 +901,246 @@ export function createAddressModule(deps: {
     }
   }
 
+  function buildProfileFromResolvedLocation(loc: {
+    countryCode: string
+    countryName: string
+    street: string
+    city: string
+    state: string
+    stateCode: string
+    postalCode: string
+  }): AddressProfileData {
+    const cc = loc.countryCode.trim().toUpperCase() || 'US'
+    const fk = pickFakerForCountry(cc)
+    const sex = randomInt(0, 2) === 0 ? 'male' : 'female'
+    const firstName = fk.person.firstName(sex)
+    const lastName = fk.person.lastName(sex)
+    const fullName =
+      cc === 'JP' || cc === 'KR' || cc === 'TW'
+        ? `${lastName} ${firstName}`
+        : `${firstName} ${lastName}`
+    const title = sex === 'male' ? 'Mr.' : pickOne(['Ms.', 'Mrs.'])
+    const latinBase = `${fakerEN_US.person.firstName(sex)}.${fakerEN_US.person.lastName(sex)}`
+      .toLowerCase()
+      .replace(/[^a-z0-9.]/g, '')
+    const suffix = randomInt(10, 999)
+    const username = `${latinBase.replace(/\./g, '')}${suffix}`.slice(0, 22)
+    const email = `${latinBase}${suffix}@example.com`
+
+    const card = pickOne(SANDBOX_TEST_CARDS)
+    const expMonth = String(randomInt(1, 13)).padStart(2, '0')
+    const expYear = String((new Date().getFullYear() + randomInt(2, 6)) % 100).padStart(2, '0')
+
+    return {
+      countryCode: cc as AddressCountryCode,
+      countryName: loc.countryName,
+      fullName,
+      firstName,
+      lastName,
+      gender: sex === 'male' ? 'Male' : 'Female',
+      title,
+      birthday: generateBirthday(),
+      street: loc.street,
+      city: loc.city,
+      state: loc.state,
+      stateCode: loc.stateCode,
+      postalCode: loc.postalCode,
+      phone: buildPhoneForGeo(cc, loc.state, loc.stateCode),
+      email,
+      username,
+      password: generateStrongPassword(),
+      occupation: fk.person.jobTitle(),
+      company: fk.company.name(),
+      testCardBrand: card.brand,
+      testCardNumber: card.number,
+      testCardExpiry: `${expMonth}/${expYear}`,
+      testCardCvv: randomDigits(card.cvvLen)
+    }
+  }
+
+  async function generateByIp(payload?: GenerateByIpPayload): Promise<GenerateByIpResult> {
+    const manualPostal = (payload?.manualPostalCode ?? '').trim()
+    const allRunning = deps.listRunningBrowsers?.() ?? []
+    const preferredSid = payload?.preferredSessionId?.trim() || null
+    const running =
+      (preferredSid ? allRunning.find((x) => x.sessionId === preferredSid) : null) ??
+      (preferredSid ? deps.getTargetRunningBrowser?.(preferredSid) : null) ??
+      allRunning[0] ??
+      deps.getTargetRunningBrowser?.() ??
+      null
+    const targetSessionId = running?.sessionId ?? preferredSid ?? null
+
+    const directFetcher: GeoHttpFetcher = (url, init) =>
+      net.fetch(url, { ...(init ?? {}), credentials: 'omit' })
+
+    // 判断目标右侧浏览器的实际网络路由，用于需要走代理的场景
+    const prepareRouteForSession = async (): Promise<
+      | { ok: false; error: string }
+      | { ok: true; routeMode: 'proxy' | 'direct'; proxyFetcher: GeoHttpFetcher | null }
+    > => {
+      if (running && running.launchedProxyMode === 'direct') {
+        return { ok: true, routeMode: 'direct', proxyFetcher: null }
+      }
+      if (!targetSessionId || !deps.proxyPool || !deps.proxyBridge) {
+        return { ok: true, routeMode: 'direct', proxyFetcher: null }
+      }
+      const { proxy, killSwitchEnabled } = deps.proxyPool.resolveSessionUpstream(targetSessionId)
+      if (proxy && proxy.enabled) {
+        if (proxy.status === 'offline' && killSwitchEnabled) {
+          return {
+            ok: false,
+            error:
+              '当前账号绑定的代理已离线（硬熔断保护），请先在代理池测活或切换可用代理后再按 IP 生成地址'
+          }
+        }
+        await deps.proxyBridge.applyForSession(targetSessionId)
+        const targetSes = session.fromPartition(partitionFor(targetSessionId))
+        return {
+          ok: true,
+          routeMode: 'proxy',
+          proxyFetcher: (url, init) =>
+            targetSes.fetch(url, { ...(init ?? {}), credentials: 'omit' })
+        }
+      }
+      if (killSwitchEnabled) {
+        return {
+          ok: false,
+          error:
+            '当前账号未绑定代理且已开启硬熔断保护，请先绑定代理或设为「本地直连·免熔断」后再按 IP 生成地址'
+        }
+      }
+      return { ok: true, routeMode: 'direct', proxyFetcher: null }
+    }
+
+    // 公共地图/邮编接口优先走本机网络（不消耗住宅代理流量、避免住宅 IP 被 OSM 限流），失败时再回退账号代理通道
+    const makeMapFetcher =
+      (fallbackProxyFetcher: GeoHttpFetcher | null): GeoHttpFetcher =>
+      async (url, init) => {
+        try {
+          const res = await directFetcher(url, init)
+          if (res.ok) return res
+          if (!fallbackProxyFetcher) return res
+        } catch (err) {
+          if (!fallbackProxyFetcher) throw err
+        }
+        return fallbackProxyFetcher(url, init)
+      }
+
+    try {
+      // 模式 B：手动指定邮编生成真实地址（无需重复探测出口 IP）
+      if (manualPostal) {
+        const cc = (payload?.countryCode || payload?.cachedGeo?.countryCode || 'US')
+          .trim()
+          .toUpperCase()
+        const presetCountry = COUNTRY_CONFIGS.find((c) => c.code === cc)
+        const mapFetcher = makeMapFetcher(null)
+        const resolved = await lookupRealAddressForPostal({
+          mapFetcher,
+          countryCode: cc,
+          postalCode: manualPostal,
+          fallbackStreet: () =>
+            presetCountry
+              ? buildStreet(presetCountry, pickOne(presetCountry.cities))
+              : pickFakerForCountry(cc).location.streetAddress()
+        })
+        const profile = buildProfileFromResolvedLocation(resolved)
+        const syntheticGeo: IpGeoLocationInfo | undefined = payload?.cachedGeo
+          ? {
+              ...payload.cachedGeo,
+              countryCode: resolved.countryCode,
+              countryName: resolved.countryName,
+              city: resolved.city,
+              region: resolved.state,
+              regionCode: resolved.stateCode,
+              postalCode: resolved.postalCode
+            }
+          : undefined
+        return {
+          ok: true,
+          profile,
+          geo: syntheticGeo,
+          source: resolved.source,
+          sourceLabel: resolved.sourceLabel,
+          note: resolved.note
+        }
+      }
+
+      // 模式 A：按当前右侧浏览器的真实出口 IP 查邮编 → 生成该邮编下真实街道地址
+      let geo: IpGeoLocationInfo | null = null
+      let activeProxyFetcher: GeoHttpFetcher | null = null
+      const cached = payload?.cachedGeo ?? null
+      const canReuseCache =
+        Boolean(cached && cached.ip && cached.countryCode) &&
+        !payload?.forceRefreshIp &&
+        (!targetSessionId || !cached?.sessionId || cached.sessionId === targetSessionId)
+
+      if (canReuseCache && cached) {
+        geo = { ...cached }
+      } else {
+        const route = await prepareRouteForSession()
+        if (!route.ok) {
+          return { ok: false, error: route.error }
+        }
+        activeProxyFetcher = route.proxyFetcher
+        const ipFetcher =
+          route.routeMode === 'proxy' && route.proxyFetcher ? route.proxyFetcher : directFetcher
+        const mapFetcher = makeMapFetcher(activeProxyFetcher)
+        geo = await probeExitIpGeo({
+          ipFetcher,
+          mapFetcher,
+          routeMode: route.routeMode,
+          sessionId: targetSessionId ?? undefined
+        })
+      }
+
+      const cc = geo.countryCode.trim().toUpperCase() || 'US'
+      const presetCountry = COUNTRY_CONFIGS.find((c) => c.code === cc)
+      const mapFetcher = makeMapFetcher(activeProxyFetcher)
+      const resolved = await lookupRealAddressForPostal({
+        mapFetcher,
+        countryCode: cc,
+        postalCode: geo.postalCode,
+        city: geo.city,
+        state: geo.region,
+        stateCode: geo.regionCode,
+        latitude: geo.latitude,
+        longitude: geo.longitude,
+        fallbackStreet: () =>
+          presetCountry
+            ? buildStreet(presetCountry, pickOne(presetCountry.cities))
+            : pickFakerForCountry(cc).location.streetAddress()
+      })
+
+      // 回写经地图核验后更完整的邮编/城市/坐标到 geo
+      const mergedGeo: IpGeoLocationInfo = {
+        ...geo,
+        countryCode: resolved.countryCode,
+        countryName: resolved.countryName,
+        city: resolved.city || geo.city,
+        region: resolved.state || geo.region,
+        regionCode: resolved.stateCode || geo.regionCode,
+        postalCode: resolved.postalCode || geo.postalCode,
+        latitude: resolved.latitude ?? geo.latitude,
+        longitude: resolved.longitude ?? geo.longitude,
+        note: resolved.note || geo.note
+      }
+      const profile = buildProfileFromResolvedLocation(resolved)
+      return {
+        ok: true,
+        profile,
+        geo: mergedGeo,
+        source: resolved.source,
+        sourceLabel: resolved.sourceLabel,
+        note: mergedGeo.note
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
   function listSaved(): SavedAddressRecord[] {
     return sortSaved(deps.storage.getCached().savedAddresses ?? [])
   }
@@ -864,8 +1155,11 @@ export function createAddressModule(deps: {
   async function createSaved(
     payload: CreateSavedAddressPayload
   ): Promise<SavedAddressActionResult> {
-    const countryCode = (payload?.countryCode ?? 'US') as AddressCountryCode
-    const country = COUNTRY_CONFIGS.find((c) => c.code === countryCode) ?? COUNTRY_CONFIGS[0]
+    const rawCode = String(payload?.countryCode ?? 'US').trim().toUpperCase() || 'US'
+    const country = COUNTRY_CONFIGS.find((c) => c.code === rawCode)
+    const fallbackInfo = getCountryInfo(rawCode)
+    const countryZh = country?.nameZh ?? fallbackInfo?.zh ?? rawCode
+    const countryEn = country?.nameEn ?? fallbackInfo?.en ?? rawCode
     const street = (payload?.street ?? '').trim()
     const city = (payload?.city ?? '').trim()
     const fullName = (payload?.fullName ?? '').trim()
@@ -874,7 +1168,7 @@ export function createAddressModule(deps: {
     }
 
     const now = Date.now()
-    const defaultAlias = [country.nameZh, city || payload?.state || '', fullName]
+    const defaultAlias = [countryZh, city || payload?.state || '', fullName]
       .filter(Boolean)
       .join(' · ')
       .slice(0, 48)
@@ -888,8 +1182,10 @@ export function createAddressModule(deps: {
         typeof payload?.sessionId === 'string' && payload.sessionId.trim()
           ? payload.sessionId.trim()
           : null,
-      countryCode: country.code,
-      countryName: (payload?.countryName ?? '').trim() || `${country.nameEn} (${country.nameZh})`,
+      countryCode: (country?.code ?? rawCode) as AddressCountryCode,
+      countryName:
+        (payload?.countryName ?? '').trim() ||
+        (countryEn !== countryZh ? `${countryEn} (${countryZh})` : countryEn),
       fullName: fullName.slice(0, 80),
       firstName: (payload?.firstName ?? '').trim().slice(0, 40),
       lastName: (payload?.lastName ?? '').trim().slice(0, 40),
@@ -966,10 +1262,15 @@ export function createAddressModule(deps: {
         }
       }
       if (payload.countryCode) {
-        const foundCountry = COUNTRY_CONFIGS.find((c) => c.code === payload.countryCode)
+        const upCode = String(payload.countryCode).trim().toUpperCase()
+        const foundCountry = COUNTRY_CONFIGS.find((c) => c.code === upCode)
         if (foundCountry) {
           target.countryCode = foundCountry.code
           target.countryName = `${foundCountry.nameEn} (${foundCountry.nameZh})`
+        } else if (upCode) {
+          const info = getCountryInfo(upCode)
+          target.countryCode = upCode as AddressCountryCode
+          target.countryName = info && info.en !== info.zh ? `${info.en} (${info.zh})` : upCode
         }
       }
       if (payload.gender === 'Male' || payload.gender === 'Female') {
@@ -1084,6 +1385,10 @@ export function createAddressModule(deps: {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return generate(payload)
     })
+    ipcMain.handle(ADDRESS_CHANNELS.generateByIp, (e, payload?: GenerateByIpPayload) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return generateByIp(payload)
+    })
     ipcMain.handle(ADDRESS_CHANNELS.listSaved, async (e) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       await deps.storage.load()
@@ -1113,6 +1418,7 @@ export function createAddressModule(deps: {
   return {
     listCountries,
     generate,
+    generateByIp,
     listSaved,
     onSessionsDeleted,
     registerIpc

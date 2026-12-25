@@ -204,6 +204,8 @@ export async function registerCloudDockModules(deps: {
     storage,
     getMainWindow: deps.getMainWindow,
     getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
+    proxyPool,
+    proxyBridge,
     getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
     listRunningBrowsers: () => antiLeak.listRunning(),
     focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)

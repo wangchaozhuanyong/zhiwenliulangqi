@@ -4,11 +4,14 @@
 // - 支持随机生成（含美国免税州筛选）、常用地址收藏/新增/编辑/置顶/一键复制与填入当前网页
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Input, Select } from 'antd'
-import type {
-  AddressCountryCode,
-  AddressCountryOption,
-  AddressProfileData,
-  SavedAddressRecord
+import {
+  getCountryInfo,
+  type AddressCountryCode,
+  type AddressCountryOption,
+  type AddressGenerationSource,
+  type AddressProfileData,
+  type IpGeoLocationInfo,
+  type SavedAddressRecord
 } from '../../../../shared/modules'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
@@ -115,6 +118,7 @@ export default function AddressDrawer(): React.JSX.Element {
   const setAddressDrawerOpen = useCloudDockStore((s) => s.setAddressDrawerOpen)
   const listAddressCountries = useCloudDockStore((s) => s.listAddressCountries)
   const generateAddress = useCloudDockStore((s) => s.generateAddress)
+  const generateAddressByIp = useCloudDockStore((s) => s.generateAddressByIp)
   const refreshSavedAddresses = useCloudDockStore((s) => s.refreshSavedAddresses)
   const createSavedAddress = useCloudDockStore((s) => s.createSavedAddress)
   const updateSavedAddress = useCloudDockStore((s) => s.updateSavedAddress)
@@ -135,6 +139,11 @@ export default function AddressDrawer(): React.JSX.Element {
   const [showTestCard, setShowTestCard] = useState<boolean>(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [savingFav, setSavingFav] = useState<boolean>(false)
+  const [ipLoading, setIpLoading] = useState<boolean>(false)
+  const [ipGeo, setIpGeo] = useState<IpGeoLocationInfo | null>(null)
+  const [addrSourceType, setAddrSourceType] = useState<AddressGenerationSource | null>(null)
+  const [addrSourceLabel, setAddrSourceLabel] = useState<string | null>(null)
+  const [manualPostalInput, setManualPostalInput] = useState<string>('')
 
   // 常用地址列表筛选与展开态
   const [search, setSearch] = useState('')
@@ -170,6 +179,14 @@ export default function AddressDrawer(): React.JSX.Element {
   const primaryRunningName = primaryRunningBrowser
     ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
     : ''
+  const targetGeoSessionId = primaryRunningBrowser?.sessionId ?? activeSessionId ?? null
+  const [prevGeoSessionId, setPrevGeoSessionId] = useState<string | null>(targetGeoSessionId)
+  if (prevGeoSessionId !== targetGeoSessionId) {
+    setPrevGeoSessionId(targetGeoSessionId)
+    setIpGeo(null)
+    setAddrSourceLabel(null)
+    setAddrSourceType(null)
+  }
 
   const runGenerate = useCallback(
     async (opts?: {
@@ -183,9 +200,76 @@ export default function AddressDrawer(): React.JSX.Element {
         taxFreeOnly: opts?.taxFreeOnly ?? taxFreeOnly
       })
       setProfile(next)
+      setAddrSourceLabel(null)
+      setAddrSourceType(null)
     },
     [generateAddress, selectedCountry, selectedCityId, taxFreeOnly]
   )
+
+  const handleGenerateByIp = useCallback(
+    async (forceRefreshIp = false): Promise<void> => {
+      if (ipLoading) return
+      setIpLoading(true)
+      try {
+        const res = await generateAddressByIp({
+          preferredSessionId: targetGeoSessionId,
+          cachedGeo: forceRefreshIp ? null : ipGeo,
+          forceRefreshIp
+        })
+        if (!res.ok || !res.profile) {
+          message.warning(res.error || '按当前 IP 生成地址失败')
+          return
+        }
+        setProfile(res.profile)
+        if (res.geo) setIpGeo(res.geo)
+        setAddrSourceType(res.source ?? null)
+        setAddrSourceLabel(res.sourceLabel ?? null)
+        if (countries.some((c) => c.code === res.profile!.countryCode)) {
+          setSelectedCountry(res.profile.countryCode)
+          setSelectedCityId('')
+          if (res.profile.countryCode !== 'US') setTaxFreeOnly(false)
+        }
+        const geoPart = res.geo
+          ? `${res.geo.countryCode} · 邮编 ${res.geo.postalCode || res.profile.postalCode || '无'}`
+          : res.profile.postalCode
+        message.success(
+          `已按右侧出口 IP 生成地址（${geoPart} · ${res.sourceLabel || '已匹配'}）`
+        )
+      } finally {
+        setIpLoading(false)
+      }
+    },
+    [ipLoading, generateAddressByIp, targetGeoSessionId, ipGeo, countries, message]
+  )
+
+  const handleGenerateByManualPostal = useCallback(async (): Promise<void> => {
+    const postal = manualPostalInput.trim()
+    if (!postal) {
+      message.warning('请输入要定位的邮编（如 90017、10001、018956、SW1A 1AA）')
+      return
+    }
+    if (ipLoading) return
+    setIpLoading(true)
+    try {
+      const res = await generateAddressByIp({
+        preferredSessionId: targetGeoSessionId,
+        manualPostalCode: postal,
+        countryCode: selectedCountry
+      })
+      if (!res.ok || !res.profile) {
+        message.warning(res.error || '按指定邮编生成地址失败')
+        return
+      }
+      setProfile(res.profile)
+      setAddrSourceType(res.source ?? null)
+      setAddrSourceLabel(res.sourceLabel ?? null)
+      message.success(
+        `已按邮编 ${res.profile.postalCode || postal} 生成${res.profile.city ? ` ${res.profile.city} ` : ''}地址（${res.sourceLabel || '已匹配'}）`
+      )
+    } finally {
+      setIpLoading(false)
+    }
+  }, [manualPostalInput, ipLoading, generateAddressByIp, targetGeoSessionId, selectedCountry, message])
 
   useEffect(() => {
     let cancelled = false
@@ -288,7 +372,7 @@ export default function AddressDrawer(): React.JSX.Element {
     setSavingFav(true)
     try {
       const countryObj = countries.find((c) => c.code === profile.countryCode)
-      const alias = `${countryObj?.nameZh || profile.countryCode} · ${profile.city} · ${profile.fullName}`
+      const alias = `${countryObj?.nameZh || getCountryInfo(profile.countryCode)?.zh || profile.countryCode} · ${profile.city} · ${profile.fullName}`
       const res = await createSavedAddress({
         ...profile,
         alias: alias.slice(0, 48),
@@ -577,8 +661,85 @@ export default function AddressDrawer(): React.JSX.Element {
 
       {tab === 'generate' ? (
         <>
-          {/* 国家快捷胶囊 + 下拉选择 + 城市/免税州筛选 */}
+          {/* 国家快捷胶囊 + IP 邮编精准定位 + 下拉选择 + 城市/免税州筛选 */}
           <div className="cd-addr-controls">
+            <div className="cd-addr-ip-box">
+              <div className="cd-addr-ip-head">
+                <button
+                  type="button"
+                  className="cd-btn cd-btn-primary"
+                  style={{ height: 28, flex: 1, justifyContent: 'center', fontSize: 12 }}
+                  disabled={ipLoading}
+                  onClick={() => void handleGenerateByIp(false)}
+                  title={
+                    ipGeo
+                      ? `保持当前 IP 邮编 ${ipGeo.postalCode || ''}，随机换一条该邮编下的真实街道`
+                      : '探测右侧当前浏览器的真实出口 IP 与邮编，并生成同邮编真实街道地址'
+                  }
+                >
+                  {ipLoading
+                    ? '⏳ 定位 IP 与真实街道中…'
+                    : ipGeo
+                      ? `🎯 同邮编换条真实街道 (${ipGeo.postalCode || ipGeo.countryCode})`
+                      : '🎯 按当前 IP 生成真实地址'}
+                </button>
+                {ipGeo && (
+                  <button
+                    type="button"
+                    className="cd-btn"
+                    style={{ height: 28, padding: '0 8px', fontSize: 11.5, flexShrink: 0 }}
+                    disabled={ipLoading}
+                    onClick={() => void handleGenerateByIp(true)}
+                    title="重新探测右侧浏览器当前真实出口 IP（切换或轮换动态 IP 后点此刷新）"
+                  >
+                    🔄 重查IP
+                  </button>
+                )}
+              </div>
+
+              {ipGeo && (
+                <div className="cd-addr-ip-meta">
+                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {getCountryInfo(ipGeo.countryCode)?.flag || '🌐'}{' '}
+                    <span className="cd-mono">{ipGeo.ip}</span>
+                    {ipGeo.postalCode ? ` · 邮编 ${ipGeo.postalCode}` : ''}
+                    {ipGeo.city
+                      ? ` · ${ipGeo.city}${ipGeo.regionCode ? `, ${ipGeo.regionCode}` : ''}`
+                      : ''}
+                  </span>
+                  <span
+                    className={`cd-badge ${
+                      ipGeo.routeMode === 'proxy' ? 'cd-badge-blue' : 'cd-badge-amber'
+                    }`}
+                    style={{ flexShrink: 0, fontSize: 10 }}
+                  >
+                    {ipGeo.routeMode === 'proxy' ? '代理出口' : '本地直连'}
+                  </span>
+                </div>
+              )}
+
+              <div className="cd-addr-postal-row">
+                <Input
+                  size="small"
+                  value={manualPostalInput}
+                  onChange={(e) => setManualPostalInput(e.target.value)}
+                  onPressEnter={() => void handleGenerateByManualPostal()}
+                  placeholder={`输入 ${selectedCountry} 邮编定位（如 ${selectedCountry === 'SG' ? '018956' : selectedCountry === 'GB' ? 'SW1A 1AA' : selectedCountry === 'JP' ? '100-0001' : '90017'}）`}
+                  allowClear
+                  style={{ flex: 1, fontSize: 11.5 }}
+                />
+                <button
+                  type="button"
+                  className="cd-btn"
+                  style={{ height: 24, padding: '0 8px', fontSize: 11, flexShrink: 0 }}
+                  disabled={ipLoading}
+                  onClick={() => void handleGenerateByManualPostal()}
+                >
+                  📮 按邮编
+                </button>
+              </div>
+            </div>
+
             <div className="cd-addr-country-pills">
               {QUICK_COUNTRY_CODES.map((code) => {
                 const c = countries.find((x) => x.code === code)
@@ -665,7 +826,22 @@ export default function AddressDrawer(): React.JSX.Element {
                 <div className="cd-addr-section">
                   <div className="cd-addr-section-head">
                     <span>地址与联络</span>
-                    <span className="cd-badge cd-badge-blue">{profile.countryCode}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      {addrSourceLabel && (
+                        <span
+                          className={`cd-badge ${
+                            addrSourceType === 'real_street'
+                              ? 'cd-badge-green'
+                              : addrSourceType === 'zip_verified'
+                                ? 'cd-badge-blue'
+                                : 'cd-badge-amber'
+                          }`}
+                        >
+                          {addrSourceLabel}
+                        </span>
+                      )}
+                      <span className="cd-badge cd-badge-blue">{profile.countryCode}</span>
+                    </div>
                   </div>
                   <FieldRow
                     fieldKey="gen-street"
