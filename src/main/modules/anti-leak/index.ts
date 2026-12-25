@@ -48,10 +48,13 @@ import {
 import { partitionFor } from '../../browser/registry'
 import { loadSnapshot } from '../../store'
 import {
+  closeCdpTab,
+  connectCdpPage,
   createCdpTab,
   listCdpPageTargets,
   restoreAndFocusCdpWindow,
-  setCdpWindowBounds
+  setCdpWindowBounds,
+  waitForCdpBrowserWsUrl
 } from '../cdp-adapter'
 import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
@@ -72,6 +75,175 @@ const PBKDF2_ITERATIONS = 1003
 const AES_KEY_LEN = 16
 const V10_IV = Buffer.alloc(16, 0x20)
 const WEBKIT_EPOCH_OFFSET_SEC = 11_644_473_600
+
+const DEFAULT_GOOGLE_SEARCH_MARKER = '.clouddock-default-search-google-v1'
+const defaultSearchSetupInFlight = new Set<string>()
+
+/**
+ * C++ 指纹内核（基于 ungoogled-chromium）出厂默认把搜索引擎设成 "No Search"（http://{searchTerms}）且不含 Google。
+ * 首次启动某 Profile 时，通过一个静默后台 chrome://settings/searchEngines 标签调用 Chromium 原生
+ * SearchEnginesBrowserProxyImpl 添加 Google 并设为默认（生成官方 HMAC 与 url_hash，重启永久生效）；
+ * 若用户已手动改成其他引擎（非 No Search）则直接跳过不覆盖，完成后写入标记文件，后续启动 0ms 零开销。
+ */
+async function ensureDefaultGoogleSearchForFpProfile(
+  cdpPort: number,
+  profileDir: string
+): Promise<boolean> {
+  const markerPath = join(profileDir, DEFAULT_GOOGLE_SEARCH_MARKER)
+  if (existsSync(markerPath) || defaultSearchSetupInFlight.has(profileDir)) {
+    return false
+  }
+  defaultSearchSetupInFlight.add(profileDir)
+  let tempTabId: string | null = null
+  try {
+    const wsUrl = await waitForCdpBrowserWsUrl(cdpPort, 8000)
+    if (!wsUrl) return false
+
+    // 确保主窗口至少已有 1 个普通标签页就绪后再开临时后台设置页，绝不成为唯一标签
+    let readyPages = 0
+    for (let i = 0; i < 20; i += 1) {
+      const pages = await listCdpPageTargets(cdpPort, 1500)
+      if (pages.length > 0) {
+        readyPages = pages.length
+        break
+      }
+      await new Promise((r) => setTimeout(r, 200))
+    }
+    if (readyPages === 0) return false
+
+    tempTabId = await createCdpTab(cdpPort, 'chrome://settings/searchEngines', {
+      background: true
+    })
+    if (!tempTabId) return false
+
+    const page = await connectCdpPage(cdpPort, tempTabId, 5000)
+    if (!page) return false
+
+    try {
+      // 等待 chrome://settings/settings.js 模块可导入（最长 4.5s）
+      let outcome: { ok?: boolean; skipped?: boolean; alreadyGoogle?: boolean } | null = null
+      const deadline = Date.now() + 4500
+      while (Date.now() < deadline) {
+        const res = await page
+          .executeJavaScript<{
+            ready?: boolean
+            ok?: boolean
+            skipped?: boolean
+            alreadyGoogle?: boolean
+          }>(
+            `(async () => {
+              let mod;
+              try {
+                mod = await import('chrome://settings/settings.js');
+              } catch {
+                return { ready: false };
+              }
+              const ProxyImpl = mod && mod.SearchEnginesBrowserProxyImpl;
+              if (!ProxyImpl || typeof ProxyImpl.getInstance !== 'function') {
+                return { ready: false };
+              }
+              const proxy = ProxyImpl.getInstance();
+              const before = await proxy.getSearchEnginesList();
+              if (!before || !Array.isArray(before.defaults)) {
+                return { ready: false };
+              }
+              const curDefault = before.defaults.find((d) => d && d.default);
+              const isNoSearch =
+                !curDefault ||
+                curDefault.keyword === 'nosearch' ||
+                curDefault.name === 'No Search' ||
+                curDefault.url === 'http://%s';
+              if (!isNoSearch) {
+                return {
+                  ready: true,
+                  ok: true,
+                  skipped: true,
+                  alreadyGoogle: String(curDefault.url || '').includes('google.com/search')
+                };
+              }
+
+              const collectAll = (list) => [
+                ...(list.defaults || []),
+                ...(list.actives || []),
+                ...(list.others || [])
+              ];
+              let google = collectAll(before).find((d) =>
+                String(d?.url || '').includes('google.com/search')
+              );
+
+              if (!google) {
+                // Chromium 148 使用 0 作为新建搜索引擎占位 ID，旧版兼容 -1
+                proxy.searchEngineEditStarted(0);
+                const valid0 = await proxy
+                  .validateSearchEngineInput('searchEngine', 'Google')
+                  .catch(() => false);
+                if (!valid0) {
+                  proxy.searchEngineEditCancelled();
+                  proxy.searchEngineEditStarted(-1);
+                }
+                const sugUrl = 'https://www.google.com/complete/search?client=chrome&q=%s';
+                const sugOk = await proxy
+                  .validateSearchEngineInput('suggestionsUrl', sugUrl)
+                  .catch(() => false);
+                proxy.searchEngineEditCompleted(
+                  'Google',
+                  'google.com',
+                  'https://www.google.com/search?q=%s',
+                  sugOk ? sugUrl : ''
+                );
+                await new Promise((r) => setTimeout(r, 220));
+                const afterAdd = await proxy.getSearchEnginesList();
+                google = collectAll(afterAdd).find((d) =>
+                  String(d?.url || '').includes('google.com/search')
+                );
+              }
+
+              if (!google) {
+                return { ready: true, ok: false };
+              }
+              const targetId = typeof google.id === 'number' ? google.id : google.modelIndex;
+              proxy.setDefaultSearchEngine(targetId, 0, null);
+              await new Promise((r) => setTimeout(r, 220));
+              const afterSet = await proxy.getSearchEnginesList();
+              const confirmed = (afterSet.defaults || []).some(
+                (d) => d && d.default && String(d.url || '').includes('google.com/search')
+              );
+              return { ready: true, ok: confirmed };
+            })()`
+          )
+          .catch(() => null)
+
+        if (res?.ready) {
+          outcome = res
+          break
+        }
+        await new Promise((r) => setTimeout(r, 200))
+      }
+
+      if (outcome?.ok) {
+        try {
+          writeFileSync(markerPath, String(Date.now()), 'utf8')
+        } catch {
+          // ignore marker write failure
+        }
+        return true
+      }
+      return false
+    } finally {
+      page.close()
+    }
+  } catch {
+    return false
+  } finally {
+    if (tempTabId) {
+      const remaining = await listCdpPageTargets(cdpPort, 1200).catch(() => [])
+      if (remaining.length > 1) {
+        await closeCdpTab(cdpPort, tempTabId).catch(() => false)
+      }
+    }
+    defaultSearchSetupInFlight.delete(profileDir)
+  }
+}
 
 /** 将十六进制 fingerprintSeed 稳定映射为 32 位无符号正整数（供 fingerprint-chromium --fingerprint= 使用） */
 export function seedToUint32(seed: string): number {
@@ -2965,6 +3137,9 @@ export function createAntiLeakModule(deps: {
             await createCdpTab(liveSameProfile.cdpPort, u, { activate: true })
           }
         }
+        if (isFpKernel && !existsSync(join(profileDir, DEFAULT_GOOGLE_SEARCH_MARKER))) {
+          void ensureDefaultGoogleSearchForFpProfile(liveSameProfile.cdpPort, profileDir)
+        }
         activateProcessWindowOnMac(liveSameProfile.child.pid, true)
         let localProxyPort: number | undefined
         if (wantProxyMode === 'bridged') {
@@ -3105,6 +3280,10 @@ export function createAntiLeakModule(deps: {
           }
         }
         activateProcessWindowOnMac(child.pid)
+      }
+
+      if (isFpKernel && !existsSync(join(profileDir, DEFAULT_GOOGLE_SEARCH_MARKER))) {
+        void ensureDefaultGoogleSearchForFpProfile(cdpPort, profileDir)
       }
 
       // 轻量级窗口存活监测（仅用浏览器级 Target.getTargets，0 网页附加、0 Cookie 轮询开销）：
