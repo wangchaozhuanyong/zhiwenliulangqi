@@ -63,7 +63,7 @@ import {
   VT_OFFICIAL_URLS
 } from '../vt-api/redaction'
 import { VtApiSessionGuard } from '../vt-api/session-guard'
-import { registerSingleTaskDownloadClaim, type ActiveDownloadClaim } from './download-claim'
+import { registerCdpTaskDownloadClaim, type ActiveDownloadClaim } from './download-claim'
 import {
   buildServiceAccountEmail,
   commitSaJsonAtomically,
@@ -153,6 +153,7 @@ export function createVtSaModule(deps: {
 }): VtSaModule {
   const guard = new VtApiSessionGuard({
     registry: deps.registry,
+    antiLeak: deps.antiLeak,
     getMainWindow: deps.getMainWindow
   })
 
@@ -1623,12 +1624,11 @@ export function createVtSaModule(deps: {
       baselineKeyIds = [...freshBefore.keyIds]
     }
 
-    // 4c. 先登记只属于当前任务与锁定标签的单次 will-download 监听器
+    // 4c. 先经真内核 CDP 接管单次静默下载到独立暂存目录（绝不落入系统 Downloads）
     disposeDownloadClaim()
     activeTempPath = targetPrep.tempPath
-    activeClaim = registerSingleTaskDownloadClaim({
-      session: readyBeforeWrite.wc.session,
-      expectedWebContentsId: readyBeforeWrite.wc.id,
+    activeClaim = await registerCdpTaskDownloadClaim({
+      cdpPort: readyBeforeWrite.binding.cdpPort,
       tempPath: targetPrep.tempPath
     })
 

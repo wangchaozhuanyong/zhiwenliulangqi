@@ -1,5 +1,5 @@
-// 百号谷歌账号左侧管理侧栏：搜索 / 分组新增与改名 / CSV 批量导入 / 双击与按钮原地改名 / Pin 常驻 / LRU 运行态指示
-import { useEffect, useMemo, useRef, useState } from 'react'
+// 专业指纹浏览器工作台编排容器：托管全宽环境管理大表 + 新建/批量导入/分组管理/统一编辑资料/Cookie 导入弹窗 + 真内核启动/聚焦/关闭/单采
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntdApp, Input, Modal } from 'antd'
 import {
   WORKSPACE_VIEW_ALL,
@@ -8,25 +8,16 @@ import {
 } from '../../../../shared/sessions'
 import {
   GOOGLE_QUICK_URLS,
-  convertToUsd,
-  formatCurrencyAmount,
   normalizeStartupUrls,
-  resolveAisCurrency,
-  resolveGcpCurrency,
   type BatchImportAccountRow,
+  type BrowserKernelMode,
   type NewWindowProxyMode
 } from '../../../../shared/modules'
 import { confirmSessionDelete, showWorkspacePicker } from '../../dialogs'
 import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
-import PaginationBar from '../components/PaginationBar'
 import CreateAccountModal from './CreateAccountModal'
 import WorkbenchExpandedTable, { type ExpandedStatusFilter } from './WorkbenchExpandedTable'
-import {
-  assessAccountLifecycle,
-  type AccountLifecycleAssessment,
-  type AccountLifecycleCounts
-} from './accountLifecycle'
 
 type StatusFilter = ExpandedStatusFilter
 
@@ -57,15 +48,7 @@ function normalizeCardKey(card: string | undefined): string {
   return (card ?? '').replace(/[\s-]+/g, '').toLowerCase()
 }
 
-export interface WorkbenchSidebarProps {
-  /** 当前侧栏像素宽度（>= 430px 自动切换为两行完整卡片布局 + 单行底部常驻分页） */
-  sidebarWidth?: number
-}
-
-export default function WorkbenchSidebar({
-  sidebarWidth = 304
-}: WorkbenchSidebarProps): React.JSX.Element {
-  const isWide = sidebarWidth >= 430
+export default function WorkbenchSidebar(): React.JSX.Element {
   const { message } = AntdApp.useApp()
   const sessions = useSessionsStore((s) => s.sessions)
   const activeId = useSessionsStore((s) => s.activeId)
@@ -85,10 +68,8 @@ export default function WorkbenchSidebar({
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const proxies = useCloudDockStore((s) => s.proxies)
   const billing = useCloudDockStore((s) => s.billing)
-  const exchangeRates = useCloudDockStore((s) => s.exchangeRates)
-  const lru = useCloudDockStore((s) => s.lru)
   const settings = useCloudDockStore((s) => s.settings)
-  const togglePin = useCloudDockStore((s) => s.togglePin)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const batchImportAccounts = useCloudDockStore((s) => s.batchImportAccounts)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
@@ -96,34 +77,36 @@ export default function WorkbenchSidebar({
   const rotateSessionIp = useCloudDockStore((s) => s.rotateSessionIp)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const setOverlayModalOpen = useCloudDockStore((s) => s.setOverlayModalOpen)
-  const sidebarExpanded = useCloudDockStore((s) => s.sidebarExpanded)
-  const setSidebarExpanded = useCloudDockStore((s) => s.setSidebarExpanded)
-  const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
-  const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
-  const vtApiState = useCloudDockStore((s) => s.vtApiState)
-  const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
+  const focusExternalBrowser = useCloudDockStore((s) => s.focusExternalBrowser)
+  const closeExternalBrowser = useCloudDockStore((s) => s.closeExternalBrowser)
+  const migrateLegacyCookies = useCloudDockStore((s) => s.migrateLegacyCookies)
+  const importRawCookies = useCloudDockStore((s) => s.importRawCookies)
+  const readActivePageBilling = useCloudDockStore((s) => s.readActivePageBilling)
   const startVtApi = useCloudDockStore((s) => s.startVtApi)
-  const vtSaState = useCloudDockStore((s) => s.vtSaState)
-  const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
   const startVtSa = useCloudDockStore((s) => s.startVtSa)
   const startVtSaAutoBatch = useCloudDockStore((s) => s.startVtSaAutoBatch)
-  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
-  const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
+  const setActiveView = useCloudDockStore((s) => s.setActiveView)
 
   const proxyById = useMemo(() => new Map(proxies.map((p) => [p.id, p])), [proxies])
+  const runningMap = useMemo(
+    () => new Map(runningBrowsers.map((inst) => [inst.sessionId, inst])),
+    [runningBrowsers]
+  )
+  const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
 
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingName, setEditingName] = useState('')
+  const [openingIds, setOpeningIds] = useState<Set<string>>(() => new Set())
+  const [collectingIds, setCollectingIds] = useState<Set<string>>(() => new Set())
   const rotatingIpIdsRef = useRef<Set<string>>(new Set())
 
-  // 新建单个账号窗口预设弹窗状态
+  // 新建单个账号环境弹窗
   const [createOpen, setCreateOpen] = useState(false)
 
-  // 批量导入弹窗状态
+  // 批量导入弹窗
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState(
     'gcp-us-001,account01@gmail.com,主力中转 A 组,US,******6352\ngcp-us-002,account02@gmail.com,主力中转 A 组,US,4532 1234 5678 6352\ngcp-jp-003,account03@gmail.com,客户 B 组,JP,8821'
@@ -132,9 +115,7 @@ export default function WorkbenchSidebar({
   const [importProxyMode, setImportProxyMode] = useState<NewWindowProxyMode>('direct_bypass')
   const [importing, setImporting] = useState(false)
 
-  // 分组创建/改名/管理/删除弹窗状态
-  const [groupModalMode, setGroupModalMode] = useState<'create' | 'rename' | null>(null)
-  const [groupInput, setGroupInput] = useState('')
+  // 分组管理弹窗
   const [groupManageOpen, setGroupManageOpen] = useState(false)
   const [groupManageCreateInput, setGroupManageCreateInput] = useState('')
   const [groupManageEditingId, setGroupManageEditingId] = useState<string | null>(null)
@@ -146,49 +127,225 @@ export default function WorkbenchSidebar({
   } | null>(null)
   const [deletingGroup, setDeletingGroup] = useState(false)
 
-  // 备注、关联邮箱与绑定银行卡编辑弹窗
-  const [noteTarget, setNoteTarget] = useState<StoredSession | null>(null)
+  // 统一编辑资料弹窗（窗口名称 + 备注 + 谷歌邮箱 + 银行卡 + 浏览器内核）
+  const [editTarget, setEditTarget] = useState<StoredSession | null>(null)
+  const [editNameInput, setEditNameInput] = useState('')
   const [noteInput, setNoteInput] = useState('')
   const [emailInput, setEmailInput] = useState('')
   const [bankCardInput, setBankCardInput] = useState('')
+  const [kernelModeInput, setKernelModeInput] = useState<'' | BrowserKernelMode>('')
+  const [savingProfile, setSavingProfile] = useState(false)
 
-  const openNoteEditModal = (target: StoredSession): void => {
+  // 导入 Cookie 弹窗（直接写入真内核 Profile）
+  const [cookieTarget, setCookieTarget] = useState<StoredSession | null>(null)
+  const [cookieText, setCookieText] = useState('')
+  const [importingCookies, setImportingCookies] = useState(false)
+
+  const openProfileEditModal = useCallback((target: StoredSession): void => {
     const meta = useCloudDockStore.getState().accountMeta[target.id]
-    setNoteTarget(target)
+    setEditTarget(target)
+    setEditNameInput(target.name || '')
     setNoteInput(target.note || '')
     setEmailInput(meta?.email || '')
     setBankCardInput(meta?.bankCard || '')
-  }
+    setKernelModeInput(meta?.kernelMode ?? '')
+  }, [])
 
   const anyModalOpen =
     createOpen ||
     importOpen ||
-    groupModalMode !== null ||
     groupManageOpen ||
     deleteGroupTarget !== null ||
-    noteTarget !== null
+    editTarget !== null ||
+    cookieTarget !== null
   useEffect(() => {
     setOverlayModalOpen(anyModalOpen, 'sidebar')
     return () => setOverlayModalOpen(false, 'sidebar')
   }, [anyModalOpen, setOverlayModalOpen])
 
-  // 订阅上游原生行右键菜单动作（系统级弹窗不会被 WebContentsView 遮挡）
+  const handleLaunchAccount = useCallback(
+    async (
+      sessionId: string,
+      mode: 'auto' | 'google_login' | 'external_kernel' = 'auto'
+    ): Promise<void> => {
+      void selectSession(sessionId)
+      setOpeningIds((prev) => {
+        const next = new Set(prev)
+        next.add(sessionId)
+        return next
+      })
+      try {
+        const res = await launchExternalBrowser({ sessionId, mode })
+        if (!res.ok) {
+          if (res.needKernelSetup) {
+            message.warning(res.error || '未检测到可用的真内核浏览器，请前往设置页检查内核路径')
+            setActiveView('settings')
+            return
+          }
+          message.warning(res.error || '启动浏览器失败')
+          if (res.error && (res.error.includes('硬熔断') || res.error.includes('代理'))) {
+            openProxyPicker(sessionId)
+          }
+          return
+        }
+        if (res.reusedExisting) {
+          message.success(`已聚焦运行中的 ${res.engineName || '真内核浏览器'} 窗口`)
+        } else {
+          const migrateTail =
+            res.pushedCookieCount && res.pushedCookieCount > 0
+              ? `（已首次自动迁入旧内置浏览器 ${res.pushedCookieCount} 条 Cookie）`
+              : ''
+          message.success(
+            `已启动 ${res.engineName || '真内核浏览器'}${res.pid ? ` · PID ${res.pid}` : ''}${migrateTail}`
+          )
+        }
+      } catch (err) {
+        message.error(`启动浏览器异常：${err instanceof Error ? err.message : String(err)}`)
+      } finally {
+        setOpeningIds((prev) => {
+          const next = new Set(prev)
+          next.delete(sessionId)
+          return next
+        })
+      }
+    },
+    [launchExternalBrowser, message, openProxyPicker, selectSession, setActiveView]
+  )
+
+  const handleFocusAccount = useCallback(
+    async (sessionId: string): Promise<void> => {
+      void selectSession(sessionId)
+      const ok = await focusExternalBrowser(sessionId)
+      if (!ok) {
+        await handleLaunchAccount(sessionId, 'auto')
+      }
+    },
+    [focusExternalBrowser, handleLaunchAccount, selectSession]
+  )
+
+  const handleCloseAccount = useCallback(
+    async (sessionId: string): Promise<void> => {
+      const target = useSessionsStore.getState().sessions.find((s) => s.id === sessionId)
+      const res = await closeExternalBrowser(sessionId)
+      if (!res.ok) {
+        message.warning(res.error || '关闭浏览器窗口失败')
+      } else if (res.closedCount > 0) {
+        message.success(`已安全关闭「${target?.name ?? sessionId}」的真内核浏览器`)
+      }
+    },
+    [closeExternalBrowser, message]
+  )
+
+  const handleCollectOne = useCallback(
+    async (sessionId: string): Promise<void> => {
+      const target = useSessionsStore.getState().sessions.find((s) => s.id === sessionId)
+      setCollectingIds((prev) => {
+        const next = new Set(prev)
+        next.add(sessionId)
+        return next
+      })
+      const hide = message.loading(`正在使用真内核静默采集「${target?.name ?? sessionId}」余额...`, 0)
+      try {
+        const res = await readActivePageBilling(sessionId)
+        if (!res.ok) {
+          message.warning(res.error || '采集失败，请确认账号登录状态与代理可用')
+        } else {
+          message.success(res.summaryText || `「${target?.name ?? sessionId}」余额采集完成`)
+        }
+      } catch (err) {
+        message.error(`采集异常：${err instanceof Error ? err.message : String(err)}`)
+      } finally {
+        hide()
+        setCollectingIds((prev) => {
+          const next = new Set(prev)
+          next.delete(sessionId)
+          return next
+        })
+      }
+    },
+    [message, readActivePageBilling]
+  )
+
+  const handleBatchLaunch = useCallback(
+    async (sessionIds: string[]): Promise<void> => {
+      const toLaunch = sessionIds.filter((id) => !runningMap.has(id))
+      if (toLaunch.length === 0) {
+        message.info('所选环境均已在运行中')
+        return
+      }
+      let okCount = 0
+      let failCount = 0
+      for (const sid of toLaunch) {
+        const res = await launchExternalBrowser({ sessionId: sid, mode: 'auto' })
+        if (res.ok) okCount += 1
+        else failCount += 1
+        await new Promise((resolve) => setTimeout(resolve, 350))
+      }
+      if (failCount === 0) {
+        message.success(`批量启动完成：已打开 ${okCount} 个真内核浏览器窗口`)
+      } else {
+        message.warning(`批量启动完成：成功 ${okCount} 个，失败/受熔断拦截 ${failCount} 个`)
+      }
+    },
+    [launchExternalBrowser, message, runningMap]
+  )
+
+  const handleBatchClose = useCallback(
+    async (sessionIds: string[]): Promise<void> => {
+      const liveIds = sessionIds.filter((id) => runningMap.has(id))
+      if (liveIds.length === 0) {
+        message.info('勾选的环境当前均未运行')
+        return
+      }
+      let closed = 0
+      for (const sid of liveIds) {
+        const res = await closeExternalBrowser(sid)
+        if (res.ok) closed += res.closedCount
+      }
+      message.success(`已安全关闭 ${closed} 个真内核浏览器窗口`)
+    },
+    [closeExternalBrowser, message, runningMap]
+  )
+
+  // 订阅原生行右键菜单动作
   useEffect(() => {
     const off = window.api.sessions.onRowMenuAction((payload) => {
       const target = useSessionsStore.getState().sessions.find((s) => s.id === payload.id)
       if (!target) return
-      if (payload.key === 'rename') {
+      if (payload.key === 'openExternal') {
+        void handleLaunchAccount(target.id, 'auto')
+      } else if (payload.key === 'rename') {
         setEditingId(target.id)
         setEditingName(target.name)
       } else if (payload.key === 'editNote') {
-        openNoteEditModal(target)
+        openProfileEditModal(target)
+      } else if (payload.key === 'importCookies') {
+        setCookieTarget(target)
+        setCookieText('')
+      } else if (payload.key === 'migrateLegacyCookies') {
+        const hide = message.loading(`正在为「${target.name}」从旧内置浏览器迁入登录态 Cookie...`, 0)
+        void migrateLegacyCookies(target.id)
+          .then((res) => {
+            if (!res.ok) {
+              message.warning(res.error || res.hint || '迁移旧 Cookie 失败')
+            } else {
+              message.success(
+                res.hint ||
+                  `已将旧内置浏览器 ${res.migratedCount} 条 Cookie 迁入真内核配置目录（含 ${res.googleAuthCount} 条谷歌凭证）`
+              )
+            }
+          })
+          .catch((err) => {
+            message.error(`迁移异常：${err instanceof Error ? err.message : String(err)}`)
+          })
+          .finally(() => hide())
       } else if (payload.key === 'clone') {
         void cloneSession(target.id, target.workspaceId)
       } else if (payload.key === 'delete') {
         void confirmSessionDelete(target.name).then(async (confirmed) => {
           if (!confirmed) return
           await removeSession(target.id)
-          message.success(`已删除窗口「${target.name}」`)
+          message.success(`已删除环境「${target.name}」`)
         })
       } else if (payload.key === 'move') {
         void showWorkspacePicker({ kind: 'workspace-move-single', sessionId: target.id }).then(
@@ -284,7 +441,7 @@ export default function WorkbenchSidebar({
             message.error(`更新代理锁定状态失败：${err instanceof Error ? err.message : String(err)}`)
           })
       } else if (payload.key === 'runVtApi') {
-        useCloudDockStore.getState().setSidebarExpanded(false)
+        void selectSession(target.id)
         void startVtApi(target.id).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项 VT API 任务在运行，已定位到同一任务进度')
@@ -293,7 +450,7 @@ export default function WorkbenchSidebar({
           }
         })
       } else if (payload.key === 'runVtSaJson') {
-        useCloudDockStore.getState().setSidebarExpanded(false)
+        void selectSession(target.id)
         void startVtSa(target.id).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
@@ -302,7 +459,7 @@ export default function WorkbenchSidebar({
           }
         })
       } else if (payload.key === 'runVtSaAuto3') {
-        useCloudDockStore.getState().setSidebarExpanded(false)
+        void selectSession(target.id)
         void startVtSaAutoBatch({ sessionId: target.id, count: 3, autoTestCall: true }).then((res) => {
           if (res.alreadyRunning) {
             message.info('当前已有一项服务账号 JSON 任务在进行中，已定位到同一任务进度')
@@ -316,19 +473,20 @@ export default function WorkbenchSidebar({
   }, [
     bindProxyToSession,
     cloneSession,
+    handleLaunchAccount,
     message,
+    migrateLegacyCookies,
     moveSessionToWorkspace,
+    openProfileEditModal,
     openProxyPicker,
     removeSession,
     rotateSessionIp,
+    selectSession,
     startVtApi,
     startVtSa,
     startVtSaAutoBatch,
     updateAccountMeta
   ])
-
-  const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])
-  const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
 
   const debtCount = useMemo(
     () =>
@@ -352,119 +510,15 @@ export default function WorkbenchSidebar({
     return map
   }, [sessions, accountMeta])
 
-  const workspaceScopedSessions = useMemo(
-    () =>
-      sessions.filter((s) => {
-        if (activeWorkspaceId === WORKSPACE_VIEW_UNGROUPED && s.workspaceId !== null) return false
-        if (
-          activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
-          activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED &&
-          s.workspaceId !== activeWorkspaceId
-        ) {
-          return false
-        }
-        return true
-      }),
-    [sessions, activeWorkspaceId]
-  )
-
-  const { lifecycleById, crmCounts } = useMemo(() => {
-    const map = new Map<string, AccountLifecycleAssessment>()
-    const counts: AccountLifecycleCounts = {
-      attention: 0,
-      setup: 0,
-      healthy: 0,
-      trial: 0
-    }
-    for (const s of workspaceScopedSessions) {
-      const meta = accountMeta[s.id]
-      const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
-      const info = assessAccountLifecycle({
-        session: s,
-        meta,
-        billing: billing[s.id],
-        boundProxy: boundPx
-      })
-      map.set(s.id, info)
-      counts[info.stage] += 1
-      if (info.hasTrialCredits) counts.trial += 1
-    }
-    return { lifecycleById: map, crmCounts: counts }
-  }, [workspaceScopedSessions, accountMeta, billing, proxyById])
-
-  const visibleSessions = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    const base = workspaceScopedSessions.filter((s) => {
-      const meta = accountMeta[s.id]
-      const b = billing[s.id]
-      const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
-      const life = lifecycleById.get(s.id)
-      const hasDebt =
-        (b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0) ||
-        (b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0)
-      if (statusFilter === 'debt' && !hasDebt) return false
-      if (statusFilter === 'live' && !liveSet.has(s.id)) return false
-      if (statusFilter === 'pinned' && !meta?.pinned) return false
-      if (statusFilter === 'proxied' && !boundPx && !s.proxy) return false
-      if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
-      if (statusFilter === 'crm_attention' && life?.stage !== 'attention') return false
-      if (statusFilter === 'crm_setup' && life?.stage !== 'setup') return false
-      if (statusFilter === 'crm_healthy' && life?.stage !== 'healthy') return false
-      if (statusFilter === 'crm_trial' && !life?.hasTrialCredits) return false
-      if (q) {
-        const hay =
-          `${s.name} ${s.note} ${meta?.email ?? ''} ${meta?.bankCard ?? ''} ${boundPx?.host ?? ''} ${boundPx?.name ?? ''} ${s.proxy?.host ?? ''} ${wsNameMap.get(s.workspaceId ?? '') ?? ''} ${life?.label ?? ''} ${life?.reasons.join(' ') ?? ''}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      return true
-    })
-
-    // Pin 常驻置顶，其余保留原顺序
-    return [...base].sort((a, b) => {
-      const ap = accountMeta[a.id]?.pinned ? 1 : 0
-      const bp = accountMeta[b.id]?.pinned ? 1 : 0
-      return bp - ap
-    })
-  }, [
-    workspaceScopedSessions,
-    accountMeta,
-    billing,
-    proxyById,
-    lifecycleById,
-    statusFilter,
-    liveSet,
-    search,
-    wsNameMap
-  ])
-
-  const totalPages = Math.max(1, Math.ceil(visibleSessions.length / pageSize))
-  const safePage = Math.min(page, totalPages)
-
-  // 搜索 / 切分组 / 筛选状态变化时自动回第 1 页
-  const filterResetKey = `${search}\0${activeWorkspaceId}\0${statusFilter}\0${pageSize}`
-  const [prevFilterKey, setPrevFilterKey] = useState(filterResetKey)
-  if (prevFilterKey !== filterResetKey) {
-    setPrevFilterKey(filterResetKey)
-    setPage(1)
-  }
-
-  // 选中或从「对账大盘 / 代理池 / 定时采」跳转到某个账号时，自动翻到该账号所在页
-  const [prevActiveId, setPrevActiveId] = useState<string | null>(activeId)
-  if (prevActiveId !== activeId) {
-    setPrevActiveId(activeId)
-    if (activeId) {
-      const idx = visibleSessions.findIndex((s) => s.id === activeId)
-      if (idx >= 0) {
-        const targetPage = Math.floor(idx / pageSize) + 1
-        if (targetPage !== page) setPage(targetPage)
+  const workspaceCountMap = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of sessions) {
+      if (s.workspaceId) {
+        counts.set(s.workspaceId, (counts.get(s.workspaceId) ?? 0) + 1)
       }
     }
-  }
-
-  const pagedSessions = useMemo(() => {
-    const start = (safePage - 1) * pageSize
-    return visibleSessions.slice(start, start + pageSize)
-  }, [visibleSessions, safePage, pageSize])
+    return counts
+  }, [sessions])
 
   const commitInlineRename = async (): Promise<void> => {
     if (!editingId) return
@@ -473,12 +527,8 @@ export default function WorkbenchSidebar({
     setEditingId(null)
     if (!next) return
     const ok = await renameSession(id, next)
-    if (ok) message.success(`窗口已重命名为「${next}」`)
-    else message.error('重命名失败')
-  }
-
-  const handleOpenCreateModal = (): void => {
-    setCreateOpen(true)
+    if (ok) message.success(`环境已重命名为「${next}」`)
+    else message.error('重命名失败，请重试')
   }
 
   const handleOpenImportModal = (): void => {
@@ -523,7 +573,7 @@ export default function WorkbenchSidebar({
       }
       setImportOpen(false)
       message.success(
-        `成功批量导入 ${res.createdCount} 个谷歌账号窗口${autoBoundMsg}${res.createdWorkspaces.length > 0 ? `（新建分组：${res.createdWorkspaces.join('、')}）` : ''}`
+        `成功批量导入 ${res.createdCount} 个指纹浏览器环境${autoBoundMsg}${res.createdWorkspaces.length > 0 ? `（新建分组：${res.createdWorkspaces.join('、')}）` : ''}`
       )
       if (res.createdSessionIds[0]) {
         await selectSession(res.createdSessionIds[0])
@@ -535,39 +585,6 @@ export default function WorkbenchSidebar({
       setImporting(false)
     }
   }
-
-  const handleGroupModalOk = async (): Promise<void> => {
-    const name = groupInput.trim()
-    if (!name) return
-    if (groupModalMode === 'create') {
-      const created = await createWorkspace(name)
-      if (created) {
-        await switchWorkspace(created.id)
-        message.success(`已创建分组「${created.name}」`)
-      }
-    } else if (
-      groupModalMode === 'rename' &&
-      activeWorkspaceId !== WORKSPACE_VIEW_ALL &&
-      activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED
-    ) {
-      const ok = await renameWorkspace(activeWorkspaceId, name)
-      if (ok) message.success(`分组已重命名为「${name}」`)
-    }
-    setGroupModalMode(null)
-  }
-
-  const canRenameCurrentGroup =
-    activeWorkspaceId !== WORKSPACE_VIEW_ALL && activeWorkspaceId !== WORKSPACE_VIEW_UNGROUPED
-
-  const workspaceCountMap = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const s of sessions) {
-      if (s.workspaceId) {
-        counts.set(s.workspaceId, (counts.get(s.workspaceId) ?? 0) + 1)
-      }
-    }
-    return counts
-  }, [sessions])
 
   const requestDeleteGroup = (id: string): void => {
     const name = wsNameMap.get(id) ?? id
@@ -588,7 +605,7 @@ export default function WorkbenchSidebar({
         }
         message.success(
           count > 0
-            ? `已删除分组「${name}」，组内 ${count} 个账号已自动移入「未分组」`
+            ? `已删除分组「${name}」，组内 ${count} 个环境已自动移入「未分组」`
             : `已删除空分组「${name}」`
         )
         setDeleteGroupTarget(null)
@@ -615,16 +632,9 @@ export default function WorkbenchSidebar({
     const name = groupManageEditingName.trim()
     if (!name) return
     const ok = await renameWorkspace(groupManageEditingId, name)
-    if (ok) {
-      message.success(`分组已重命名为「${name}」`)
-    }
+    if (ok) message.success(`分组已重命名为「${name}」`)
     setGroupManageEditingId(null)
     setGroupManageEditingName('')
-  }
-
-  const handleOpenFromExpanded = (sessionId: string): void => {
-    setSidebarExpanded(false)
-    void selectSession(sessionId)
   }
 
   const handleBatchMoveToWorkspace = async (
@@ -636,9 +646,113 @@ export default function WorkbenchSidebar({
     }
   }
 
-  const sharedModals = (
+  const handleSaveProfileEdit = async (): Promise<void> => {
+    if (!editTarget) return
+    const trimmedName = editNameInput.trim()
+    if (!trimmedName) {
+      message.warning('环境名称不能为空')
+      return
+    }
+    setSavingProfile(true)
+    try {
+      if (trimmedName !== editTarget.name) {
+        const renameOk = await renameSession(editTarget.id, trimmedName)
+        if (!renameOk) {
+          message.error('修改环境名称失败，请重试')
+          return
+        }
+      }
+      const trimmedNote = noteInput.trim()
+      if (trimmedNote !== (editTarget.note || '')) {
+        const noteOk = await setSessionNote(editTarget.id, trimmedNote)
+        if (!noteOk) {
+          message.error('修改备注失败，请重试')
+          return
+        }
+      }
+      await updateAccountMeta({
+        sessionId: editTarget.id,
+        email: emailInput.trim(),
+        bankCard: bankCardInput.trim(),
+        kernelMode: kernelModeInput === '' ? null : kernelModeInput
+      })
+      setEditTarget(null)
+      message.success('环境名称、备注、邮箱、银行卡与内核设置已保存并实时同步')
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  const handleImportCookies = async (): Promise<void> => {
+    if (!cookieTarget) return
+    if (!cookieText.trim()) {
+      message.warning('请粘贴 JSON 数组、Netscape 文本或 Cookie 请求头')
+      return
+    }
+    setImportingCookies(true)
+    try {
+      const res = await importRawCookies({
+        sessionId: cookieTarget.id,
+        rawText: cookieText
+      })
+      if (!res.ok) {
+        message.warning(res.error || '导入 Cookie 失败')
+        return
+      }
+      message.success(
+        `已成功向「${cookieTarget.name}」的真内核浏览器写入 ${res.importedCount} 条 Cookie${res.failedCount > 0 ? `（跳过 ${res.failedCount} 条无效项）` : ''}`
+      )
+      setCookieTarget(null)
+      setCookieText('')
+    } finally {
+      setImportingCookies(false)
+    }
+  }
+
+  const globalDefaultKernelLabel =
+    (settings.defaultBrowserKernel ?? 'fingerprint') === 'genuine_chrome'
+      ? '🌐 本机正版 Chrome'
+      : '🧬 C++ 指纹内核'
+
+  return (
     <>
-      {/* 新建谷歌账号窗口预设弹窗 */}
+      <WorkbenchExpandedTable
+        sessions={sessions}
+        workspaces={workspaces}
+        activeId={activeId}
+        activeWorkspaceId={activeWorkspaceId}
+        search={search}
+        statusFilter={statusFilter}
+        proxyById={proxyById}
+        wsNameMap={wsNameMap}
+        runningMap={runningMap}
+        openingIds={openingIds}
+        collectingIds={collectingIds}
+        cardUsageMap={cardUsageMap}
+        debtCount={debtCount}
+        onSearchChange={setSearch}
+        onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
+        onStatusFilterChange={setStatusFilter}
+        onSelectRow={(sid) => void selectSession(sid)}
+        onLaunchAccount={(sid, mode) => void handleLaunchAccount(sid, mode)}
+        onFocusAccount={(sid) => void handleFocusAccount(sid)}
+        onCloseAccount={(sid) => void handleCloseAccount(sid)}
+        onCollectOne={(sid) => void handleCollectOne(sid)}
+        onBatchLaunch={handleBatchLaunch}
+        onBatchClose={handleBatchClose}
+        onOpenCreate={() => setCreateOpen(true)}
+        onOpenImport={handleOpenImportModal}
+        onOpenEditMeta={openProfileEditModal}
+        onOpenManageGroups={() => setGroupManageOpen(true)}
+        onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
+        editingId={editingId}
+        editingName={editingName}
+        onEditingNameChange={setEditingName}
+        onCommitInlineRename={() => void commitInlineRename()}
+        onCancelInlineRename={() => setEditingId(null)}
+      />
+
+      {/* 新建环境弹窗 */}
       {createOpen && (
         <CreateAccountModal
           open={createOpen}
@@ -651,7 +765,7 @@ export default function WorkbenchSidebar({
 
       {/* 批量导入弹窗 */}
       <Modal
-        title="批量导入谷歌账号窗口"
+        title="批量导入指纹浏览器环境"
         open={importOpen}
         confirmLoading={importing}
         onOk={() => void handleBatchImport()}
@@ -662,10 +776,10 @@ export default function WorkbenchSidebar({
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ fontSize: 12, color: 'var(--cd-text-muted)' }}>
-            每行一个谷歌账号，格式：
+            每行一个环境，格式：
             <code className="cd-mono">窗口名称,谷歌邮箱,分组名(可选),国家代码(可选),绑定银行卡(可选)</code>
             <br />
-            1 个账号 = 1 个独立持久化 Cookie 窗口（默认不自动打开网站，可在下方自定义）。
+            1 个环境 = 1 个独立持久化真内核 Profile + 独立硬件指纹（默认不自动打开网站）。
           </div>
           <Input.TextArea
             rows={5}
@@ -747,26 +861,7 @@ export default function WorkbenchSidebar({
         </div>
       </Modal>
 
-      {/* 新建/重命名分组弹窗 */}
-      <Modal
-        title={groupModalMode === 'rename' ? '重命名当前分组' : '新建账号分组'}
-        open={groupModalMode !== null}
-        onOk={() => void handleGroupModalOk()}
-        onCancel={() => setGroupModalMode(null)}
-        okText="确定"
-        cancelText="取消"
-        width={380}
-      >
-        <Input
-          value={groupInput}
-          maxLength={20}
-          placeholder="例如：主力中转 A 组、客户 B 组..."
-          onChange={(e) => setGroupInput(e.target.value)}
-          onPressEnter={() => void handleGroupModalOk()}
-        />
-      </Modal>
-
-      {/* 分组管理弹窗（查看全部分组、新建、原地重命名、一键删除） */}
+      {/* 分组管理弹窗 */}
       <Modal
         title={`管理账号分组（共 ${workspaces.length} 个）`}
         open={groupManageOpen}
@@ -797,7 +892,6 @@ export default function WorkbenchSidebar({
               + 新建分组
             </button>
           </div>
-
           <div
             style={{
               fontSize: 11.5,
@@ -807,23 +901,14 @@ export default function WorkbenchSidebar({
               background: 'var(--cd-bg-soft)'
             }}
           >
-            说明：删除分组只会移除分组标签，不会删除任何谷歌账号窗口、Cookie 或账单数据，组内账号会自动归入「未分组」。
+            说明：删除分组只会移除分组标签，不会删除任何环境、Cookie 或账单数据，组内环境会自动归入「未分组」。
           </div>
-
           {workspaces.length === 0 ? (
             <div style={{ padding: '20px 0', textAlign: 'center', color: 'var(--cd-text-faint)' }}>
               暂无自定义分组，可在上方输入名称新建
             </div>
           ) : (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-                maxHeight: 340,
-                overflowY: 'auto'
-              }}
-            >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
               {workspaces.map((w) => {
                 const cnt = workspaceCountMap.get(w.id) ?? 0
                 const isEditingRow = groupManageEditingId === w.id
@@ -881,18 +966,10 @@ export default function WorkbenchSidebar({
                     ) : (
                       <>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                          <span
-                            style={{
-                              fontWeight: 600,
-                              fontSize: 13,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap'
-                            }}
-                          >
+                          <span style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {w.name}
                           </span>
-                          <span className="cd-badge cd-badge-blue cd-num">{cnt} 个账号</span>
+                          <span className="cd-badge cd-badge-blue cd-num">{cnt} 个环境</span>
                           {isCurrent && <span className="cd-badge cd-badge-green">当前</span>}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -941,39 +1018,39 @@ export default function WorkbenchSidebar({
         <div style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--cd-text)' }}>
           {deleteGroupTarget && deleteGroupTarget.count > 0 ? (
             <>
-              该分组内目前有 <strong>{deleteGroupTarget.count} 个账号</strong>。删除分组
-              <strong>不会删除任何账号或登录数据</strong>，它们会自动安全移入「未分组」。
+              该分组内目前有 <strong>{deleteGroupTarget.count} 个环境</strong>。删除分组
+              <strong>不会删除任何环境或登录数据</strong>，它们会自动安全移入「未分组」。
             </>
           ) : (
-            <>该分组内当前没有账号，删除后将立即移除该分组。</>
+            <>该分组内当前没有环境，删除后将立即移除该分组。</>
           )}
         </div>
       </Modal>
 
-      {/* 备注、关联邮箱与绑定银行卡编辑弹窗 */}
+      {/* 统一编辑资料弹窗（环境名 + 备注 + 邮箱 + 银行卡 + 浏览器内核） */}
       <Modal
-        title={noteTarget ? `编辑资料：${noteTarget.name}` : '编辑资料'}
-        open={noteTarget !== null}
-        onOk={async () => {
-          if (!noteTarget) return
-          await setSessionNote(noteTarget.id, noteInput.trim())
-          await updateAccountMeta({
-            sessionId: noteTarget.id,
-            email: emailInput.trim(),
-            bankCard: bankCardInput.trim()
-          })
-          setNoteTarget(null)
-          message.success('备注、邮箱与绑定银行卡已保存并实时同步')
-        }}
-        onCancel={() => setNoteTarget(null)}
+        title={editTarget ? `编辑环境资料：${editTarget.name}` : '编辑环境资料'}
+        open={editTarget !== null}
+        confirmLoading={savingProfile}
+        onOk={() => void handleSaveProfileEdit()}
+        onCancel={() => setEditTarget(null)}
         okText="保存"
         cancelText="取消"
-        width={460}
+        width={500}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>环境名称</div>
+            <Input
+              maxLength={50}
+              value={editNameInput}
+              placeholder="环境显示名称（如项目名或邮箱）"
+              onChange={(e) => setEditNameInput(e.target.value)}
+            />
+          </div>
           <div>
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              窗口备注（优先显示在左侧列表）
+              环境备注（紧邻名称显示，支持搜索）
             </div>
             <Input.TextArea
               rows={2}
@@ -985,7 +1062,7 @@ export default function WorkbenchSidebar({
           </div>
           <div>
             <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-              关联谷歌邮箱（可选，清空即移除旧邮箱显示）
+              关联谷歌邮箱（可选）
             </div>
             <Input
               maxLength={120}
@@ -1006,898 +1083,68 @@ export default function WorkbenchSidebar({
               onChange={(e) => setBankCardInput(e.target.value)}
             />
           </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              浏览器内核（下次打开生效；不同内核独立 Profile 隔离）
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`cd-btn ${kernelModeInput === '' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setKernelModeInput('')}
+              >
+                跟随全局默认（{globalDefaultKernelLabel}）
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${kernelModeInput === 'fingerprint' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setKernelModeInput('fingerprint')}
+              >
+                🧬 C++ 指纹内核
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${kernelModeInput === 'genuine_chrome' ? 'cd-btn-primary' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 11.5 }}
+                onClick={() => setKernelModeInput('genuine_chrome')}
+              >
+                🌐 本机正版 Chrome
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* 导入 Cookie 弹窗 */}
+      <Modal
+        title={cookieTarget ? `导入 Cookie 到真内核：${cookieTarget.name}` : '导入 Cookie'}
+        open={cookieTarget !== null}
+        confirmLoading={importingCookies}
+        onOk={() => void handleImportCookies()}
+        onCancel={() => {
+          setCookieTarget(null)
+          setCookieText('')
+        }}
+        okText="写入真内核配置目录"
+        cancelText="取消"
+        width={540}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 12, color: 'var(--cd-text-muted)' }}>
+            支持标准 Cookie JSON 数组（EditThisCookie / Cookie-Editor 导出）、Netscape 制表符格式或{' '}
+            <code className="cd-mono">name=value; ...</code> 请求头文本。写入后将直接持久化到该账号的真内核 Profile 中。
+          </div>
+          <Input.TextArea
+            rows={8}
+            value={cookieText}
+            onChange={(e) => setCookieText(e.target.value)}
+            placeholder='粘贴 JSON 数组（如 [{"domain":".google.com","name":"...","value":"..."}]）或 Netscape 格式文本...'
+            style={{ fontFamily: 'SF Mono, Menlo, monospace', fontSize: 11.5 }}
+          />
         </div>
       </Modal>
     </>
-  )
-
-  if (sidebarExpanded) {
-    return (
-      <>
-        <WorkbenchExpandedTable
-          sessions={sessions}
-          workspaces={workspaces}
-          activeId={activeId}
-          activeWorkspaceId={activeWorkspaceId}
-          search={search}
-          statusFilter={statusFilter}
-          proxyById={proxyById}
-          wsNameMap={wsNameMap}
-          liveSet={liveSet}
-          cardUsageMap={cardUsageMap}
-          debtCount={debtCount}
-          onSearchChange={setSearch}
-          onWorkspaceChange={(wsId) => void switchWorkspace(wsId)}
-          onStatusFilterChange={setStatusFilter}
-          onCollapse={() => setSidebarExpanded(false)}
-          onOpenAccount={handleOpenFromExpanded}
-          onOpenCreate={handleOpenCreateModal}
-          onOpenImport={handleOpenImportModal}
-          onOpenEditMeta={openNoteEditModal}
-          onOpenManageGroups={() => setGroupManageOpen(true)}
-          onBatchMoveToWorkspace={handleBatchMoveToWorkspace}
-          editingId={editingId}
-          editingName={editingName}
-          onEditingNameChange={setEditingName}
-          onCommitInlineRename={() => void commitInlineRename()}
-          onCancelInlineRename={() => setEditingId(null)}
-        />
-        {sharedModals}
-      </>
-    )
-  }
-
-  return (
-    <aside className="cd-workbench-sidebar" style={{ width: '100%' }}>
-      <div className="cd-sb-head">
-        <div className="cd-sb-row">
-          <div className="cd-sb-title">
-            <span>谷歌账号窗口</span>
-            <span className="cd-count-pill cd-num">
-              {visibleSessions.length}/{sessions.length}
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 4 }}>
-            <button type="button" className="cd-btn" onClick={handleOpenCreateModal}>
-              + 新建
-            </button>
-            <button
-              type="button"
-              className="cd-btn cd-btn-primary"
-              onClick={handleOpenImportModal}
-            >
-              批量导入
-            </button>
-          </div>
-        </div>
-
-        <div className="cd-sb-row" style={{ gap: 4 }}>
-          <input
-            className="cd-input"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索窗口名、邮箱、备注、银行卡或 IP..."
-          />
-          <button
-            type="button"
-            className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-primary' : ''}`}
-            style={{ height: 28, padding: '0 7px', flexShrink: 0, fontSize: 11 }}
-            title={
-              sidebarDensity === 'compact'
-                ? '当前为收起模式（仅显示项目名称+备注，一屏看 22~28 个）；点击切回详细模式'
-                : '切换为收起模式：仅显示项目名称与备注，隐藏余额/代理/银行卡，一屏展示更多项目'
-            }
-            onClick={() =>
-              setSidebarDensity(sidebarDensity === 'compact' ? 'card' : 'compact')
-            }
-          >
-            {sidebarDensity === 'compact' ? '详细模式' : '收起模式'}
-          </button>
-          <button
-            type="button"
-            className="cd-btn cd-btn-soft"
-            style={{ height: 28, width: 28, padding: 0, flexShrink: 0, fontSize: 13 }}
-            title="展开为全宽账号大表（一行一账号 + 分页 + 排序 + 批量移分组）"
-            onClick={() => setSidebarExpanded(true)}
-          >
-            ⤢
-          </button>
-        </div>
-
-        <div className="cd-sb-row">
-          <select
-            className="cd-select"
-            value={activeWorkspaceId}
-            onChange={(e) => void switchWorkspace(e.target.value)}
-          >
-            <option value={WORKSPACE_VIEW_ALL}>全部分组（{sessions.length}）</option>
-            <option value={WORKSPACE_VIEW_UNGROUPED}>未分组</option>
-            {workspaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="cd-btn-icon"
-            title="新建分组"
-            onClick={() => {
-              setGroupInput('')
-              setGroupModalMode('create')
-            }}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="cd-btn-icon"
-            title="管理全部分组（新建 / 重命名 / 删除分组）"
-            onClick={() => setGroupManageOpen(true)}
-          >
-            ⚙
-          </button>
-          {canRenameCurrentGroup && (
-            <>
-              <button
-                type="button"
-                className="cd-btn-icon"
-                title="重命名当前分组"
-                onClick={() => {
-                  setGroupInput(wsNameMap.get(activeWorkspaceId) ?? '')
-                  setGroupModalMode('rename')
-                }}
-              >
-                ✎
-              </button>
-              <button
-                type="button"
-                className="cd-btn-icon"
-                style={{ color: 'var(--cd-red)' }}
-                title="删除当前分组（组内账号会安全移入未分组，不删号）"
-                onClick={() => requestDeleteGroup(activeWorkspaceId)}
-              >
-                🗑
-              </button>
-            </>
-          )}
-        </div>
-
-        <div className="cd-chips">
-          {(
-            [
-              ['all', '全部', '显示当前分组全部账号', false],
-              [
-                'crm_attention',
-                `待处理${crmCounts.attention > 0 ? ` ${crmCounts.attention}` : ''}`,
-                `需处理异常（欠款/掉登录/停用/代理离线/赠金≤7天）：${crmCounts.attention} 个`,
-                crmCounts.attention > 0
-              ],
-              [
-                'crm_setup',
-                `待配${crmCounts.setup > 0 ? ` ${crmCounts.setup}` : ''}`,
-                `待补齐独立代理或银行卡：${crmCounts.setup} 个`,
-                false
-              ],
-              [
-                'live',
-                `运行${lru.liveSessionIds.length}`,
-                `当前活跃运行中窗口（${lru.liveSessionIds.length} 个）`,
-                false
-              ],
-              ['pinned', '置顶', '仅看已置顶常驻窗口', false]
-            ] as const
-          ).map(([key, label, tooltip, showDot]) => {
-            const active = statusFilter === key
-            return (
-              <button
-                key={key}
-                type="button"
-                className={`cd-chip ${active ? 'active' : ''}`}
-                title={tooltip}
-                onClick={() => setStatusFilter(active && key !== 'all' ? 'all' : key)}
-              >
-                {showDot && <span className="cd-chip-dot" />}
-                <span className="cd-num">{label}</span>
-              </button>
-            )
-          })}
-        </div>
-
-        {(statusFilter === 'debt' ||
-          statusFilter === 'proxied' ||
-          statusFilter === 'unbound' ||
-          statusFilter === 'crm_healthy' ||
-          statusFilter === 'crm_trial') && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '3px 8px',
-              borderRadius: 6,
-              background: 'var(--cd-brand-soft)',
-              color: 'var(--cd-brand)',
-              fontSize: 11
-            }}
-          >
-            <span>
-              已筛选：
-              {statusFilter === 'debt'
-                ? '有欠款'
-                : statusFilter === 'proxied'
-                  ? '已配代理'
-                  : statusFilter === 'unbound'
-                    ? '未绑代理'
-                    : statusFilter === 'crm_healthy'
-                      ? '健康就绪'
-                      : '含赠金可用'}
-            </span>
-            <button
-              type="button"
-              style={{
-                border: 'none',
-                background: 'transparent',
-                color: 'inherit',
-                cursor: 'pointer',
-                fontSize: 11,
-                fontWeight: 600,
-                padding: '0 2px'
-              }}
-              onClick={() => setStatusFilter('all')}
-            >
-              清除 ×
-            </button>
-          </div>
-        )}
-
-        {sidebarDensity !== 'compact' && (
-          <button
-            type="button"
-            className="cd-btn cd-btn-soft"
-            style={{ width: '100%' }}
-            onClick={async () => {
-              const res = await autoMatchProxies({ onlyUnboundOrOffline: true })
-              const skipParts: string[] = []
-              if ((res.skippedManualOnlyCount ?? 0) > 0) {
-                skipParts.push(`已跳过 ${res.skippedManualOnlyCount} 个「仅手动指定 IP」账号`)
-              }
-              if ((res.skippedDirectBypassCount ?? 0) > 0) {
-                skipParts.push(`已跳过 ${res.skippedDirectBypassCount} 个直连免熔断账号`)
-              }
-              const skipText = skipParts.length > 0 ? `（${skipParts.join('，')}）` : ''
-              if (res.assignedCount === 0 && res.insufficientCount === 0) {
-                message.info(`当前没有需要自动匹配的窗口${skipText}`)
-              } else {
-                message.success(
-                  `自动匹配完成：已绑定 ${res.assignedCount} 个窗口${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipText}`
-                )
-              }
-            }}
-          >
-            ⚡ 一键自动匹配空位代理
-          </button>
-        )}
-      </div>
-
-      <div className="cd-acc-list">
-        {visibleSessions.length === 0 ? (
-          <div style={{ padding: '28px 12px', textAlign: 'center', color: 'var(--cd-text-faint)' }}>
-            <div style={{ marginBottom: 8 }}>暂无匹配的谷歌账号窗口</div>
-            <button
-              type="button"
-              className="cd-btn cd-btn-soft"
-              onClick={handleOpenImportModal}
-            >
-              批量导入谷歌账号
-            </button>
-          </div>
-        ) : (
-          pagedSessions.map((s) => {
-            const meta = accountMeta[s.id]
-            const b = billing[s.id]
-            const life = lifecycleById.get(s.id)
-            const gCur = resolveGcpCurrency(b)
-            const aCur = resolveAisCurrency(b)
-            const trialUsd =
-              b?.gcpTrialRemaining !== null && b?.gcpTrialRemaining !== undefined
-                ? convertToUsd(b.gcpTrialRemaining, gCur, exchangeRates.rates)
-                : 0
-            const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
-            const isSelected = s.id === activeId
-            const isLive = liveSet.has(s.id)
-            const isPinned = Boolean(meta?.pinned)
-            const isEditing = editingId === s.id
-            const wsLabel = s.workspaceId ? wsNameMap.get(s.workspaceId) : null
-            const pxOffline = Boolean(boundPx && (!boundPx.enabled || boundPx.status === 'offline'))
-            const pxOver = Boolean(boundPx && boundPx.boundCount > boundPx.maxBindings)
-            const shortType =
-              boundPx?.type === 'static_residential'
-                ? '静'
-                : boundPx?.type === 'isp_residential'
-                  ? '机住'
-                  : boundPx?.type === 'mobile'
-                    ? '移'
-                    : '动'
-            const trimmedEmail = (meta?.email ?? '').trim()
-            const distinctEmail =
-              trimmedEmail && !s.name.toLowerCase().includes(trimmedEmail.toLowerCase())
-                ? trimmedEmail
-                : ''
-
-            if (sidebarDensity === 'compact') {
-              const tipParts = [
-                s.name,
-                s.note ? `备注: ${s.note}` : '',
-                trimmedEmail ? `邮箱: ${trimmedEmail}` : '',
-                meta?.bankCard ? `银行卡: ${meta.bankCard}` : '',
-                meta?.manualProxyOnly ? '代理策略: 🔒 仅手动指定 IP（不参与自动分配）' : '',
-                b?.gcpBalance !== null && b?.gcpBalance !== undefined
-                  ? `GCP: ${b.gcpBalance < 0 ? '欠' : '余'}${formatCurrencyAmount(Math.abs(b.gcpBalance), gCur, { compact: true })}`
-                  : '',
-                b?.aisBalance !== null && b?.aisBalance !== undefined
-                  ? `AIS: ${b.aisBalance < 0 ? '欠' : '余'}${formatCurrencyAmount(Math.abs(b.aisBalance), aCur, { compact: true })}`
-                  : '',
-                wsLabel ? `分组: ${wsLabel}` : '',
-                life?.stage === 'attention' ? life.detail : ''
-              ].filter(Boolean)
-              const hasAttention = life?.stage === 'attention'
-              return (
-                <div
-                  key={s.id}
-                  className={`cd-acc-row-compact ${isSelected ? 'selected' : ''}`}
-                  title={tipParts.join('\n')}
-                  onClick={() => {
-                    if (!isEditing) void selectSession(s.id)
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation()
-                    setEditingId(s.id)
-                    setEditingName(s.name)
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    window.api.sessions.popupRowMenu({
-                      id: s.id,
-                      x: Math.round(e.clientX),
-                      y: Math.round(e.clientY),
-                      context: 'workbench'
-                    })
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-                    <span
-                      className={`cd-dot ${hasAttention ? 'cd-dot-red' : isLive ? 'cd-dot-green' : 'cd-dot-gray'}`}
-                      title={
-                        hasAttention
-                          ? life.detail
-                          : isLive
-                            ? 'LRU 运行中'
-                            : '已休眠'
-                      }
-                    />
-                    {isPinned && <span style={{ fontSize: 10, flexShrink: 0 }}>📌</span>}
-                    {isEditing ? (
-                      <input
-                        className="cd-input"
-                        style={{ height: 22, padding: '0 6px', fontSize: 11.5, flex: 1 }}
-                        value={editingName}
-                        autoFocus
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => setEditingName(e.target.value)}
-                        onBlur={() => void commitInlineRename()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void commitInlineRename()
-                          if (e.key === 'Escape') setEditingId(null)
-                        }}
-                      />
-                    ) : (
-                      <>
-                        <span className="cd-acc-name">{s.name}</span>
-                        {s.note && <span className="cd-acc-compact-note">· {s.note}</span>}
-                      </>
-                    )}
-                  </div>
-                </div>
-              )
-            }
-
-            return (
-              <div
-                key={s.id}
-                className={`cd-acc-card ${isWide ? 'wide' : ''} ${isSelected ? 'selected' : ''}`}
-                onClick={() => {
-                  if (!isEditing) void selectSession(s.id)
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  window.api.sessions.popupRowMenu({
-                    id: s.id,
-                    x: Math.round(e.clientX),
-                    y: Math.round(e.clientY),
-                    context: 'workbench'
-                  })
-                }}
-              >
-                <div className="cd-sb-row">
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      minWidth: 0,
-                      flex: 1
-                    }}
-                  >
-                    <span
-                      className={`cd-dot ${isLive ? 'cd-dot-green' : 'cd-dot-gray'}`}
-                      title={isLive ? 'LRU 运行中' : '休眠省内存（Cookie 完整保留）'}
-                    />
-                    {isEditing ? (
-                      <input
-                        className="cd-input"
-                        style={{ height: 22, padding: '0 6px', fontSize: 12 }}
-                        value={editingName}
-                        autoFocus
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => setEditingName(e.target.value)}
-                        onBlur={() => void commitInlineRename()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void commitInlineRename()
-                          if (e.key === 'Escape') setEditingId(null)
-                        }}
-                      />
-                    ) : (
-                      <>
-                        <span
-                          className="cd-acc-name"
-                          style={isWide ? { flexShrink: 0, maxWidth: '58%' } : undefined}
-                          title="双击或点铅笔自定义改名"
-                          onDoubleClick={(e) => {
-                            e.stopPropagation()
-                            setEditingId(s.id)
-                            setEditingName(s.name)
-                          }}
-                        >
-                          {s.name}
-                        </span>
-                        {isWide && (distinctEmail || s.note || s.pageTitle) && (
-                          <span
-                            className="cd-acc-inline-note cd-mono"
-                            title={[distinctEmail ? `邮箱: ${distinctEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ') || s.pageTitle || undefined}
-                          >
-                            {distinctEmail && (
-                              <span style={{ color: 'var(--cd-brand)', marginRight: s.note ? 6 : 0 }}>
-                                ✉ {distinctEmail}
-                              </span>
-                            )}
-                            {s.note ? `· ${s.note}` : !distinctEmail && s.pageTitle ? `· ${s.pageTitle}` : ''}
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                    {isWide && (
-                      <span
-                        className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}
-                        style={
-                          pxOffline
-                            ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)', cursor: 'pointer' }
-                            : pxOver || !boundPx
-                              ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
-                              : { cursor: 'pointer' }
-                        }
-                        title={
-                          meta?.manualProxyOnly
-                            ? '🔒 已锁定「仅手动指定 IP」（不参与自动/随机分配），点击手动指定或修改代理'
-                            : '点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）'
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          openProxyPicker(s.id)
-                        }}
-                      >
-                        {meta?.manualProxyOnly ? '🔒 ' : ''}
-                        {!boundPx
-                          ? meta?.allowDirectBypass
-                            ? '直连·免熔断'
-                            : '未绑代理'
-                          : pxOffline
-                            ? `⚠ ${boundPx.country} 离线`
-                            : pxOver
-                              ? `${boundPx.country}·超额 ${boundPx.boundCount}/${boundPx.maxBindings}`
-                              : `${boundPx.country}·${shortType} ${boundPx.boundCount}/${boundPx.maxBindings}`}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="cd-btn-icon"
-                      title="自定义修改窗口名称"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setEditingId(s.id)
-                        setEditingName(s.name)
-                      }}
-                    >
-                      <svg
-                        width="11"
-                        height="11"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                      >
-                        <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      className={`cd-btn-icon ${isPinned ? 'pinned' : ''}`}
-                      title={isPinned ? '已常驻（点击取消 Pin）' : 'Pin 常驻内存（防 LRU 自动休眠）'}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void togglePin(s.id)
-                      }}
-                    >
-                      <svg
-                        width="11"
-                        height="11"
-                        viewBox="0 0 24 24"
-                        fill={isPinned ? 'currentColor' : 'none'}
-                        stroke="currentColor"
-                        strokeWidth="2"
-                      >
-                        <path d="M12 17v5" />
-                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-
-                {!isWide && distinctEmail && (
-                  <div
-                    className="cd-mono"
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--cd-brand)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      cursor: 'pointer'
-                    }}
-                    title={`关联谷歌邮箱：${distinctEmail}（点击修改备注/邮箱/银行卡）`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      openNoteEditModal(s)
-                    }}
-                  >
-                    ✉ {distinctEmail}
-                  </div>
-                )}
-
-                {!isWide && (
-                  <div className="cd-acc-sub">
-                    <span
-                      className="cd-mono"
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      title={[distinctEmail ? `邮箱: ${distinctEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ') || s.pageTitle || undefined}
-                    >
-                      {s.note || (!distinctEmail ? s.pageTitle : '') || '点击打开右侧真浏览器'}
-                    </span>
-                    <span
-                      className={`cd-mini-tag cd-num ${boundPx && !pxOffline ? 'proxy' : ''}`}
-                      style={
-                        pxOffline
-                          ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)', cursor: 'pointer' }
-                          : pxOver || !boundPx
-                            ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)', cursor: 'pointer' }
-                            : { cursor: 'pointer' }
-                      }
-                      title={
-                        meta?.manualProxyOnly
-                          ? '🔒 已锁定「仅手动指定 IP」（不参与自动/随机分配），点击手动指定或修改代理'
-                          : '点击打开智能代理选择器（自动匹配或手动查看每条 IP 已绑数）'
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        openProxyPicker(s.id)
-                      }}
-                    >
-                      {meta?.manualProxyOnly ? '🔒 ' : ''}
-                      {!boundPx
-                        ? meta?.allowDirectBypass
-                          ? '直连·免熔断'
-                          : '未绑代理'
-                        : pxOffline
-                          ? `⚠ ${boundPx.country} 离线`
-                          : pxOver
-                            ? `${boundPx.country}·超额 ${boundPx.boundCount}/${boundPx.maxBindings}`
-                            : `${boundPx.country}·${shortType} ${boundPx.boundCount}/${boundPx.maxBindings}`}
-                    </span>
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                  {life?.stage === 'attention' &&
-                    life.nonDebtAttentionReasons.map((reason) => (
-                      <span
-                        key={reason}
-                        className="cd-mini-tag"
-                        style={{
-                          background: 'var(--cd-red-soft)',
-                          color: 'var(--cd-red)',
-                          fontWeight: 600
-                        }}
-                        title={life.detail}
-                      >
-                        ⚠ {reason}
-                      </span>
-                    ))}
-                  {statusFilter === 'crm_setup' && !meta?.bankCard && (
-                    <span
-                      className="cd-mini-tag"
-                      style={{
-                        background: 'var(--cd-amber-soft)',
-                        color: 'var(--cd-amber)',
-                        cursor: 'pointer'
-                      }}
-                      title="该账号尚未填写绑定银行卡，点击立即补充"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        openNoteEditModal(s)
-                      }}
-                    >
-                      + 待填银行卡
-                    </span>
-                  )}
-                  {b?.gcpBalance !== null && b?.gcpBalance !== undefined && (
-                    <span
-                      className="cd-mini-tag cd-num"
-                      style={
-                        b.gcpBalance < 0
-                          ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
-                          : { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                      }
-                      title={`GCP 原始值 (${gCur}): ${b.gcpRawText ?? '—'}`}
-                    >
-                      GCP{' '}
-                      {b.gcpBalance < 0
-                        ? `欠${formatCurrencyAmount(Math.abs(b.gcpBalance), gCur, { compact: true })}`
-                        : `余${formatCurrencyAmount(b.gcpBalance, gCur, { compact: true })}`}
-                    </span>
-                  )}
-                  {b?.aisBalance !== null && b?.aisBalance !== undefined && (
-                    <span
-                      className="cd-mini-tag cd-num"
-                      style={
-                        b.aisBalance < 0
-                          ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
-                          : { background: 'var(--cd-ais-soft)', color: 'var(--cd-ais)' }
-                      }
-                      title={`AI Studio 原始值 (${aCur}): ${b.aisRawText ?? '—'}`}
-                    >
-                      AIS{' '}
-                      {b.aisBalance < 0
-                        ? `欠${formatCurrencyAmount(Math.abs(b.aisBalance), aCur, { compact: true })}`
-                        : `余${formatCurrencyAmount(b.aisBalance, aCur, { compact: true })}`}
-                    </span>
-                  )}
-                  {b?.gcpTrialRemaining !== null &&
-                    b?.gcpTrialRemaining !== undefined &&
-                    b.gcpTrialRemaining > 0 && (
-                      <span
-                        className="cd-mini-tag cd-num"
-                        style={
-                          trialUsd < 30
-                            ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
-                            : { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                        }
-                      >
-                        赠{formatCurrencyAmount(b.gcpTrialRemaining, gCur, { compact: true, decimals: 0 })}
-                      </span>
-                    )}
-                  {(() => {
-                    const isVtActive =
-                      vtApiState &&
-                      vtApiState.sessionId === s.id &&
-                      vtApiState.status !== 'cancelled' &&
-                      vtApiState.status !== 'failed' &&
-                      vtApiState.status !== 'idle'
-                    const vtRec = vtApiRecords[s.id]
-                    if (isVtActive && vtApiState.status === 'paused') {
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{ background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }}
-                          title={vtApiState.statusMessage}
-                        >
-                          VT已暂停
-                        </span>
-                      )
-                    }
-                    if (
-                      isVtActive &&
-                      vtApiState.status !== 'created' &&
-                      vtApiState.status !== 'created_syncing' &&
-                      vtApiState.status !== 'verified_call' &&
-                      vtApiState.status !== 'verified_manual'
-                    ) {
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{ background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }}
-                          title={vtApiState.statusMessage}
-                        >
-                          VT执行中
-                        </span>
-                      )
-                    }
-                    if (vtRec) {
-                      const verified =
-                        vtRec.verificationStatus === 'verified_call' ||
-                        vtRec.verificationStatus === 'verified_manual'
-                      const syncing = vtRec.verificationStatus === 'created_syncing'
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{
-                            cursor: 'pointer',
-                            ...(verified
-                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                              : syncing
-                                ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
-                                : { background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' })
-                          }}
-                          title={`项目 ${vtRec.projectId} · ${vtRec.displayName}\n点击展开/收起顶部凭证交付栏`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            if (s.id === activeId) {
-                              toggleVtCredBarOpen()
-                            } else {
-                              void selectSession(s.id)
-                              setVtCredBarOpen(true)
-                            }
-                          }}
-                        >
-                          {verified ? 'VT已测通' : syncing ? 'VT同步中' : 'VT已创建'}
-                        </span>
-                      )
-                    }
-                    return null
-                  })()}
-                  {(() => {
-                    const isSaForSession =
-                      vtSaState &&
-                      vtSaState.sessionId === s.id &&
-                      vtSaState.status !== 'cancelled' &&
-                      vtSaState.status !== 'failed' &&
-                      vtSaState.status !== 'idle'
-                    const saList = vtSaRecords[s.id] ?? []
-                    if (
-                      isSaForSession &&
-                      (vtSaState.status === 'paused' || vtSaState.status === 'pending_readback')
-                    ) {
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{ background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }}
-                          title={vtSaState.statusMessage}
-                        >
-                          SA待处理
-                        </span>
-                      )
-                    }
-                    if (isSaForSession && vtSaState.status === 'key_created_file_missing') {
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{ background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }}
-                          title={vtSaState.statusMessage}
-                        >
-                          SA未收件
-                        </span>
-                      )
-                    }
-                    if (
-                      isSaForSession &&
-                      vtSaState.status !== 'downloaded' &&
-                      vtSaState.status !== 'verified_call'
-                    ) {
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{ background: 'rgba(139,92,246,0.18)', color: 'var(--cd-purple)' }}
-                          title={vtSaState.statusMessage}
-                        >
-                          SA生成中
-                        </span>
-                      )
-                    }
-                    if (saList.length > 0) {
-                      const verifiedCount = saList.filter((r) => r.deliveryStatus === 'verified_call').length
-                      return (
-                        <span
-                          className="cd-mini-tag"
-                          style={{
-                            cursor: 'pointer',
-                            ...(verifiedCount > 0
-                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                              : { background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' })
-                          }}
-                          title={`${saList.map((r) => `${r.projectId}: ${r.fileName}`).join('\n')}\n点击展开/收起顶部 JSON 交付栏`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            if (s.id === activeId) {
-                              toggleVtCredBarOpen()
-                            } else {
-                              void selectSession(s.id)
-                              setVtCredBarOpen(true)
-                            }
-                          }}
-                        >
-                          {saList.length > 1 ? `JSON×${saList.length}` : verifiedCount > 0 ? 'JSON已测通' : 'JSON已下载'}
-                        </span>
-                      )
-                    }
-                    return null
-                  })()}
-                  <span className={`cd-mini-tag ${isLive ? 'live' : ''}`}>
-                    {isLive ? '运行中' : '已休眠'}
-                  </span>
-                  {meta?.bankCard && (() => {
-                    const cardKey = normalizeCardKey(meta.bankCard)
-                    const sameCount = cardKey ? (cardUsageMap.get(cardKey) ?? 1) : 1
-                    return (
-                      <>
-                        <span
-                          className="cd-mini-tag card cd-mono"
-                          title={`绑定银行卡：${meta.bankCard}（点击编辑备注与银行卡）`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openNoteEditModal(s)
-                          }}
-                        >
-                          💳 {meta.bankCard}
-                        </span>
-                        {sameCount > 1 && (
-                          <span
-                            className="cd-mini-tag card-shared cd-num"
-                            title={`共有 ${sameCount} 个账号绑定了相同银行卡（注意关联风控）`}
-                          >
-                            同卡×{sameCount}
-                          </span>
-                        )}
-                      </>
-                    )
-                  })()}
-                  {wsLabel && <span className="cd-mini-tag">{wsLabel}</span>}
-                </div>
-              </div>
-            )
-          })
-        )}
-      </div>
-
-      {/* 左侧底部分页栏（拉宽时自动单行紧凑排布且常驻显示，支持 10/20/50/100/200 条每页与页码直达） */}
-      <PaginationBar
-        compact
-        singleRow={isWide}
-        total={visibleSessions.length}
-        page={safePage}
-        pageSize={pageSize}
-        pageSizeOptions={[10, 20, 50, 100, 200]}
-        alwaysShow={isWide || visibleSessions.length > 10}
-        unitLabel="个"
-        onPageChange={setPage}
-        onPageSizeChange={(sz) => {
-          setPageSize(sz)
-          setPage(1)
-        }}
-      />
-
-      {sharedModals}
-    </aside>
   )
 }

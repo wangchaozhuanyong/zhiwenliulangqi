@@ -183,13 +183,17 @@ export async function registerCloudDockModules(deps: {
   const twoFa = createTwoFaModule({
     storage,
     getMainWindow: deps.getMainWindow,
-    getActiveWebContents: () => deps.registry.getPreferredFillWebContents()
+    getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
+    getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
+    focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 
   const address = createAddressModule({
     storage,
     getMainWindow: deps.getMainWindow,
-    getActiveWebContents: () => deps.registry.getPreferredFillWebContents()
+    getActiveWebContents: () => deps.registry.getPreferredFillWebContents(),
+    getTargetRunningBrowser: (preferredSessionId) => antiLeak.getRunningInstance(preferredSessionId),
+    focusRunningBrowser: (sessionId) => antiLeak.focusExternal(sessionId)
   })
 
   settings.registerIpc()
@@ -227,6 +231,7 @@ export async function registerCloudDockModules(deps: {
       vtSaRecords: { ...db.vtSaRecords },
       twoFaItems: twoFa.listLive(),
       savedAddresses: address.listSaved(),
+      runningBrowsers: antiLeak.listRunning(),
       telegramConfig: telegram.getConfigSync(),
       telegramLogs: telegram.listLogsSync()
     }
@@ -256,6 +261,7 @@ export async function registerCloudDockModules(deps: {
       return proxyBridge.applyForSession(sessionId)
     },
     onSessionsDeleted: (ids: string[]) => {
+      void antiLeak.onSessionsDeleted(ids)
       for (const id of ids) proxyBridge.disposeSession(id)
       vtApi.onSessionsDeleted(ids)
       vtSa.onSessionsDeleted(ids)

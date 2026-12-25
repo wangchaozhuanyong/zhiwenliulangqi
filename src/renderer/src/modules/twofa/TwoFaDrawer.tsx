@@ -81,8 +81,8 @@ const CountdownRing = memo(function CountdownRing({
 
 export default function TwoFaDrawer(): React.JSX.Element {
   const { message } = AntdApp.useApp()
-  const activeView = useCloudDockStore((s) => s.activeView)
   const items = useCloudDockStore((s) => s.twoFaItems)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
   const setTwoFaDrawerOpen = useCloudDockStore((s) => s.setTwoFaDrawerOpen)
   const refreshTwoFa = useCloudDockStore((s) => s.refreshTwoFa)
   const previewTwoFa = useCloudDockStore((s) => s.previewTwoFa)
@@ -156,8 +156,12 @@ export default function TwoFaDrawer(): React.JSX.Element {
 
   const refreshingRolloverRef = useRef(false)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const canFill = activeView === 'workbench' && Boolean(activeSessionId)
+  const canFill = runningBrowsers.length > 0
   const sessionNameMap = useMemo(() => new Map(sessions.map((s) => [s.id, s.name])), [sessions])
+  const primaryRunningBrowser = runningBrowsers[0] ?? null
+  const primaryRunningName = primaryRunningBrowser
+    ? (sessionNameMap.get(primaryRunningBrowser.sessionId) ?? primaryRunningBrowser.sessionId)
+    : ''
 
   const sessionOptions = useMemo(() => {
     const ordered = activeSessionId
@@ -714,6 +718,27 @@ export default function TwoFaDrawer(): React.JSX.Element {
             </svg>
           </button>
         </div>
+      </div>
+
+      {/* 真内核跨 iframe 一键填入目标状态条 */}
+      <div
+        style={{
+          padding: '5px 12px',
+          fontSize: 11,
+          borderBottom: '1px solid var(--cd-border-subtle)',
+          background: primaryRunningBrowser ? 'var(--cd-green-soft)' : 'var(--cd-bg-subtle)',
+          color: primaryRunningBrowser ? 'var(--cd-green)' : 'var(--cd-text-muted)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6
+        }}
+      >
+        <span className={`cd-dot ${primaryRunningBrowser ? 'cd-dot-green' : 'cd-dot-gray'}`} />
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {primaryRunningBrowser
+            ? `一键填入目标：${primaryRunningName}（支持跨源 iframe）`
+            : '启动任意真内核环境后，点「填入」可直填网页（未启动时自动复制）'}
+        </span>
       </div>
 
       {/* 顶部即时查码区：全宽 2 行舒展粘贴框 + 单行不折行出码与保存卡片 */}

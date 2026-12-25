@@ -13,6 +13,8 @@ import {
   type AccountMeta,
   type AddressCountryOption,
   type AddressProfileData,
+  type ArrangeExternalWindowsMode,
+  type ArrangeExternalWindowsResult,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
   type BatchImportAccountsPayload,
@@ -26,6 +28,7 @@ import {
   type BindProxyPayload,
   type BindProxyResult,
   type CleanupOrphanPartitionsResult,
+  type CloseExternalBrowserResult,
   type CloudDockBootstrapSnapshot,
   type CloudDockSettings,
   type CollectorConfig,
@@ -46,6 +49,9 @@ import {
   type LaunchExternalBrowserResult,
   type LruLifecycleSnapshot,
   type ManualUpsertBillingPayload,
+  type MigrateLegacyCookiesResult,
+  type OpenUrlInExternalPayload,
+  type OpenUrlInExternalResult,
   type PreviewTwoFaPayload,
   type PreviewTwoFaResult,
   type ProxyHealthStatus,
@@ -53,6 +59,7 @@ import {
   type ProxyProbeResult,
   type QuickLinkItem,
   type ReadActivePageBillingResult,
+  type RunningBrowserWindowInfo,
   type RefreshExchangeRatesResult,
   type RevealTwoFaSecretResult,
   type RotateSessionIpResult,
@@ -151,9 +158,17 @@ export interface CloudDockPreloadApi {
     getSessionEnv: (sessionId: string) => Promise<SessionEnvProfile>
     inspectKernel: (customPath?: string) => Promise<ExternalKernelCheckResult>
     launchExternal: (payload: LaunchExternalBrowserPayload) => Promise<LaunchExternalBrowserResult>
+    listRunning: () => Promise<RunningBrowserWindowInfo[]>
+    closeExternal: (sessionId: string) => Promise<CloseExternalBrowserResult>
+    closeAllExternal: () => Promise<CloseExternalBrowserResult>
+    focusExternal: (sessionId: string) => Promise<boolean>
+    openUrlInExternal: (payload: OpenUrlInExternalPayload) => Promise<OpenUrlInExternalResult>
+    arrangeWindows: (mode: ArrangeExternalWindowsMode) => Promise<ArrangeExternalWindowsResult>
+    migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
     syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
     importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
     onCookiesSynced: (callback: (result: SyncExternalCookiesResult) => void) => () => void
+    onRunningChanged: (callback: (items: RunningBrowserWindowInfo[]) => void) => () => void
   }
   billing: {
     listLatest: () => Promise<Record<string, BillingSnapshot>>
@@ -334,6 +349,17 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       inspectKernel: (customPath) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.inspectKernel, customPath),
       launchExternal: (payload) => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.launchExternal, payload),
+      listRunning: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.listRunning),
+      closeExternal: (sessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.closeExternal, sessionId),
+      closeAllExternal: () => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.closeAllExternal),
+      focusExternal: (sessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.focusExternal, sessionId),
+      openUrlInExternal: (payload) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.openUrlInExternal, payload),
+      arrangeWindows: (mode) => ipcRenderer.invoke(ANTI_LEAK_CHANNELS.arrangeWindows, mode),
+      migrateLegacyCookies: (sessionId) =>
+        ipcRenderer.invoke(ANTI_LEAK_CHANNELS.migrateLegacyCookies, sessionId),
       syncExternalCookies: (sessionId) =>
         ipcRenderer.invoke(ANTI_LEAK_CHANNELS.syncExternalCookies, sessionId),
       importRawCookies: (payload) =>
@@ -344,6 +370,13 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
         }
         ipcRenderer.on(ANTI_LEAK_CHANNELS.cookiesSynced, listener)
         return () => ipcRenderer.removeListener(ANTI_LEAK_CHANNELS.cookiesSynced, listener)
+      },
+      onRunningChanged: (callback) => {
+        const listener = (_event: IpcRendererEvent, items: RunningBrowserWindowInfo[]): void => {
+          callback(items)
+        }
+        ipcRenderer.on(ANTI_LEAK_CHANNELS.runningChanged, listener)
+        return () => ipcRenderer.removeListener(ANTI_LEAK_CHANNELS.runningChanged, listener)
       }
     },
     billing: {

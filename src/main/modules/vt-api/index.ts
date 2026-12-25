@@ -28,7 +28,6 @@ import {
   type VtApiTaskState,
   type VtApiTaskStatus
 } from '../../../shared/modules'
-import { WINDOW_ID_MAIN } from '../../../shared/browser'
 import { SESSION_ID_RE } from '../../../shared/sessions'
 import type { ResolvedTheme } from '../../../shared/appearance'
 import type { SessionBrowserRegistry } from '../../browser/registry'
@@ -144,6 +143,7 @@ export function createVtApiModule(deps: {
 }): VtApiModule {
   const guard = new VtApiSessionGuard({
     registry: deps.registry,
+    antiLeak: deps.antiLeak,
     getMainWindow: deps.getMainWindow
   })
 
@@ -341,22 +341,20 @@ export function createVtApiModule(deps: {
 
     const originPid = extractProjectIdFromUrl(binding.originTabUrl)
 
-    // 同步汇总本账号会话已打开的所有 Google Cloud 控制台标签中的 ?project= 线索（解决个人 Gmail 号无组织时 /cloud-resource-manager 表格为空导致找不到当前已开项目的痛点）
+    // 同步汇总本账号真内核浏览器已打开的所有 Google Cloud 控制台标签中的 ?project= 线索
     const openTabProjects = new Map<string, { projectId: string; name: string }>()
-    const sessionSnap = deps.registry.getSessionSnapshot(currentTask.sessionId, WINDOW_ID_MAIN)
-    if (sessionSnap) {
-      for (const tabItem of sessionSnap.tabs) {
-        const pid = extractProjectIdFromUrl(tabItem.url)
-        if (!pid || openTabProjects.has(pid)) continue
-        const cleanTitle = (tabItem.title || '')
-          .replace(/\s*[–—-]\s*Google Cloud.*$/i, '')
-          .replace(/^(?:API\s*密钥|Gemini\s*平台|信息中心|结算|IAM\s*和管理|Dashboard|Billing)\s*[–—-]\s*/i, '')
-          .trim()
-        openTabProjects.set(pid, {
-          projectId: pid,
-          name: cleanTitle && cleanTitle.length <= 60 ? cleanTitle : pid
-        })
-      }
+    const liveTabHints = await guard.listOpenTabHints(currentTask.sessionId)
+    for (const tabItem of liveTabHints) {
+      const pid = extractProjectIdFromUrl(tabItem.url)
+      if (!pid || openTabProjects.has(pid)) continue
+      const cleanTitle = (tabItem.title || '')
+        .replace(/\s*[–—-]\s*Google Cloud.*$/i, '')
+        .replace(/^(?:API\s*密钥|Gemini\s*平台|信息中心|结算|IAM\s*和管理|Dashboard|Billing)\s*[–—-]\s*/i, '')
+        .trim()
+      openTabProjects.set(pid, {
+        projectId: pid,
+        name: cleanTitle && cleanTitle.length <= 60 ? cleanTitle : pid
+      })
     }
 
     let discovery = null as Awaited<ReturnType<typeof inspectProjectsOnConsole>> | null

@@ -112,6 +112,11 @@ export function createCloudDockAccountsModule(deps: {
       if (typeof payload.manualProxyOnly === 'boolean') {
         entry.manualProxyOnly = payload.manualProxyOnly
       }
+      if (payload.kernelMode === 'fingerprint' || payload.kernelMode === 'genuine_chrome') {
+        entry.kernelMode = payload.kernelMode
+      } else if (payload.kernelMode === null) {
+        delete entry.kernelMode
+      }
       if (
         payload.accountStatus === 'active' ||
         payload.accountStatus === 'need_login' ||

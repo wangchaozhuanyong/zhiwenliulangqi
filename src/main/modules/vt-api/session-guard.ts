@@ -1,5 +1,5 @@
-// Vertex API Key 自动化：会话隔离切换、专用任务标签创建与四元组硬锁守护
-// 严格锁定 { sessionId, windowId, tabId, webContentsId }；任何切号/切标签/关标签/域漂移立即触发安全暂停。
+// Vertex API Key / Service Account JSON 自动化：真内核浏览器会话锁定、专用任务标签与 CDP 硬锁守护
+// 严格锁定 { sessionId, cdpPort, tabId }；遇身份重验/域漂移/关标签立即触发安全暂停，任务结束断开 CDP 零残留。
 
 import type { BrowserWindow, WebContents } from 'electron'
 import { WINDOW_ID_MAIN } from '../../../shared/browser'
@@ -7,6 +7,16 @@ import { SESSIONS_CHANNELS, SESSION_ID_RE } from '../../../shared/sessions'
 import type { VtApiPauseReason } from '../../../shared/modules'
 import type { SessionBrowserRegistry } from '../../browser/registry'
 import { loadSnapshot, mutateSnapshot } from '../../store'
+import type { AntiLeakModule } from '../anti-leak'
+import {
+  activateCdpTab,
+  connectCdpPage,
+  createCdpTab,
+  createCdpWebContentsAdapter,
+  listCdpPageTargets,
+  waitForCdpBrowserWsUrl,
+  type CdpPageClient
+} from '../cdp-adapter'
 import {
   extractProjectIdFromUrl,
   isGoogleAuthUrl,
@@ -18,12 +28,14 @@ export interface LockedTaskBinding {
   windowId: string
   tabId: string
   webContentsId: number
-  /** 启动前该会话原激活页 URL（只读线索，用于项目 ID 初判；绝不修改用户原有标签） */
+  cdpPort: number
+  /** 启动前该账号真内核浏览器已开标签中的 URL 线索（用于项目 ID 初判；绝不修改用户原有标签） */
   originTabUrl: string
 }
 
 export interface SessionGuardDeps {
   registry: SessionBrowserRegistry
+  antiLeak: AntiLeakModule
   getMainWindow: () => BrowserWindow | null
 }
 
@@ -39,12 +51,14 @@ export function assertMainWindowSender(
   return main
 }
 
-/** 等待当前会话异步激活落地（switchSession 内部含代理桥异步准备链，必须等 activeSessionId 真正收敛） */
-async function switchAndAwaitSession(
+/** 校验目标账号存在性、同步高亮管理台选中行，并确保其真内核浏览器已就绪 */
+async function ensureRealBrowserForSession(
   deps: SessionGuardDeps,
-  sessionId: string,
-  timeoutMs = 15_000
-): Promise<{ ok: boolean; accountName: string; error?: string }> {
+  sessionId: string
+): Promise<
+  | { ok: true; accountName: string; cdpPort: number }
+  | { ok: false; accountName: string; error: string }
+> {
   if (!SESSION_ID_RE.test(sessionId)) {
     return { ok: false, accountName: sessionId, error: '目标会话 ID 格式非法' }
   }
@@ -52,10 +66,10 @@ async function switchAndAwaitSession(
   const snap = await loadSnapshot()
   const target = snap.sessions.find((s) => s.id === sessionId)
   if (!target) {
-    return { ok: false, accountName: sessionId, error: '目标谷歌账号会话不存在或已被删除' }
+    return { ok: false, accountName: sessionId, error: '目标谷歌账号环境不存在或已被删除' }
   }
 
-  // 1. 落盘激活位并广播给渲染层左侧卡片选中态
+  // 1. 落盘激活位并广播给渲染层管理台高亮选中行
   const updated = await mutateSnapshot((db) => {
     const found = db.sessions.find((s) => s.id === sessionId)
     if (!found) return db
@@ -71,54 +85,34 @@ async function switchAndAwaitSession(
     mainWin.webContents.send(SESSIONS_CHANNELS.changed, updated)
   }
 
-  // 2. 触发并等待主进程浏览器注册表真正切到目标会话（包含休眠恢复与代理挂载）
-  if (deps.registry.getActiveSessionId() !== sessionId) {
-    let settled = false
-    const waitPromise = new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        off()
-        resolve(deps.registry.getActiveSessionId() === sessionId)
-      }, timeoutMs)
-
-      const off = deps.registry.onBrowserLifecycle((kind, sid) => {
-        if (settled) return
-        if (kind === 'session-switched' && sid === sessionId) {
-          settled = true
-          clearTimeout(timer)
-          off()
-          resolve(true)
-        }
-      })
-    })
-
-    const maybePromise = deps.registry.switchSession(sessionId)
-    if (maybePromise && typeof maybePromise.then === 'function') {
-      await maybePromise.catch(() => undefined)
-    }
-
-    if (deps.registry.getActiveSessionId() !== sessionId) {
-      await waitPromise
-    }
-  }
-
-  if (deps.registry.getActiveSessionId() !== sessionId) {
+  // 2. 启动或复用该账号的真实内核浏览器（自动校验硬熔断 + 本地代理桥 + 独立 Profile）
+  const launched = await deps.antiLeak.launchExternal({ sessionId, mode: 'auto' })
+  if (!launched.ok || !launched.cdpPort) {
     return {
       ok: false,
       accountName: target.name,
-      error: '切换到目标账号会话超时或会话正处于克隆/导入锁定状态，请稍后重试'
+      error: launched.error || '无法启动目标账号的真内核浏览器'
     }
   }
 
-  return { ok: true, accountName: target.name }
+  const wsReady = await waitForCdpBrowserWsUrl(launched.cdpPort, 8000)
+  if (!wsReady) {
+    return {
+      ok: false,
+      accountName: target.name,
+      error: '真内核浏览器 CDP 控制端口未就绪，请重试'
+    }
+  }
+
+  return { ok: true, accountName: target.name, cdpPort: launched.cdpPort }
 }
 
 export class VtApiSessionGuard {
   private binding: LockedTaskBinding | null = null
+  private activePage: CdpPageClient | null = null
+  private activeAdapter: ReturnType<typeof createCdpWebContentsAdapter> | null = null
   private suppressDriftUntil = 0
-  private unsubLifecycle: (() => void) | null = null
-  private detachWcListeners: (() => void) | null = null
+  private detachWatchers: (() => void) | null = null
   private onDriftCallback: ((reason: VtApiPauseReason, detail?: string) => void) | null = null
 
   constructor(private readonly deps: SessionGuardDeps) {}
@@ -129,11 +123,22 @@ export class VtApiSessionGuard {
 
   /** 内部受控导航/建标签窗口期短时抑制误判（仅屏蔽自身发起的合法动作） */
   withControlledAction<T>(fn: () => T): T {
-    this.suppressDriftUntil = Date.now() + 900
+    this.suppressDriftUntil = Date.now() + 1200
     return fn()
   }
 
-  /** 绑定并启动目标会话 + 在该会话右侧新开任务专用标签（保留原有账单/业务标签） */
+  /** 读取当前账号真内核浏览器里已打开的全部标签 URL/标题线索（只读，绝不干扰用户标签） */
+  async listOpenTabHints(sessionId: string): Promise<Array<{ url: string; title: string }>> {
+    const cdpPort =
+      (this.binding?.sessionId === sessionId ? this.binding.cdpPort : null) ??
+      this.deps.antiLeak.getRunningInstance(sessionId)?.cdpPort ??
+      null
+    if (!cdpPort) return []
+    const tabs = await listCdpPageTargets(cdpPort, 2200)
+    return tabs.map((t) => ({ url: t.url, title: t.title }))
+  }
+
+  /** 绑定并启动目标账号真内核浏览器 + 新开任务专用标签（保留用户原有业务标签） */
   async lockSessionAndOpenTaskTab(
     sessionId: string,
     initialUrl: string,
@@ -143,53 +148,59 @@ export class VtApiSessionGuard {
     | { ok: false; accountName: string; error: string }
   > {
     this.release()
-    const switched = await switchAndAwaitSession(this.deps, sessionId)
-    if (!switched.ok) {
-      return { ok: false, accountName: switched.accountName, error: switched.error || '切换会话失败' }
+    const ready = await ensureRealBrowserForSession(this.deps, sessionId)
+    if (!ready.ok) {
+      return { ok: false, accountName: ready.accountName, error: ready.error }
     }
 
-    // 采集原激活标签的 URL 作为候选项目 ID 线索，但不改写/不占用原标签
-    const existingActiveWc = this.deps.registry.getActiveWebContents(WINDOW_ID_MAIN)
+    const { cdpPort, accountName } = ready
+    const existingTabs = await listCdpPageTargets(cdpPort, 2500)
     const originTabUrl =
-      existingActiveWc && !existingActiveWc.isDestroyed() ? existingActiveWc.getURL() : ''
+      existingTabs.find((t) => extractProjectIdFromUrl(t.url))?.url ??
+      existingTabs.find((t) => /^https?:\/\//i.test(t.url))?.url ??
+      ''
 
-    // 在同一目标会话右侧新开专用任务标签，完整保留原有账单页与业务标签
-    const snapAfterNew = this.withControlledAction(() =>
-      this.deps.registry.newTab(initialUrl, WINDOW_ID_MAIN)
-    )
-    const newTabId = snapAfterNew.activeTabId
-    if (!newTabId || snapAfterNew.sessionId !== sessionId) {
+    this.suppressDriftUntil = Date.now() + 2000
+    const newTabId = await createCdpTab(cdpPort, initialUrl, { activate: true })
+    if (!newTabId) {
       return {
         ok: false,
-        accountName: switched.accountName,
-        error: '在目标会话中创建专用任务标签失败'
+        accountName,
+        error: '在真内核浏览器中创建专用任务标签失败'
       }
     }
 
-    const wc = this.deps.registry.getSessionTabWebContents(sessionId, newTabId, WINDOW_ID_MAIN)
-    if (!wc || wc.isDestroyed()) {
+    const page = await connectCdpPage(cdpPort, newTabId, 6000)
+    if (!page) {
       return {
         ok: false,
-        accountName: switched.accountName,
-        error: '无法获取目标会话任务标签的受控 WebContents'
+        accountName,
+        error: '无法连接到真内核浏览器专用任务标签'
       }
     }
+
+    const adapter = createCdpWebContentsAdapter(page)
+    await adapter.refreshUrl()
 
     const binding: LockedTaskBinding = {
       sessionId,
       windowId: WINDOW_ID_MAIN,
       tabId: newTabId,
-      webContentsId: wc.id,
+      webContentsId: 0,
+      cdpPort,
       originTabUrl
     }
+    this.activePage = page
+    this.activeAdapter = adapter
     this.binding = binding
     this.onDriftCallback = onDrift
-    this.attachWatchers(binding, wc)
+    this.attachWatchers(binding, page, adapter.wc)
+    void this.deps.antiLeak.focusExternal(sessionId).catch(() => undefined)
 
-    return { ok: true, binding, accountName: switched.accountName }
+    return { ok: true, binding, accountName }
   }
 
-  /** 暂停恢复时重新校验会话与四元组；若标签被关则在原会话按给定安全 URL 重建专用标签 */
+  /** 暂停恢复时重新校验真内核浏览器与任务标签；若标签被关则在原真内核实例重建专用标签 */
   async relockForResume(
     sessionId: string,
     fallbackUrl: string,
@@ -197,82 +208,74 @@ export class VtApiSessionGuard {
   ): Promise<{ ok: true; binding: LockedTaskBinding } | { ok: false; error: string }> {
     const prev = this.binding
     this.detachWatchersOnly()
+    this.disposeAdapterOnly()
 
-    const switched = await switchAndAwaitSession(this.deps, sessionId)
-    if (!switched.ok) {
-      return { ok: false, error: switched.error || '切回目标账号会话失败' }
+    const ready = await ensureRealBrowserForSession(this.deps, sessionId)
+    if (!ready.ok) {
+      return { ok: false, error: ready.error }
     }
 
-    // 恢复前先读取该会话当前激活标签 URL：若用户按提示在右侧手动打开了目标项目页再点「继续」，吸收其最新项目线索
-    const currentActiveBeforeSwitch = this.deps.registry.getActiveWebContents(WINDOW_ID_MAIN)
-    const freshActiveUrl =
-      currentActiveBeforeSwitch && !currentActiveBeforeSwitch.isDestroyed()
-        ? currentActiveBeforeSwitch.getURL()
-        : ''
-    const resolvedOriginUrl = extractProjectIdFromUrl(freshActiveUrl)
-      ? freshActiveUrl
-      : prev?.originTabUrl || freshActiveUrl
+    const { cdpPort } = ready
+    const liveTabs = await listCdpPageTargets(cdpPort, 2500)
+    const freshProjectUrl = liveTabs.find((t) => extractProjectIdFromUrl(t.url))?.url ?? ''
+    const resolvedOriginUrl = freshProjectUrl || prev?.originTabUrl || ''
 
-    let tabId = prev && prev.sessionId === sessionId ? prev.tabId : null
-    let wc = tabId
-      ? this.deps.registry.getSessionTabWebContents(sessionId, tabId, WINDOW_ID_MAIN)
-      : null
-
-    if (tabId && wc && !wc.isDestroyed()) {
-      // 聚焦回原锁定标签
-      this.withControlledAction(() => {
-        this.deps.registry.switchTab(tabId!, WINDOW_ID_MAIN)
-      })
-    } else {
-      // 原任务标签被关闭或已销毁：在原会话右侧重新开受控任务标签
-      const snap = this.withControlledAction(() =>
-        this.deps.registry.newTab(fallbackUrl, WINDOW_ID_MAIN)
-      )
-      tabId = snap.activeTabId
-      wc = tabId
-        ? this.deps.registry.getSessionTabWebContents(sessionId, tabId, WINDOW_ID_MAIN)
+    let tabId =
+      prev && prev.sessionId === sessionId && liveTabs.some((t) => t.id === prev.tabId)
+        ? prev.tabId
         : null
+
+    this.suppressDriftUntil = Date.now() + 2000
+    if (tabId) {
+      await activateCdpTab(cdpPort, tabId)
+    } else {
+      tabId = await createCdpTab(cdpPort, fallbackUrl, { activate: true })
     }
 
-    if (!tabId || !wc || wc.isDestroyed()) {
-      return { ok: false, error: '无法恢复目标账号的任务标签页' }
+    if (!tabId) {
+      return { ok: false, error: '无法恢复真内核浏览器中的任务标签页' }
     }
+
+    const page = await connectCdpPage(cdpPort, tabId, 6000)
+    if (!page) {
+      return { ok: false, error: '无法重连真内核浏览器任务标签页' }
+    }
+
+    const adapter = createCdpWebContentsAdapter(page)
+    await adapter.refreshUrl()
 
     const nextBinding: LockedTaskBinding = {
       sessionId,
       windowId: WINDOW_ID_MAIN,
       tabId,
-      webContentsId: wc.id,
+      webContentsId: 0,
+      cdpPort,
       originTabUrl: resolvedOriginUrl
     }
+    this.activePage = page
+    this.activeAdapter = adapter
     this.binding = nextBinding
     this.onDriftCallback = onDrift
-    this.attachWatchers(nextBinding, wc)
+    this.attachWatchers(nextBinding, page, adapter.wc)
+    void this.deps.antiLeak.focusExternal(sessionId).catch(() => undefined)
     return { ok: true, binding: nextBinding }
   }
 
-  /** 每次导航、读取或点击前的强边界断言：校验会话、四元组、Google 官方 HTTPS 域与项目 ID */
+  /** 每次导航、读取或点击前的强边界断言：校验连接、Google 官方 HTTPS 域与项目 ID */
   assertReadyForAction(opts?: {
     requireOfficialConsole?: boolean
     expectedProjectId?: string | null
   }): { ok: true; wc: WebContents; binding: LockedTaskBinding } | { ok: false; reason: VtApiPauseReason; detail: string } {
     const b = this.binding
-    if (!b) {
-      return { ok: false, reason: 'tab_closed', detail: '未锁定任务标签' }
+    const adapter = this.activeAdapter
+    if (!b || !adapter) {
+      return { ok: false, reason: 'tab_closed', detail: '未锁定真内核任务标签' }
     }
-    if (this.deps.registry.getActiveSessionId() !== b.sessionId) {
-      return { ok: false, reason: 'session_switched', detail: '当前激活账号已切换' }
-    }
-    const snap = this.deps.registry.getSessionSnapshot(b.sessionId, b.windowId)
-    if (!snap || snap.activeTabId !== b.tabId) {
-      return { ok: false, reason: 'tab_switched', detail: '当前标签已切离锁定任务标签' }
-    }
-    const wc = this.deps.registry.getSessionTabWebContents(b.sessionId, b.tabId, b.windowId)
-    if (!wc || wc.isDestroyed() || wc.id !== b.webContentsId) {
-      return { ok: false, reason: 'tab_closed', detail: '锁定任务标签已关闭或句柄变更' }
+    if (adapter.wc.isDestroyed()) {
+      return { ok: false, reason: 'tab_closed', detail: '真内核任务标签或浏览器窗口已关闭' }
     }
 
-    const currentUrl = wc.getURL() || ''
+    const currentUrl = adapter.wc.getURL() || ''
     if (opts?.requireOfficialConsole) {
       if (isGoogleAuthUrl(currentUrl)) {
         const lower = currentUrl.toLowerCase()
@@ -309,7 +312,7 @@ export class VtApiSessionGuard {
       }
     }
 
-    return { ok: true, wc, binding: b }
+    return { ok: true, wc: adapter.wc, binding: b }
   }
 
   /** 安全导航锁定标签页（仅允许官方 console.cloud.google.com HTTPS 域） */
@@ -323,99 +326,77 @@ export class VtApiSessionGuard {
     }
     const check = this.assertReadyForAction()
     if (!check.ok) return check
-    const { wc } = check
+    const page = this.activePage
+    const adapter = this.activeAdapter
+    if (!page || !adapter) {
+      return { ok: false, reason: 'tab_closed', detail: '真内核任务连接已释放' }
+    }
 
-    return new Promise((resolve) => {
-      let settled = false
-      const finish = (
-        res: { ok: true; wc: WebContents } | { ok: false; reason: VtApiPauseReason; detail: string }
-      ): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        signal.removeEventListener('abort', onAbort)
-        if (!wc.isDestroyed()) {
-          wc.removeListener('did-finish-load', onFinish)
-          wc.removeListener('did-fail-load', onFail)
-        }
-        resolve(res)
+    if (signal.aborted) {
+      return { ok: false, reason: 'tab_switched', detail: '导航已中止' }
+    }
+
+    this.suppressDriftUntil = Date.now() + 2000
+    try {
+      await Promise.race([
+        page.loadURL(targetUrl, timeoutMs),
+        new Promise<void>((_, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      ])
+    } catch (err) {
+      if (signal.aborted) {
+        return { ok: false, reason: 'tab_switched', detail: '导航已中止' }
       }
-
-      const timer = setTimeout(() => {
-        const afterCheck = this.assertReadyForAction()
-        if (afterCheck.ok) finish({ ok: true, wc: afterCheck.wc })
-        else finish(afterCheck)
-      }, timeoutMs)
-
-      const onAbort = (): void => {
-        finish({ ok: false, reason: 'tab_switched', detail: '导航已中止' })
+      return {
+        ok: false,
+        reason: 'dom_changed',
+        detail: `页面加载失败（${err instanceof Error ? err.message : String(err)}）`
       }
-      const onFinish = (): void => {
-        const afterCheck = this.assertReadyForAction()
-        if (afterCheck.ok) finish({ ok: true, wc: afterCheck.wc })
-        else finish(afterCheck)
-      }
-      const onFail = (_e: Electron.Event, errorCode: number): void => {
-        if (errorCode === -3) return // ERR_ABORTED on SPA redirect
-        finish({ ok: false, reason: 'dom_changed', detail: `页面加载失败 (code ${errorCode})` })
-      }
+    }
 
-      signal.addEventListener('abort', onAbort, { once: true })
-      wc.on('did-finish-load', onFinish)
-      wc.on('did-fail-load', onFail)
-
-      this.suppressDriftUntil = Date.now() + 1200
-      void wc.loadURL(targetUrl).catch(() => {
-        // ERR_ABORTED 等重定向错误由 did-finish-load 兜底收敛
-      })
-    })
+    await adapter.refreshUrl()
+    const afterCheck = this.assertReadyForAction()
+    if (afterCheck.ok) return { ok: true, wc: afterCheck.wc }
+    return afterCheck
   }
 
-  /** 仅聚焦回已锁定的会话与任务标签（绝不调用 loadURL 打断在途页面导航） */
+  /** 仅聚焦回已锁定的真内核浏览器窗口与任务标签（绝不调用 loadURL 打断在途页面导航） */
   async focusLockedTabOnly(sessionId: string): Promise<boolean> {
     const b = this.binding
-    if (!b || b.sessionId !== sessionId) return false
-    if (this.deps.registry.getActiveSessionId() !== sessionId) {
-      const switched = await switchAndAwaitSession(this.deps, sessionId)
-      if (!switched.ok) return false
+    if (!b || b.sessionId !== sessionId || !this.activePage || this.activePage.isClosed()) {
+      return false
     }
-    const wc = this.deps.registry.getSessionTabWebContents(sessionId, b.tabId, WINDOW_ID_MAIN)
-    if (!wc || wc.isDestroyed()) return false
-    const snap = this.deps.registry.getSessionSnapshot(sessionId, WINDOW_ID_MAIN)
-    if (snap?.activeTabId !== b.tabId) {
-      this.withControlledAction(() => {
-        this.deps.registry.switchTab(b.tabId, WINDOW_ID_MAIN)
-      })
-    }
+    await activateCdpTab(b.cdpPort, b.tabId).catch(() => false)
+    await this.deps.antiLeak.focusExternal(sessionId).catch(() => false)
     return true
   }
 
-  /** 将用户视角切回锁定的会话与标签页（用于「打开 Google 密钥详情」交付） */
+  /** 将用户视角切回锁定的真内核标签页，或直接在真内核浏览器打开指定官方控制台 URL */
   async focusLockedOrOpenUrl(sessionId: string, officialUrl: string): Promise<boolean> {
     if (!isOfficialGoogleConsoleUrl(officialUrl)) return false
-    const switched = await switchAndAwaitSession(this.deps, sessionId)
-    if (!switched.ok) return false
 
     const b = this.binding
-    if (b && b.sessionId === sessionId) {
-      const wc = this.deps.registry.getSessionTabWebContents(sessionId, b.tabId, WINDOW_ID_MAIN)
-      if (wc && !wc.isDestroyed()) {
-        this.withControlledAction(() => {
-          this.deps.registry.switchTab(b.tabId, WINDOW_ID_MAIN)
-        })
-        if (!wc.getURL().startsWith(officialUrl.split('?')[0])) {
-          this.suppressDriftUntil = Date.now() + 1000
-          void wc.loadURL(officialUrl).catch(() => undefined)
-        }
-        return true
+    if (b && b.sessionId === sessionId && this.activeAdapter && !this.activeAdapter.wc.isDestroyed()) {
+      await activateCdpTab(b.cdpPort, b.tabId).catch(() => false)
+      const curUrl = this.activeAdapter.wc.getURL()
+      if (!curUrl.startsWith(officialUrl.split('?')[0])) {
+        this.suppressDriftUntil = Date.now() + 1800
+        await this.activeAdapter.wc.loadURL(officialUrl).catch(() => undefined)
       }
+      await this.deps.antiLeak.focusExternal(sessionId).catch(() => false)
+      return true
     }
 
-    this.deps.registry.newTab(officialUrl, WINDOW_ID_MAIN)
-    return true
+    const res = await this.deps.antiLeak.openUrlInExternal({
+      sessionId,
+      url: officialUrl,
+      activate: true
+    })
+    return res.ok
   }
 
-  private attachWatchers(binding: LockedTaskBinding, wc: WebContents): void {
+  private attachWatchers(binding: LockedTaskBinding, page: CdpPageClient, wc: WebContents): void {
     this.detachWatchersOnly()
 
     const fireDrift = (reason: VtApiPauseReason, detail?: string): void => {
@@ -423,41 +404,12 @@ export class VtApiSessionGuard {
       this.onDriftCallback?.(reason, detail)
     }
 
-    this.unsubLifecycle = this.deps.registry.onBrowserLifecycle(
-      (kind, sid, tabId, windowId) => {
-        if (!this.binding) return
-        if (kind === 'session-switched' && sid !== binding.sessionId) {
-          fireDrift('session_switched', '用户切换到其他账号窗口')
-        } else if (kind === 'session-gone' && sid === binding.sessionId) {
-          fireDrift('tab_closed', '目标账号会话已关闭或休眠')
-        } else if (
-          kind === 'tab-closed' &&
-          sid === binding.sessionId &&
-          tabId === binding.tabId
-        ) {
-          fireDrift('tab_closed', '锁定任务标签已被关闭')
-        } else if (
-          kind === 'tab-moved' &&
-          sid === binding.sessionId &&
-          tabId === binding.tabId
-        ) {
-          fireDrift('tab_switched', '锁定任务标签被迁出主工作台')
-        } else if (
-          kind === 'tab-switched' &&
-          sid === binding.sessionId &&
-          windowId === binding.windowId &&
-          tabId !== binding.tabId
-        ) {
-          fireDrift('tab_switched', '用户切换到同一账号的其他标签页')
-        }
-      }
-    )
-
-    const onDestroyed = (): void => {
-      fireDrift('tab_closed', '锁定任务网页实例已销毁')
-    }
-    const onNavigate = (_ev: Electron.Event, url: string): void => {
-      if (!url || url === 'about:blank') return
+    const offNav = page.onEvent('Page.frameNavigated', (params, sid) => {
+      if (sid || !this.binding) return
+      const frame = params.frame as { parentId?: string; url?: string } | undefined
+      if (!frame || frame.parentId) return
+      const url = typeof frame.url === 'string' ? frame.url : ''
+      if (!url || url === 'about:blank' || url.startsWith('chrome://')) return
       if (isOfficialGoogleConsoleUrl(url)) return
       if (isGoogleAuthUrl(url)) {
         const lower = url.toLowerCase()
@@ -472,27 +424,38 @@ export class VtApiSessionGuard {
         return
       }
       fireDrift('unexpected_domain', '任务标签页已离开 Google Cloud 官方域')
-    }
+    })
 
-    wc.on('destroyed', onDestroyed)
-    wc.on('did-navigate', onNavigate)
-    this.detachWcListeners = () => {
-      if (!wc.isDestroyed()) {
-        wc.removeListener('destroyed', onDestroyed)
-        wc.removeListener('did-navigate', onNavigate)
+    const aliveTimer = setInterval(() => {
+      if (!this.binding || this.binding.tabId !== binding.tabId) return
+      if (wc.isDestroyed() || page.isClosed()) {
+        fireDrift('tab_closed', '真内核浏览器任务标签或窗口已关闭')
       }
+    }, 1200)
+    aliveTimer.unref?.()
+
+    this.detachWatchers = () => {
+      offNav()
+      clearInterval(aliveTimer)
     }
   }
 
   private detachWatchersOnly(): void {
-    this.unsubLifecycle?.()
-    this.unsubLifecycle = null
-    this.detachWcListeners?.()
-    this.detachWcListeners = null
+    this.detachWatchers?.()
+    this.detachWatchers = null
+  }
+
+  private disposeAdapterOnly(): void {
+    if (this.activeAdapter) {
+      this.activeAdapter.dispose()
+      this.activeAdapter = null
+    }
+    this.activePage = null
   }
 
   release(): void {
     this.detachWatchersOnly()
+    this.disposeAdapterOnly()
     this.binding = null
     this.onDriftCallback = null
   }

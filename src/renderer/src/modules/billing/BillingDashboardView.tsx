@@ -72,6 +72,8 @@ export default function BillingDashboardView(): React.JSX.Element {
   const startCollectorNow = useCloudDockStore((s) => s.startCollectorNow)
   const stopCollector = useCloudDockStore((s) => s.stopCollector)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
+  const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
 
   const [search, setSearch] = useState('')
   const [groupFilter, setGroupFilter] = useState<string>('all')
@@ -1602,14 +1604,23 @@ export default function BillingDashboardView(): React.JSX.Element {
                           </button>
                           <button
                             type="button"
-                            className="cd-btn"
-                            style={{ height: 23, fontSize: 11, padding: '0 6px' }}
+                            className="cd-btn cd-btn-primary"
+                            style={{ height: 23, fontSize: 11, padding: '0 7px' }}
                             onClick={() => {
                               void selectSession(s.id)
-                              setActiveView('workbench')
+                              void launchExternalBrowser({ sessionId: s.id, mode: 'auto' }).then(
+                                (res) => {
+                                  if (!res.ok) {
+                                    message.warning(res.error || '启动浏览器失败')
+                                    if (res.error && (res.error.includes('硬熔断') || res.error.includes('代理'))) {
+                                      openProxyPicker(s.id)
+                                    }
+                                  }
+                                }
+                              )
                             }}
                           >
-                            打开
+                            ▶ 打开
                           </button>
                         </div>
                       </td>

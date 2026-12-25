@@ -8,6 +8,8 @@ import {
   type AccountMeta,
   type AddressCountryOption,
   type AddressProfileData,
+  type ArrangeExternalWindowsMode,
+  type ArrangeExternalWindowsResult,
   type AutoMatchProxiesPayload,
   type AutoMatchProxiesResult,
   type BatchImportAccountsPayload,
@@ -20,6 +22,7 @@ import {
   type BillingSnapshot,
   type BindProxyPayload,
   type BindProxyResult,
+  type CloseExternalBrowserResult,
   type CloudDockSettings,
   type CloudDockViewId,
   type CollectorConfig,
@@ -40,6 +43,9 @@ import {
   type LaunchExternalBrowserResult,
   type LruLifecycleSnapshot,
   type ManualUpsertBillingPayload,
+  type MigrateLegacyCookiesResult,
+  type OpenUrlInExternalPayload,
+  type OpenUrlInExternalResult,
   type PreviewTwoFaPayload,
   type PreviewTwoFaResult,
   type ProxyHealthStatus,
@@ -49,6 +55,7 @@ import {
   type RefreshExchangeRatesResult,
   type RevealTwoFaSecretResult,
   type RotateSessionIpResult,
+  type RunningBrowserWindowInfo,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type SessionEnvProfile,
@@ -118,6 +125,7 @@ interface CloudDockState {
   vtSaRecords: Record<string, VtSaCredentialRecord[]>
   twoFaItems: TwoFaLiveItem[]
   savedAddresses: SavedAddressRecord[]
+  runningBrowsers: RunningBrowserWindowInfo[]
   telegramConfig: TelegramNotifyConfig
   telegramLogs: TelegramDeliveryLogEntry[]
   init: () => Promise<void>
@@ -161,6 +169,16 @@ interface CloudDockState {
   launchExternalBrowser: (
     payload: LaunchExternalBrowserPayload
   ) => Promise<LaunchExternalBrowserResult>
+  closeExternalBrowser: (sessionId: string) => Promise<CloseExternalBrowserResult>
+  closeAllExternalBrowsers: () => Promise<CloseExternalBrowserResult>
+  focusExternalBrowser: (sessionId: string) => Promise<boolean>
+  openUrlInExternalBrowser: (
+    payload: OpenUrlInExternalPayload
+  ) => Promise<OpenUrlInExternalResult>
+  arrangeExternalWindows: (
+    mode: ArrangeExternalWindowsMode
+  ) => Promise<ArrangeExternalWindowsResult>
+  migrateLegacyCookies: (sessionId: string) => Promise<MigrateLegacyCookiesResult>
   syncExternalCookies: (sessionId: string) => Promise<SyncExternalCookiesResult>
   importRawCookies: (payload: ImportRawCookiesPayload) => Promise<ImportRawCookiesResult>
   // Phase 4 Billing Actions
@@ -243,6 +261,7 @@ let unsubVtSaState: (() => void) | null = null
 let unsubVtSaRecords: (() => void) | null = null
 let unsubTwoFa: (() => void) | null = null
 let unsubSavedAddresses: (() => void) | null = null
+let unsubRunningBrowsers: (() => void) | null = null
 let unsubTelegramConfig: (() => void) | null = null
 let unsubTelegramLogs: (() => void) | null = null
 
@@ -292,6 +311,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
   vtSaRecords: {},
   twoFaItems: [],
   savedAddresses: [],
+  runningBrowsers: [],
   telegramConfig: { ...DEFAULT_TELEGRAM_NOTIFY_CONFIG, targets: [] },
   telegramLogs: [],
   collectorState: {
@@ -364,6 +384,9 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubSavedAddresses = window.api.cloudDock.address.onSavedChanged((savedAddresses) => {
         set({ savedAddresses })
       })
+      unsubRunningBrowsers = window.api.cloudDock.antiLeak.onRunningChanged((runningBrowsers) => {
+        set({ runningBrowsers })
+      })
       unsubTelegramConfig = window.api.cloudDock.telegram.onConfigChanged((telegramConfig) => {
         set({ telegramConfig })
       })
@@ -392,6 +415,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
         vtSaRecords: boot.vtSaRecords ?? {},
         twoFaItems: boot.twoFaItems ?? [],
         savedAddresses: boot.savedAddresses ?? [],
+        runningBrowsers: boot.runningBrowsers ?? [],
         telegramConfig: boot.telegramConfig ?? { ...DEFAULT_TELEGRAM_NOTIFY_CONFIG, targets: [] },
         telegramLogs: boot.telegramLogs ?? []
       })
@@ -411,6 +435,7 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
       unsubVtSaRecords?.()
       unsubTwoFa?.()
       unsubSavedAddresses?.()
+      unsubRunningBrowsers?.()
       unsubTelegramConfig?.()
       unsubTelegramLogs?.()
       console.error('[clouddock] 初始化失败:', error)
@@ -621,6 +646,30 @@ export const useCloudDockStore = create<CloudDockState>((set) => ({
 
   launchExternalBrowser: async (payload) => {
     return window.api.cloudDock.antiLeak.launchExternal(payload)
+  },
+
+  closeExternalBrowser: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.closeExternal(sessionId)
+  },
+
+  closeAllExternalBrowsers: async () => {
+    return window.api.cloudDock.antiLeak.closeAllExternal()
+  },
+
+  focusExternalBrowser: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.focusExternal(sessionId)
+  },
+
+  openUrlInExternalBrowser: async (payload) => {
+    return window.api.cloudDock.antiLeak.openUrlInExternal(payload)
+  },
+
+  arrangeExternalWindows: async (mode) => {
+    return window.api.cloudDock.antiLeak.arrangeWindows(mode)
+  },
+
+  migrateLegacyCookies: async (sessionId) => {
+    return window.api.cloudDock.antiLeak.migrateLegacyCookies(sessionId)
   },
 
   syncExternalCookies: async (sessionId) => {

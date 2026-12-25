@@ -19,10 +19,13 @@ export const sessions: Dictionary['sessions'] = {
     editFailed: 'Save failed, please try again',
     menuAria: 'Session actions',
     menu: {
+      openExternal: '▶ Open / Focus Real Browser',
       rename: 'Rename',
-      editNote: 'Edit note / Bank card',
-      clone: 'Clone session',
-      move: 'Move to workspace…',
+      editNote: 'Edit Profile (Name / Note / Card / Kernel)',
+      clone: 'Clone environment',
+      move: 'Move to group…',
+      importCookies: 'Import Cookies (JSON / Netscape)',
+      migrateLegacyCookies: 'Migrate Legacy Built-in Cookies',
       rotateIp: 'Rotate New IP (Refresh Exit)',
       directConnect: 'Switch to Local Direct (No Proxy)',
       setManualProxyOnly: 'Lock to Manual IP Only (Skip Auto-Assign)',
@@ -30,7 +33,7 @@ export const sessions: Dictionary['sessions'] = {
       runVtApi: 'Run VT API',
       runVtSaJson: 'Generate Vertex Service Account JSON (1 project)',
       runVtSaAuto3: 'Auto-Generate 3 Vertex JSONs (Full Auto)',
-      delete: 'Delete session'
+      delete: 'Delete environment'
     },
     deleteConfirm: {
       title: 'Delete session',

@@ -5,7 +5,8 @@
 // 3. 后台按 webContentsId 精准拦截图片/字体/媒体/埋点脚本，节省 60%~70% 住宅/移动代理流量且不影响前台显示；
 // 4. 遇登录态失效/验证挑战自动停手标黄、绝不死循环重试；本轮结束后汇总推送本地通知与 Webhook 告警。
 
-import { BrowserWindow, Notification, ipcMain, powerMonitor, session } from 'electron'
+import { Notification, ipcMain, powerMonitor, type BrowserWindow, type WebContents } from 'electron'
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   COLLECTOR_CHANNELS,
@@ -21,11 +22,19 @@ import {
   type CollectorStartPayload,
   type ReadActivePageBillingResult
 } from '../../../shared/modules'
-import { WINDOW_ID_MAIN } from '../../../shared/browser'
 import { WORKSPACE_VIEW_ALL, WORKSPACE_VIEW_UNGROUPED } from '../../../shared/sessions'
-import { partitionFor, type SessionBrowserRegistry } from '../../browser/registry'
+import type { SessionBrowserRegistry } from '../../browser/registry'
 import { loadSnapshot } from '../../store'
 import { assertMainWindowSender } from '../ipc-guard'
+import {
+  closeCdpTab,
+  connectCdpBrowser,
+  connectCdpPage,
+  createCdpTab,
+  createCdpWebContentsAdapter,
+  listCdpPageTargets,
+  waitForCdpBrowserWsUrl
+} from '../cdp-adapter'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyPoolModule } from '../proxy-pool'
 import type { ProxyBridgeService } from '../proxy-bridge'
@@ -147,54 +156,26 @@ export function normalizeCollectorConfig(raw: Partial<CollectorConfig>): Collect
   return base
 }
 
-async function applyCdpTimezoneOverride(
-  win: BrowserWindow,
-  timezoneId: string,
-  enabled: boolean
-): Promise<() => void> {
-  // 仅在启用按代理地区对齐时区时执行；直连或未启用时区同步时不附加 debugger，既更快又零风控痕迹
-  if (!enabled || win.isDestroyed() || !timezoneId) return () => undefined
-  const dbg = win.webContents.debugger
-  let attachedHere = false
-  try {
-    // Electron 45 中新建的隐藏 BrowserWindow 尚未启动渲染进程，直接 sendCommand('Emulation.setTimezoneOverride')
-    // 会永久挂死；必须先加载 about:blank 初始化渲染进程，并对 CDP 指令施加强制 1.5s 超时兜底。
-    await Promise.race([
-      win.loadURL('about:blank').catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 2000))
-    ])
-    if (win.isDestroyed()) return () => undefined
-    if (!dbg.isAttached()) {
-      dbg.attach('1.3')
-      attachedHere = true
-    }
-    const ok = await Promise.race([
-      dbg.sendCommand('Emulation.setTimezoneOverride', { timezoneId }).then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500))
-    ])
-    if (!ok && attachedHere && !win.isDestroyed() && dbg.isAttached()) {
-      dbg.detach()
-      attachedHere = false
-    }
-  } catch {
-    // 忽略不支持或已销毁场景，绝不阻断采集
-    if (attachedHere && !win.isDestroyed()) {
-      try {
-        if (dbg.isAttached()) dbg.detach()
-      } catch {
-        // ignore
-      }
-      attachedHere = false
-    }
-  }
-  return () => {
-    if (!attachedHere || win.isDestroyed()) return
-    try {
-      if (dbg.isAttached()) dbg.detach()
-    } catch {
-      // ignore detach race
-    }
-  }
+/** 真内核 CDP 省流拦截列表：仅屏蔽埋点/字体/音视频，严禁触碰 payments.google.com 与 accounts.google.com */
+const CDP_BANDWIDTH_BLOCK_URLS = [
+  '*google-analytics.com*',
+  '*googletagmanager.com*',
+  '*doubleclick.net*',
+  '*googlesyndication.com*',
+  '*fonts.googleapis.com*',
+  '*fonts.gstatic.com*',
+  '*.woff2*',
+  '*.woff*',
+  '*.mp4*',
+  '*.webm*'
+]
+
+interface RealCollectorSession {
+  wc: WebContents
+  loadUrl: (url: string, signal: AbortSignal) => Promise<boolean>
+  isDestroyed: () => boolean
+  dispose: () => Promise<void>
+  modeLabel: 'live_bg_tab' | 'headless_kernel'
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -209,49 +190,6 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
       resolve()
     }
     signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-async function loadUrlAndWait(
-  win: BrowserWindow,
-  url: string,
-  signal: AbortSignal
-): Promise<boolean> {
-  if (win.isDestroyed() || signal.aborted) return false
-  return new Promise<boolean>((resolve) => {
-    let settled = false
-    const finish = (ok: boolean): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      if (!win.isDestroyed()) {
-        win.removeListener('closed', onAbort)
-        win.webContents.removeListener('did-finish-load', onFinish)
-        win.webContents.removeListener('did-fail-load', onFail)
-      }
-      resolve(ok)
-    }
-    const timer = setTimeout(() => finish(true), PAGE_LOAD_TIMEOUT_MS)
-    const onAbort = (): void => finish(false)
-    const onFinish = (): void => finish(true)
-    const onFail = (
-      _e: Electron.Event,
-      errorCode: number,
-      _errorDescription: string,
-      _validatedURL: string,
-      isMainFrame: boolean
-    ): void => {
-      // 仅关注主帧失败；省流拦截子帧/埋点触发的 -20 (ERR_BLOCKED_BY_CLIENT) 与重定向 -3 (ERR_ABORTED) 均不中断主流程
-      if (!isMainFrame || errorCode === -3) return
-      finish(false)
-    }
-
-    signal.addEventListener('abort', onAbort, { once: true })
-    win.once('closed', onAbort)
-    win.webContents.on('did-finish-load', onFinish)
-    win.webContents.on('did-fail-load', onFail)
-    void win.loadURL(url).catch(() => finish(false))
   })
 }
 
@@ -306,9 +244,9 @@ export function createCollectorModule(deps: {
   let abortController: AbortController | null = null
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
   let powerResumeListener: (() => void) | null = null
-  const activeHiddenWindows = new Set<BrowserWindow>()
+  const activeCollectorDisposers = new Set<() => Promise<void>>()
   const inFlightManualReads = new Map<string, Promise<ReadActivePageBillingResult>>()
-  // 手动连续点击多行「读账单」时的并发限流队列（同时最多 2 个后台隐藏窗，避免 6~9 个谷歌重页面同时挤爆带宽与 CPU）
+  // 手动连续点击多行「读账单」时的并发限流队列（同时最多 2 个真内核采集任务，避免挤爆带宽与 CPU）
   const MANUAL_READ_MAX_CONCURRENCY = 2
   let activeManualReadSlots = 0
   const manualReadWaiters: Array<() => void> = []
@@ -326,60 +264,168 @@ export function createCollectorModule(deps: {
       if (next) next()
     }
   }
-  // 按分区动态挂载省流量拦截：仅在隐藏采集窗存活期间拦截，采集完即摘除，避免常规浏览承担多余 IPC 往返
-  const sessionBandwidthIds = new Map<Electron.Session, Set<number>>()
 
-  function clearAllBandwidthHooks(): void {
-    for (const targetSession of [...sessionBandwidthIds.keys()]) {
-      try {
-        targetSession.webRequest.onBeforeRequest(null)
-        deps.onBandwidthHookReleased?.(targetSession)
-      } catch {
-        // ignore if session already destroyed
+  /**
+   * 为指定账号创建真内核采集会话：
+   * - 若该账号的真实指纹浏览器 / 正版 Chrome 已打开：直接在其中开一个静默后台标签页（0 Profile 锁冲突，绝不打扰用户当前标签）；
+   * - 若未打开：使用完全相同的真内核可执行文件、Profile 目录、硬件指纹种子、时区与本地代理桥以 --headless=new 启动并经 CDP 采集，采完立刻优雅退出。
+   */
+  async function openRealKernelCollectorSession(
+    sessionId: string,
+    cfg: CollectorConfig,
+    viewport: { width: number; height: number },
+    signal: AbortSignal
+  ): Promise<{ ok: true; session: RealCollectorSession } | { ok: false; error: string }> {
+    if (signal.aborted) return { ok: false, error: '采集任务已中止' }
+
+    const applyCdpBandwidth = async (
+      page: Awaited<ReturnType<typeof connectCdpPage>>
+    ): Promise<void> => {
+      if (!cfg.saveBandwidth || !page || page.isClosed()) return
+      await page.send('Network.enable', {}, 4000).catch(() => undefined)
+      await page
+        .send('Network.setBlockedURLs', { urls: CDP_BANDWIDTH_BLOCK_URLS }, 4000)
+        .catch(() => undefined)
+    }
+
+    const wrapPageAsCollector = (
+      page: NonNullable<Awaited<ReturnType<typeof connectCdpPage>>>,
+      modeLabel: 'live_bg_tab' | 'headless_kernel',
+      extraTeardown: () => Promise<void>
+    ): RealCollectorSession => {
+      const adapter = createCdpWebContentsAdapter(page)
+      let disposed = false
+      const dispose = async (): Promise<void> => {
+        if (disposed) return
+        disposed = true
+        activeCollectorDisposers.delete(dispose)
+        adapter.dispose()
+        await extraTeardown().catch(() => undefined)
+      }
+      activeCollectorDisposers.add(dispose)
+
+      return {
+        wc: adapter.wc,
+        modeLabel,
+        isDestroyed: () => disposed || adapter.wc.isDestroyed(),
+        loadUrl: async (url: string, navSignal: AbortSignal): Promise<boolean> => {
+          if (disposed || navSignal.aborted || adapter.wc.isDestroyed()) return false
+          try {
+            await Promise.race([
+              page.loadURL(url, PAGE_LOAD_TIMEOUT_MS),
+              new Promise<never>((_, reject) => {
+                if (navSignal.aborted) {
+                  reject(new Error('aborted'))
+                  return
+                }
+                navSignal.addEventListener('abort', () => reject(new Error('aborted')), {
+                  once: true
+                })
+              })
+            ])
+            await adapter.refreshUrl()
+            return !disposed && !navSignal.aborted && !adapter.wc.isDestroyed()
+          } catch {
+            return false
+          }
+        },
+        dispose
       }
     }
-    sessionBandwidthIds.clear()
-  }
 
-  function attachBandwidthHook(targetSession: Electron.Session, wcId: number): void {
-    let ids = sessionBandwidthIds.get(targetSession)
-    if (!ids) {
-      ids = new Set<number>()
-      sessionBandwidthIds.set(targetSession, ids)
-    }
-    const wasEmpty = ids.size === 0
-    ids.add(wcId)
-    if (!wasEmpty) return
-    targetSession.webRequest.onBeforeRequest(
-      { urls: ['http://*/*', 'https://*/*'] },
-      (details, callback) => {
-        const activeIds = sessionBandwidthIds.get(targetSession)
-        if (
-          activeIds &&
-          details.webContentsId !== undefined &&
-          activeIds.has(details.webContentsId) &&
-          shouldBlockBandwidthRequest(details.url, details.resourceType)
-        ) {
-          callback({ cancel: true })
-          return
+    // 路径 1：账号真内核浏览器已打开 → 在同实例开静默后台标签页（零 SingletonLock 冲突）
+    const running = deps.antiLeak.getRunningInstance(sessionId)
+    if (running) {
+      const tabId = await createCdpTab(running.cdpPort, 'about:blank', { background: true })
+      if (tabId) {
+        const page = await connectCdpPage(running.cdpPort, tabId, 6000)
+        if (page) {
+          await applyCdpBandwidth(page)
+          return {
+            ok: true,
+            session: wrapPageAsCollector(page, 'live_bg_tab', async () => {
+              await closeCdpTab(running.cdpPort, tabId).catch(() => false)
+            })
+          }
         }
-        callback({})
+        await closeCdpTab(running.cdpPort, tabId).catch(() => false)
       }
-    )
-  }
+    }
 
-  function detachBandwidthHook(targetSession: Electron.Session, wcId: number): void {
-    const ids = sessionBandwidthIds.get(targetSession)
-    if (!ids) return
-    ids.delete(wcId)
-    if (ids.size === 0) {
-      sessionBandwidthIds.delete(targetSession)
-      try {
-        targetSession.webRequest.onBeforeRequest(null)
-        deps.onBandwidthHookReleased?.(targetSession)
-      } catch {
-        // ignore if session already destroyed
+    // 路径 2：账号未打开 → 启动真内核 --headless=new（与前台手动打开 100% 共用 Profile、指纹种子、代理桥）
+    const plan = await deps.antiLeak.resolveHeadlessLaunchPlan(sessionId)
+    if (!plan.ok) {
+      return { ok: false, error: plan.error }
+    }
+    const headlessArgs = [...plan.args]
+    const lastIdx = headlessArgs.length - 1
+    if (lastIdx >= 0 && headlessArgs[lastIdx] === 'about:blank') {
+      headlessArgs.splice(lastIdx, 0, `--window-size=${viewport.width},${viewport.height}`)
+    } else {
+      headlessArgs.push(`--window-size=${viewport.width},${viewport.height}`)
+    }
+
+    const child = spawn(plan.binaryPath, headlessArgs, {
+      detached: false,
+      stdio: 'ignore'
+    })
+
+    const shutdownHeadless = async (): Promise<void> => {
+      if (child.exitCode === null && !child.killed) {
+        try {
+          const browser = await connectCdpBrowser(plan.cdpPort, 1800)
+          if (browser) {
+            await browser.send('Browser.close', {}, 1500).catch(() => undefined)
+            browser.close()
+          }
+        } catch {
+          // ignore
+        }
+        const waitEnd = Date.now() + 900
+        while (child.exitCode === null && !child.killed && Date.now() < waitEnd) {
+          await new Promise((r) => setTimeout(r, 80))
+        }
       }
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        await new Promise((r) => setTimeout(r, 400))
+        if (child.exitCode === null && !child.killed) {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const wsUrl = await waitForCdpBrowserWsUrl(plan.cdpPort, 12_000)
+    if (!wsUrl || signal.aborted) {
+      await shutdownHeadless()
+      return {
+        ok: false,
+        error: signal.aborted ? '采集任务已中止' : `${plan.engineName} 无头采集实例启动超时`
+      }
+    }
+
+    const page = await connectCdpPage(plan.cdpPort, undefined, 6000)
+    if (!page || signal.aborted) {
+      page?.close()
+      await shutdownHeadless()
+      return {
+        ok: false,
+        error: signal.aborted ? '采集任务已中止' : `无法连接到 ${plan.engineName} 无头页面`
+      }
+    }
+
+    await applyCdpBandwidth(page)
+    return {
+      ok: true,
+      session: wrapPageAsCollector(page, 'headless_kernel', shutdownHeadless)
     }
   }
 
@@ -498,9 +544,10 @@ export function createCollectorModule(deps: {
     if (isValidBillingAccountId(cachedBillingId)) {
       return cachedBillingId.trim().toUpperCase()
     }
-    const liveSnap = deps.registry?.getSessionSnapshot(sessionId, WINDOW_ID_MAIN)
-    if (liveSnap) {
-      for (const tab of liveSnap.tabs) {
+    const running = deps.antiLeak.getRunningInstance(sessionId)
+    if (running) {
+      const liveTabs = await listCdpPageTargets(running.cdpPort, 2000)
+      for (const tab of liveTabs) {
         const hit = extractBillingIdFromUrl(tab.url)
         if (hit) return hit
       }
@@ -522,52 +569,62 @@ export function createCollectorModule(deps: {
     return null
   }
 
-  /** 若右侧工作台当前正停在该账号已加载（或加载中）的 /billing/<ID>/payment 页面，直接复用前台只读提取，不另起隐藏窗 */
+  /** 若该账号的真内核浏览器当前正好已有标签停在 /billing/<ID>/payment 页面，直接只读复用，不另开标签或无头实例 */
   async function tryExtractFromForegroundPaymentTab(sessionId: string): Promise<{
     billingId: string | null
     payRes: Awaited<ReturnType<typeof gcpVtBillingProvider.extractFromWebContents>>
   } | null> {
-    if (!deps.registry || deps.registry.getActiveSessionId() !== sessionId) return null
-    const activeWc = deps.registry.getActiveWebContents(WINDOW_ID_MAIN)
-    if (!activeWc || activeWc.isDestroyed()) return null
-    const url = activeWc.getURL().toLowerCase()
-    if (
-      !(
+    const running = deps.antiLeak.getRunningInstance(sessionId)
+    if (!running) return null
+    const tabs = await listCdpPageTargets(running.cdpPort, 2200)
+    const payTab = tabs.find((t) => {
+      const url = (t.url || '').toLowerCase()
+      return (
         (url.includes('console.cloud.google.com/billing/') && url.includes('/payment')) ||
         url.includes('payments.google.com')
       )
-    ) {
-      return null
-    }
-    let pageState = await inspectBillingPageState(activeWc)
-    // 若前台 /payment 刚唤醒仍在拉取跨域 payments iframe，短暂等待最多 4 秒再判，避免无谓重开隐藏窗
-    if (!pageState.needLogin && !pageState.hasPaymentIframeReady) {
-      const waitEnd = Date.now() + 4_000
-      while (!activeWc.isDestroyed() && Date.now() < waitEnd) {
-        await new Promise<void>((r) => setTimeout(r, 650))
-        if (activeWc.isDestroyed()) return null
-        pageState = await inspectBillingPageState(activeWc)
-        if (pageState.needLogin || pageState.hasPaymentIframeReady) break
+    })
+    if (!payTab) return null
+    const page = await connectCdpPage(running.cdpPort, payTab.id, 4000)
+    if (!page) return null
+    const adapter = createCdpWebContentsAdapter(page)
+    try {
+      await adapter.refreshUrl()
+      let pageState = await inspectBillingPageState(adapter.wc)
+      if (!pageState.needLogin && !pageState.hasPaymentIframeReady) {
+        const waitEnd = Date.now() + 3_500
+        while (!adapter.wc.isDestroyed() && Date.now() < waitEnd) {
+          await new Promise<void>((r) => setTimeout(r, 650))
+          if (adapter.wc.isDestroyed()) return null
+          pageState = await inspectBillingPageState(adapter.wc)
+          if (pageState.needLogin || pageState.hasPaymentIframeReady) break
+        }
       }
+      if (pageState.needLogin || !pageState.hasPaymentIframeReady) return null
+      const payRes = await gcpVtBillingProvider.extractFromWebContents(adapter.wc)
+      if (!payRes.ok && !payRes.companionAiStudio?.ok) return null
+      const resolvedId =
+        (isValidBillingAccountId(payRes.billingAccountId)
+          ? payRes.billingAccountId.trim().toUpperCase()
+          : null) ||
+        (isValidBillingAccountId(pageState.billingAccountId)
+          ? pageState.billingAccountId.trim().toUpperCase()
+          : null) ||
+        extractBillingIdFromUrl(adapter.wc.getURL())
+      return { billingId: resolvedId, payRes }
+    } finally {
+      adapter.dispose()
     }
-    if (pageState.needLogin || !pageState.hasPaymentIframeReady) return null
-    const payRes = await gcpVtBillingProvider.extractFromWebContents(activeWc)
-    if (!payRes.ok && !payRes.companionAiStudio?.ok) return null
-    const resolvedId =
-      (isValidBillingAccountId(payRes.billingAccountId) ? payRes.billingAccountId.trim().toUpperCase() : null) ||
-      (isValidBillingAccountId(pageState.billingAccountId) ? pageState.billingAccountId.trim().toUpperCase() : null) ||
-      extractBillingIdFromUrl(activeWc.getURL())
-    return { billingId: resolvedId, payRes }
   }
 
   /**
-   * 轻量化加载付款页：
+   * 轻量化加载付款页（纯真内核 CDP 驱动）：
    * 1. 若已缓存或从现有标签中提取到 18 位 billingAccountId，直达 /billing/<ID>/payment（省去 /billing 入口跳转，不硬编码 ?hl=zh-CN）；
    * 2. 若未缓存或缓存失效（如账号换绑/关闭），自动回退一次 /billing 入口发现并刷新缓存 ID；
    * 3. 根据当前会话是否挂载代理自动放宽等待窗口，兼容 1~2 秒 RTT 住宅静态代理。
    */
   async function loadPaymentPageWithCache(
-    hiddenWin: BrowserWindow,
+    runner: RealCollectorSession,
     cachedBillingId: string | null,
     signal: AbortSignal,
     opts?: { slowProxy?: boolean }
@@ -592,30 +649,29 @@ export function createCollectorModule(deps: {
       | { ok: true; payRes: Awaited<ReturnType<typeof gcpVtBillingProvider.extractFromWebContents>> }
       | { ok: false; needLogin: boolean; href: string; diagDetail?: string }
     > => {
-      // 不再硬编码 ?hl=zh-CN，自然跟随当前会话 Accept-Language / 代理地区语言
       const payUrl = `https://console.cloud.google.com/billing/${billingId}/payment`
-      const payLoaded = await loadUrlAndWait(hiddenWin, payUrl, signal)
-      if (!payLoaded || signal.aborted || hiddenWin.isDestroyed()) {
+      const payLoaded = await runner.loadUrl(payUrl, signal)
+      if (!payLoaded || signal.aborted || runner.isDestroyed()) {
         return { ok: false, needLogin: false, href: payUrl, diagDetail: '付款页主帧加载失败或超时' }
       }
       const payWaitStart = Date.now()
-      let payState = await inspectBillingPageState(hiddenWin.webContents)
+      let payState = await inspectBillingPageState(runner.wc)
       while (
         !signal.aborted &&
-        !hiddenWin.isDestroyed() &&
+        !runner.isDestroyed() &&
         !payState.needLogin &&
         !payState.hasPaymentIframeReady &&
         !payState.noBillingAccount &&
         Date.now() - payWaitStart < paymentIframeWaitMs
       ) {
         await abortableSleep(randomBetween(650, 880), signal)
-        if (signal.aborted || hiddenWin.isDestroyed()) break
-        payState = await inspectBillingPageState(hiddenWin.webContents)
+        if (signal.aborted || runner.isDestroyed()) break
+        payState = await inspectBillingPageState(runner.wc)
       }
       if (payState.needLogin) {
         return { ok: false, needLogin: true, href: payState.href || payUrl }
       }
-      if (!payState.hasPaymentIframeReady || signal.aborted || hiddenWin.isDestroyed()) {
+      if (!payState.hasPaymentIframeReady || signal.aborted || runner.isDestroyed()) {
         return {
           ok: false,
           needLogin: false,
@@ -623,22 +679,21 @@ export function createCollectorModule(deps: {
           diagDetail: `等待 /payment 支付子帧就绪超时（${Math.round(paymentIframeWaitMs / 1000)}s，检测到支付子帧 ${payState.paymentFrameCount} 个）`
         }
       }
-      // 等待可能存在的第二个 embedded_landing_page iframe（AI Studio 预付款）渲染稳态；若已满 2 帧则提前结束
       const settleDeadline = Date.now() + secondIframeSettleMs
       while (
         !signal.aborted &&
-        !hiddenWin.isDestroyed() &&
+        !runner.isDestroyed() &&
         payState.readyPaymentFrameCount < 2 &&
         Date.now() < settleDeadline
       ) {
         await abortableSleep(randomBetween(550, 800), signal)
-        if (signal.aborted || hiddenWin.isDestroyed()) break
-        payState = await inspectBillingPageState(hiddenWin.webContents)
+        if (signal.aborted || runner.isDestroyed()) break
+        payState = await inspectBillingPageState(runner.wc)
       }
-      if (signal.aborted || hiddenWin.isDestroyed()) {
+      if (signal.aborted || runner.isDestroyed()) {
         return { ok: false, needLogin: false, href: payUrl }
       }
-      const payRes = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+      const payRes = await gcpVtBillingProvider.extractFromWebContents(runner.wc)
       return {
         ok: true,
         payRes: {
@@ -648,7 +703,6 @@ export function createCollectorModule(deps: {
       }
     }
 
-    // 路径 A：命中已缓存/已打开标签中的 18 位结算账号 ID → 直达 /payment（仅打开 1 页）
     if (isValidBillingAccountId(cachedBillingId)) {
       const cleanId = cachedBillingId.trim().toUpperCase()
       const direct = await tryDirectPayment(cleanId)
@@ -663,35 +717,34 @@ export function createCollectorModule(deps: {
       if (direct.needLogin) {
         return { kind: 'need_login', href: direct.href }
       }
-      if (signal.aborted || hiddenWin.isDestroyed()) {
+      if (signal.aborted || runner.isDestroyed()) {
         return { kind: 'no_billing_id', diagDetail: direct.diagDetail }
       }
     }
 
-    // 路径 B：首次采集或缓存未命中 → 访问 /billing 发现 18 位结算账号 ID 后再进 /payment
-    const loaded = await loadUrlAndWait(hiddenWin, gcpVtBillingProvider.defaultUrl, signal)
-    if (signal.aborted || !loaded || hiddenWin.isDestroyed()) {
+    const loaded = await runner.loadUrl(gcpVtBillingProvider.defaultUrl, signal)
+    if (signal.aborted || !loaded || runner.isDestroyed()) {
       return { kind: 'no_billing_id', loadFailed: !loaded, diagDetail: '结算入口 /billing 加载失败' }
     }
-    let discovery = await inspectBillingPageState(hiddenWin.webContents)
+    let discovery = await inspectBillingPageState(runner.wc)
     const waitStart = Date.now()
     while (
       !signal.aborted &&
-      !hiddenWin.isDestroyed() &&
+      !runner.isDestroyed() &&
       !discovery.needLogin &&
       !discovery.billingAccountId &&
       !discovery.noBillingAccount &&
       Date.now() - waitStart < discoveryWaitMs
     ) {
       await abortableSleep(randomBetween(620, 860), signal)
-      if (signal.aborted || hiddenWin.isDestroyed()) break
-      discovery = await inspectBillingPageState(hiddenWin.webContents)
+      if (signal.aborted || runner.isDestroyed()) break
+      discovery = await inspectBillingPageState(runner.wc)
     }
 
     if (discovery.needLogin) {
       return { kind: 'need_login', href: discovery.href }
     }
-    if (!discovery.billingAccountId || signal.aborted || hiddenWin.isDestroyed()) {
+    if (!discovery.billingAccountId || signal.aborted || runner.isDestroyed()) {
       return {
         kind: 'no_billing_id',
         diagDetail: `在 /billing 等待结算账号 ID 超时（${Math.round(discoveryWaitMs / 1000)}s）`
@@ -805,42 +858,43 @@ export function createCollectorModule(deps: {
       }
     }
 
-    const partition = partitionFor(sessionId)
-    const targetSession = session.fromPartition(partition)
-
-    const hiddenWin = new BrowserWindow({
-      show: false,
-      width: viewport.width,
-      height: viewport.height,
-      webPreferences: {
-        partition,
-        sandbox: true,
-        contextIsolation: true,
-        backgroundThrottling: false
-      }
-    })
-    activeHiddenWindows.add(hiddenWin)
-    const wcId = hiddenWin.webContents.id
-    if (cfg.saveBandwidth) {
-      attachBandwidthHook(targetSession, wcId)
-    }
-
-    // 单号硬超时（直连 55s / 代理 85s）并与本轮中止信号联动：超时立即销毁隐藏窗，彻底杜绝单号卡死拖垮整批队列
+    // 单号硬超时（直连 60s / 代理 90s）并与本轮中止信号联动
     const accountController = new AbortController()
     const accountSignal = accountController.signal
+    let runner: RealCollectorSession | null = null
     const onParentAbort = (): void => {
       accountController.abort()
-      if (!hiddenWin.isDestroyed()) hiddenWin.destroy()
+      void runner?.dispose()
     }
     if (signal.aborted) onParentAbort()
     else signal.addEventListener('abort', onParentAbort, { once: true })
-    const accountTimeoutMs = slowProxy ? 85_000 : 55_000
+    const accountTimeoutMs = slowProxy ? 90_000 : 60_000
     const accountTimeout = setTimeout(() => {
       accountController.abort()
-      if (!hiddenWin.isDestroyed()) hiddenWin.destroy()
+      void runner?.dispose()
     }, accountTimeoutMs)
 
-    const detachTimezone = await applyCdpTimezoneOverride(hiddenWin, env.timezone, env.geoSynced)
+    const opened = await openRealKernelCollectorSession(sessionId, cfg, viewport, accountSignal)
+    if (!opened.ok) {
+      clearTimeout(accountTimeout)
+      signal.removeEventListener('abort', onParentAbort)
+      if (!signal.aborted) {
+        state.failedCount += 1
+        pushFlagged({
+          sessionId,
+          name: accountName,
+          reason: 'error',
+          detail: opened.error,
+          ts: Date.now()
+        })
+        appendLog('err', `[真内核启动失败] ${accountName} — ${opened.error}`, {
+          sessionId,
+          accountName
+        })
+      }
+      return
+    }
+    runner = opened.session
 
     let gotSuccess = false
     let gotAiStudioFromPayment = false
@@ -849,7 +903,7 @@ export function createCollectorModule(deps: {
     try {
       // 3A. 采集谷歌云 (GCP / VT 结算 + 内嵌 AI Studio Cloud Prepay 预付费；非极速模式顺带采集赠金)
       if ((cfg.collectGcpVt || cfg.collectAiStudio) && !accountSignal.aborted) {
-        const payOutcome = await loadPaymentPageWithCache(hiddenWin, cachedBillingId, accountSignal, {
+        const payOutcome = await loadPaymentPageWithCache(runner, cachedBillingId, accountSignal, {
           slowProxy
         })
 
@@ -866,7 +920,7 @@ export function createCollectorModule(deps: {
               rawText: null,
               rawAmount: null,
               needLogin: true,
-              error: '检测到 Google 登录页面，请先在此窗口完成登录'
+              error: '检测到 Google 登录页面，请先打开该环境完成登录'
             },
             'scheduled'
           )
@@ -881,18 +935,17 @@ export function createCollectorModule(deps: {
             sessionId,
             accountName
           })
-        } else if (payOutcome.kind === 'payment_ready' && !accountSignal.aborted && !hiddenWin.isDestroyed()) {
+        } else if (payOutcome.kind === 'payment_ready' && !accountSignal.aborted && !runner.isDestroyed()) {
           const { billingId, payRes, usedCache } = payOutcome
 
-          // 非极速模式：顺手直达 /billing/<ID>/credits 读取免费试用 / 促销赠金剩余金额与天数
           let creditsInfo: Awaited<ReturnType<typeof extractCreditsFromWebContents>> | null = null
-          if (!fastMode && cfg.collectGcpVt && !accountSignal.aborted && !hiddenWin.isDestroyed()) {
+          if (!fastMode && cfg.collectGcpVt && !accountSignal.aborted && !runner.isDestroyed()) {
             const creditsUrl = `https://console.cloud.google.com/billing/${billingId}/credits`
-            const credLoaded = await loadUrlAndWait(hiddenWin, creditsUrl, accountSignal)
-            if (credLoaded && !accountSignal.aborted && !hiddenWin.isDestroyed()) {
+            const credLoaded = await runner.loadUrl(creditsUrl, accountSignal)
+            if (credLoaded && !accountSignal.aborted && !runner.isDestroyed()) {
               await abortableSleep(randomBetween(2600, 3600), accountSignal)
-              if (!accountSignal.aborted && !hiddenWin.isDestroyed()) {
-                creditsInfo = await extractCreditsFromWebContents(hiddenWin.webContents)
+              if (!accountSignal.aborted && !runner.isDestroyed()) {
+                creditsInfo = await extractCreditsFromWebContents(runner.wc)
               }
             }
           }
@@ -934,7 +987,7 @@ export function createCollectorModule(deps: {
                 savedGcp.gcpTrialRemaining !== null
                   ? ` | 赠金余${formatCurrencyAmount(savedGcp.gcpTrialRemaining, gCur, { compact: true })}${savedGcp.gcpTrialDaysLeft !== null ? `(${savedGcp.gcpTrialDaysLeft}天)` : ''}`
                   : ''
-              const modeTag = fastMode ? (usedCache ? '极速1页·命中缓存' : '极速1页') : 'GCP成功'
+              const modeTag = fastMode ? (usedCache ? '真内核·极速命中缓存' : '真内核·极速') : '真内核·GCP成功'
               appendLog(
                 'ok',
                 `[${modeTag}] ${accountName} [${gCur}] | 原值 ${mergedGcpRes.rawText ?? '—'} → ${balText}${trialText}`,
@@ -949,7 +1002,6 @@ export function createCollectorModule(deps: {
             }
           }
 
-          // 若在 /payment 页直接抓到了同页嵌套的「预付款 - AI Studio (Cloud Prepay)」，立刻落库！
           if (cfg.collectAiStudio && payRes.companionAiStudio?.ok) {
             const savedAis = await deps.billing.recordProviderResult(
               sessionId,
@@ -971,9 +1023,8 @@ export function createCollectorModule(deps: {
               { sessionId, accountName }
             )
           }
-        } else if (cfg.collectGcpVt && !accountSignal.aborted && !hiddenWin.isDestroyed()) {
-          // 未找到 18 位结算账号 ID 或支付子帧超时（例如代理延迟过高或尚未开通结算账号）
-          const res = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+        } else if (cfg.collectGcpVt && !accountSignal.aborted && !runner.isDestroyed()) {
+          const res = await gcpVtBillingProvider.extractFromWebContents(runner.wc)
           await deps.billing.recordProviderResult(sessionId, res, 'scheduled')
           const diagNote =
             payOutcome.kind === 'no_billing_id' && payOutcome.diagDetail
@@ -987,20 +1038,17 @@ export function createCollectorModule(deps: {
         }
       }
 
-      // 若已掉登录且启用了遇验证自动停手，则跳过 AI Studio 避免重复触发风控
       if (hitNeedLogin && cfg.stopOnAuthChallenge) {
         return
       }
 
-      // 3B. 非极速模式下，若 /payment 页未包含 Cloud Prepay 预付费子帧，再尝试访问 AI Studio 消费页兜底
       if (!fastMode && cfg.collectAiStudio && !gotAiStudioFromPayment && !accountSignal.aborted) {
-        const loaded = await loadUrlAndWait(hiddenWin, aiStudioBillingProvider.defaultUrl, accountSignal)
-        if (!accountSignal.aborted && loaded && !hiddenWin.isDestroyed()) {
+        const loaded = await runner.loadUrl(aiStudioBillingProvider.defaultUrl, accountSignal)
+        if (!accountSignal.aborted && loaded && !runner.isDestroyed()) {
           await abortableSleep(randomBetween(3200, SPA_SETTLE_MS + 600), accountSignal)
-          if (!accountSignal.aborted && !hiddenWin.isDestroyed()) {
-            const res = await aiStudioBillingProvider.extractFromWebContents(hiddenWin.webContents)
+          if (!accountSignal.aborted && !runner.isDestroyed()) {
+            const res = await aiStudioBillingProvider.extractFromWebContents(runner.wc)
             const saved = await deps.billing.recordProviderResult(sessionId, res, 'scheduled', {
-              // 若该账号 GCP 已采集成功，纯 GCP 号没有独立 AI Studio 预付余额属于正常，不覆盖成功态为报错
               silentError: gotSuccess && !res.needLogin
             })
             if (res.needLogin) {
@@ -1065,12 +1113,7 @@ export function createCollectorModule(deps: {
     } finally {
       clearTimeout(accountTimeout)
       signal.removeEventListener('abort', onParentAbort)
-      detachTimezone()
-      if (cfg.saveBandwidth) detachBandwidthHook(targetSession, wcId)
-      activeHiddenWindows.delete(hiddenWin)
-      if (!hiddenWin.isDestroyed()) {
-        hiddenWin.destroy()
-      }
+      await runner.dispose()
     }
   }
 
@@ -1294,11 +1337,10 @@ export function createCollectorModule(deps: {
     if (abortController) {
       abortController.abort()
     }
-    for (const win of [...activeHiddenWindows]) {
-      if (!win.isDestroyed()) win.destroy()
+    for (const disposeFn of [...activeCollectorDisposers]) {
+      void disposeFn().catch(() => undefined)
     }
-    activeHiddenWindows.clear()
-    clearAllBandwidthHooks()
+    activeCollectorDisposers.clear()
     state.activeAccountNames = []
     state.activeSessionIds = []
     broadcastState()
@@ -1447,44 +1489,36 @@ export function createCollectorModule(deps: {
         }
       }
 
-      const partition = partitionFor(sessionId)
-      const targetSession = session.fromPartition(partition)
-
       const releaseSlot = await acquireManualReadSlot()
       const controller = new AbortController()
       const signal = controller.signal
+      let runner: RealCollectorSession | null = null
 
-      const hiddenWin = new BrowserWindow({
-        show: false,
-        width: viewport.width,
-        height: viewport.height,
-        webPreferences: {
-          partition,
-          sandbox: true,
-          contextIsolation: true,
-          backgroundThrottling: false
-        }
-      })
-      activeHiddenWindows.add(hiddenWin)
-      const wcId = hiddenWin.webContents.id
-      if (cfg.saveBandwidth) {
-        attachBandwidthHook(targetSession, wcId)
-      }
-      // 硬超时（直连 45s / 代理 70s）直接销毁隐藏窗，彻底打破任何挂起的 executeJavaScript 或慢 iframe
       const overallTimeout = setTimeout(() => {
         controller.abort()
-        if (!hiddenWin.isDestroyed()) hiddenWin.destroy()
-      }, slowProxy ? 70_000 : 45_000)
+        void runner?.dispose()
+      }, slowProxy ? 75_000 : 50_000)
 
       const existingTrial = db.billingLatest[sessionId]?.gcpTrialRemaining ?? null
       const skipCreditsInFastMode = Boolean(cfg.fastPaymentOnly) && existingTrial !== null
-      const detachTimezone = await applyCdpTimezoneOverride(hiddenWin, env.timezone, env.geoSynced)
 
       appendLog(
         'info',
-        `[单号直读] 开始后台读取「${accountName}」${cachedBillingId ? `（命中结算 ID 缓存 ${cachedBillingId}）` : 'GCP 结算、赠金与 AI Studio 账单'}…`,
+        `[真内核直读] 开始后台读取「${accountName}」${cachedBillingId ? `（命中结算 ID 缓存 ${cachedBillingId}）` : 'GCP 结算、赠金与 AI Studio 账单'}…`,
         { sessionId, accountName }
       )
+
+      const opened = await openRealKernelCollectorSession(sessionId, cfg, viewport, signal)
+      if (!opened.ok) {
+        clearTimeout(overallTimeout)
+        releaseSlot()
+        appendLog('warn', `[真内核直读失败] ${accountName} — ${opened.error}`, {
+          sessionId,
+          accountName
+        })
+        return { ok: false, sessionId, error: opened.error }
+      }
+      runner = opened.session
 
       let latestSnap: BillingSnapshot | null = null
       let gcpOk = false
@@ -1494,8 +1528,7 @@ export function createCollectorModule(deps: {
       let lastErr = ''
 
       try {
-        // Step A & B1: 优先利用缓存/已有标签中的结算 ID 直达 /payment（未命中再回退 /billing 发现）
-        const payOutcome = await loadPaymentPageWithCache(hiddenWin, cachedBillingId, signal, {
+        const payOutcome = await loadPaymentPageWithCache(runner, cachedBillingId, signal, {
           slowProxy
         })
         if (payOutcome.kind === 'need_login') {
@@ -1510,7 +1543,7 @@ export function createCollectorModule(deps: {
               rawText: null,
               rawAmount: null,
               needLogin: true,
-              error: '检测到 Google 登录页面，请先在该账号窗口完成登录'
+              error: '检测到 Google 登录页面，请先打开该环境的真内核浏览器完成登录'
             },
             'manual_read'
           )
@@ -1523,20 +1556,19 @@ export function createCollectorModule(deps: {
             sessionId,
             platform: 'gcp_vt',
             needLogin: true,
-            error: `「${accountName}」未登录谷歌云或登录态已过期，请先在右侧完成登录后再点读账单`
+            error: `「${accountName}」未登录谷歌云或登录态已过期，请先点「▶ 打开」完成登录后再采集`
           }
-        } else if (payOutcome.kind === 'payment_ready' && !signal.aborted && !hiddenWin.isDestroyed()) {
+        } else if (payOutcome.kind === 'payment_ready' && !signal.aborted && !runner.isDestroyed()) {
           const { billingId, payRes } = payOutcome
 
-          // Step B2: 完整模式或尚未采过赠金时顺带刷新 /credits 赠金；极速 1 页模式且已有赠金快照则跳过省时
           let creditsInfo: Awaited<ReturnType<typeof extractCreditsFromWebContents>> | null = null
-          if (!skipCreditsInFastMode && !signal.aborted && !hiddenWin.isDestroyed()) {
+          if (!skipCreditsInFastMode && !signal.aborted && !runner.isDestroyed()) {
             const creditsUrl = `https://console.cloud.google.com/billing/${billingId}/credits`
-            const credLoaded = await loadUrlAndWait(hiddenWin, creditsUrl, signal)
-            if (credLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+            const credLoaded = await runner.loadUrl(creditsUrl, signal)
+            if (credLoaded && !signal.aborted && !runner.isDestroyed()) {
               await abortableSleep(randomBetween(2200, 3000), signal)
-              if (!signal.aborted && !hiddenWin.isDestroyed()) {
-                creditsInfo = await extractCreditsFromWebContents(hiddenWin.webContents)
+              if (!signal.aborted && !runner.isDestroyed()) {
+                creditsInfo = await extractCreditsFromWebContents(runner.wc)
               }
             }
           }
@@ -1571,8 +1603,8 @@ export function createCollectorModule(deps: {
           }
         } else if (payOutcome.kind === 'no_billing_id' && payOutcome.loadFailed) {
           lastErr = '无法打开谷歌云结算页，请检查网络或代理连通性'
-        } else if (!signal.aborted && !hiddenWin.isDestroyed()) {
-          const res = await gcpVtBillingProvider.extractFromWebContents(hiddenWin.webContents)
+        } else if (!signal.aborted && !runner.isDestroyed()) {
+          const res = await gcpVtBillingProvider.extractFromWebContents(runner.wc)
           latestSnap = await deps.billing.recordProviderResult(sessionId, res, 'manual_read')
           if (res.noBillingAccount) {
             noBillingAccount = true
@@ -1584,15 +1616,12 @@ export function createCollectorModule(deps: {
           if (res.error) lastErr = `${res.error}${diagNote}`
         }
 
-        // Step C: 若 /payment 未读到内嵌 AI Studio 预付钱包，再兜底访问 AI Studio 页面
-        if (!aisOk && !hitNeedLogin && !signal.aborted && !hiddenWin.isDestroyed()) {
-          const aisLoaded = await loadUrlAndWait(hiddenWin, aiStudioBillingProvider.defaultUrl, signal)
-          if (aisLoaded && !signal.aborted && !hiddenWin.isDestroyed()) {
+        if (!aisOk && !hitNeedLogin && !signal.aborted && !runner.isDestroyed()) {
+          const aisLoaded = await runner.loadUrl(aiStudioBillingProvider.defaultUrl, signal)
+          if (aisLoaded && !signal.aborted && !runner.isDestroyed()) {
             await abortableSleep(randomBetween(3200, SPA_SETTLE_MS + 600), signal)
-            if (!signal.aborted && !hiddenWin.isDestroyed()) {
-              const aisRes = await aiStudioBillingProvider.extractFromWebContents(
-                hiddenWin.webContents
-              )
+            if (!signal.aborted && !runner.isDestroyed()) {
+              const aisRes = await aiStudioBillingProvider.extractFromWebContents(runner.wc)
               latestSnap = await deps.billing.recordProviderResult(sessionId, aisRes, 'manual_read', {
                 silentError: gcpOk && !aisRes.needLogin
               })
@@ -1655,18 +1684,13 @@ export function createCollectorModule(deps: {
         }
 
         const errMsg = noBillingAccount
-          ? `「${accountName}」暂未开通 Google Cloud 结算账号，请先在右侧完成开通/绑卡后再读账单`
+          ? `「${accountName}」暂未开通 Google Cloud 结算账号，请先打开真内核浏览器完成开通/绑卡后再采集`
           : lastErr || `未能从「${accountName}」读取到有效 GCP 或 AI Studio 账单金额`
         appendLog('warn', `[单号直读未读到] ${accountName} — ${errMsg}`, { sessionId, accountName })
         return { ok: false, sessionId, error: errMsg }
       } finally {
         clearTimeout(overallTimeout)
-        detachTimezone()
-        if (cfg.saveBandwidth) detachBandwidthHook(targetSession, wcId)
-        activeHiddenWindows.delete(hiddenWin)
-        if (!hiddenWin.isDestroyed()) {
-          hiddenWin.destroy()
-        }
+        await runner.dispose()
         releaseSlot()
       }
     })().finally(() => {

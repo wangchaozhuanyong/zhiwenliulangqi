@@ -180,6 +180,15 @@ export function createCloudDockSettingsModule(deps: {
       if (typeof patch.defaultNewWindowManualProxyOnly === 'boolean') {
         db.settings.defaultNewWindowManualProxyOnly = patch.defaultNewWindowManualProxyOnly
       }
+      if (
+        patch.defaultBrowserKernel === 'fingerprint' ||
+        patch.defaultBrowserKernel === 'genuine_chrome'
+      ) {
+        db.settings.defaultBrowserKernel = patch.defaultBrowserKernel
+      }
+      if (typeof patch.strictDnsOnGenuineChrome === 'boolean') {
+        db.settings.strictDnsOnGenuineChrome = patch.strictDnsOnGenuineChrome
+      }
       if (typeof patch.killSwitchEnabled === 'boolean') {
         db.settings.killSwitchEnabled = patch.killSwitchEnabled
       }
@@ -822,6 +831,14 @@ export function createCloudDockSettingsModule(deps: {
               defaultNewWindowManualProxyOnly:
                 typeof incoming.settings.defaultNewWindowManualProxyOnly === 'boolean'
                   ? incoming.settings.defaultNewWindowManualProxyOnly
+                  : false,
+              defaultBrowserKernel:
+                incoming.settings.defaultBrowserKernel === 'genuine_chrome'
+                  ? 'genuine_chrome'
+                  : 'fingerprint',
+              strictDnsOnGenuineChrome:
+                typeof incoming.settings.strictDnsOnGenuineChrome === 'boolean'
+                  ? incoming.settings.strictDnsOnGenuineChrome
                   : false,
               quickLinks: normalizeQuickLinks(incoming.settings.quickLinks),
               externalKernelPath: samePlatform

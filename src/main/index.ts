@@ -950,18 +950,20 @@ app.whenReady().then(async () => {
     },
     getMainWindow: () => mainWindow,
     isManualProxyOnly: (id: string) => cloudDockRuntime?.isManualProxyOnly(id) ?? false,
-    onActiveChanged: (id: string | null): void => {
-      created.switchSession(id)
-    },
-    onDeleted: async (id: string, nextActiveId: string | null): Promise<void> => {
-      // 先切后毁：切换即时响应 UI，销毁（含清分区数据）异步收尾。
-      // switchSession 包 catch（R3 定案）：切换抛错（如级联落到的 next id 被判非法）
-      // 不得跳过销毁——否则盘已删净而分区残留。destroy 的 catch 兜底：销毁链含
-      // partitionFor 读入口校验等抛错路径，fire-and-forget 不接 catch 会成未处理拒绝
+    onActiveChanged: (): void => {
+      // 真内核指纹浏览器架构下，主窗口仅为环境管理台；选中账号行不再拉起内嵌 Electron WebContentsView
+      // 避免后台静默占用内存或用 Electron UA 访问目标网页
       try {
-        created.switchSession(nextActiveId)
+        created.switchSession(null)
+      } catch {
+        // ignore
+      }
+    },
+    onDeleted: async (id: string): Promise<void> => {
+      try {
+        created.switchSession(null)
       } catch (error) {
-        console.warn(`[main] 删除后级联切换到 ${nextActiveId} 失败:`, error)
+        console.warn(`[main] 删除后清空内嵌视图失败:`, error)
       }
       await destroyDeletedSession(id)
       cloudDockRuntime?.onSessionsDeleted([id])
@@ -982,11 +984,11 @@ app.whenReady().then(async () => {
     // 批量关闭选中：一次切到级联 activeId（同步摘 view、广播快照）再逐会话异步销毁
     // 清分区（N 次逐条切换不可取——一次切换 + 并行销毁，计划契约点 3 定案）；选中集
     // 不含激活会话时级联 id 即原激活值，switchSession 同 id no-op 无副作用
-    onBatchDeleted: async (ids: string[], nextActiveId: string | null): Promise<void> => {
+    onBatchDeleted: async (ids: string[]): Promise<void> => {
       try {
-        created.switchSession(nextActiveId)
+        created.switchSession(null)
       } catch (error) {
-        console.warn(`[main] 批量删除后级联切换到 ${nextActiveId} 失败:`, error)
+        console.warn(`[main] 批量删除后清空内嵌视图失败:`, error)
       }
       const results = await Promise.allSettled(ids.map(destroyDeletedSession))
       cloudDockRuntime?.onSessionsDeleted(ids)
@@ -1206,7 +1208,8 @@ app.whenReady().then(async () => {
   void loadSnapshot()
     .then((snapshot) => {
       knownSessionIds = snapshot.sessions.map((item) => item.id)
-      registry?.init(snapshot.activeId)
+      // 真内核指纹浏览器架构下，启动时只初始化注册表与分区元数据，不自动挂载内嵌 Electron WebContentsView
+      registry?.init(null)
       // 未来版本快照只读保护提示（2026-12-14 降级保护修复）：盘面版本高于当前支持
       // 时弹原生提示框告知只读保护与升级建议——数据不被隔离重置，改动不落盘
       //（事故立案 notes/issue/2026-12/2026-12-14-旧版读到未来快照隔离重置.md）

@@ -455,6 +455,10 @@ function normalizeSettings(raw: Partial<CloudDockSettings> | undefined): CloudDo
     typeof raw.defaultNewWindowManualProxyOnly === 'boolean'
       ? raw.defaultNewWindowManualProxyOnly
       : false
+  base.defaultBrowserKernel =
+    raw.defaultBrowserKernel === 'genuine_chrome' ? 'genuine_chrome' : 'fingerprint'
+  base.strictDnsOnGenuineChrome =
+    typeof raw.strictDnsOnGenuineChrome === 'boolean' ? raw.strictDnsOnGenuineChrome : false
   if (typeof raw.killSwitchEnabled === 'boolean') base.killSwitchEnabled = raw.killSwitchEnabled
   if (typeof raw.blockWebRtcLeak === 'boolean') base.blockWebRtcLeak = raw.blockWebRtcLeak
   if (typeof raw.autoGeoSync === 'boolean') base.autoGeoSync = raw.autoGeoSync

@@ -876,6 +876,13 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
       if (isWorkbenchContext) {
         menu.append(
           new MenuItem({
+            label: t('sessions.sessionRow.menu.openExternal'),
+            click: () => dispatch('openExternal')
+          })
+        )
+        menu.append(new MenuItem({ type: 'separator' }))
+        menu.append(
+          new MenuItem({
             label: t('sessions.sessionRow.menu.runVtSaAuto3'),
             click: () => dispatch('runVtSaAuto3')
           })
@@ -904,12 +911,27 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
           click: () => dispatch('move')
         })
       )
-      menu.append(
-        new MenuItem({
-          label: t('chromeImport.menu.importChromeData'),
-          click: () => dispatch('importChrome')
-        })
-      )
+      if (isWorkbenchContext) {
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.importCookies'),
+            click: () => dispatch('importCookies')
+          })
+        )
+        menu.append(
+          new MenuItem({
+            label: t('sessions.sessionRow.menu.migrateLegacyCookies'),
+            click: () => dispatch('migrateLegacyCookies')
+          })
+        )
+      } else {
+        menu.append(
+          new MenuItem({
+            label: t('chromeImport.menu.importChromeData'),
+            click: () => dispatch('importChrome')
+          })
+        )
+      }
       menu.append(
         new MenuItem({
           label: t('sessions.sessionProxy.menuEntry'),

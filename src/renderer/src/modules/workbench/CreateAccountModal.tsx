@@ -11,6 +11,7 @@ import {
   GOOGLE_QUICK_URLS,
   MAJOR_COUNTRIES,
   normalizeStartupUrls,
+  type BrowserKernelMode,
   type ProxyPoolItem
 } from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
@@ -53,6 +54,7 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const bindProxyToSession = useCloudDockStore((s) => s.bindProxyToSession)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
 
   const availableProxySlots = useMemo(
     () =>
@@ -91,6 +93,10 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   const [manualProxyOnly, setManualProxyOnly] = useState(() =>
     Boolean(settings.defaultNewWindowManualProxyOnly)
   )
+  const [kernelMode, setKernelMode] = useState<BrowserKernelMode>(
+    () => settings.defaultBrowserKernel ?? 'fingerprint'
+  )
+  const [launchAfterCreate, setLaunchAfterCreate] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
@@ -183,16 +189,18 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
           sessionId: newSessionId,
           allowDirectBypass: true,
           manualProxyOnly,
+          kernelMode,
           ...(pinned ? { pinned: true } : {})
         })
         proxySummary = '，已设为本窗口直连（免熔断）'
       }
 
-      if (proxyMode !== 'direct_bypass' && (pinned || manualProxyOnly !== Boolean(settings.defaultNewWindowManualProxyOnly))) {
+      if (proxyMode !== 'direct_bypass') {
         await updateAccountMeta({
           sessionId: newSessionId,
           ...(pinned ? { pinned: true } : {}),
-          manualProxyOnly
+          manualProxyOnly,
+          kernelMode
         })
       }
 
@@ -200,13 +208,21 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
         await updateSettings({
           defaultStartupUrls: resolvedStartupUrls,
           ...(proxyMode !== 'manual' ? { defaultNewWindowProxyMode: proxyMode } : {}),
-          defaultNewWindowManualProxyOnly: manualProxyOnly
+          defaultNewWindowManualProxyOnly: manualProxyOnly,
+          defaultBrowserKernel: kernelMode
         })
       }
 
       onClose()
       await selectSession(newSessionId)
-      message.success(`已创建窗口「${finalName}」${proxySummary}`)
+      if (launchAfterCreate) {
+        const launchRes = await launchExternalBrowser({ sessionId: newSessionId, mode: 'auto' })
+        if (!launchRes.ok) {
+          message.warning(`已创建环境「${finalName}」，但启动失败：${launchRes.error || '请检查代理或内核'}`)
+          return
+        }
+      }
+      message.success(`已创建环境「${finalName}」${proxySummary}`)
     } catch (error) {
       console.error('[CreateAccountModal] 创建失败:', error)
       message.error('创建窗口失败，请稍后重试')
@@ -245,11 +261,11 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
   return (
     <Modal
       open={open}
-      title="新建谷歌账号窗口"
+      title="新建指纹浏览器环境"
       width={580}
       centered
       confirmLoading={submitting}
-      okText="创建并打开窗口"
+      okText={launchAfterCreate ? '创建并启动浏览器' : '创建环境'}
       cancelText="取消"
       onOk={() => void handleSubmit()}
       onCancel={() => {
@@ -351,6 +367,36 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
               placeholder="例如：美区卡 / 300 赠金 / 已开 Vertex"
             />
           </label>
+        </div>
+
+        {/* 浏览器内核选择 */}
+        <div className="cd-create-section">
+          <div className="cd-create-section-head">
+            <span className="cd-create-label" style={{ fontWeight: 600, color: 'var(--cd-text)' }}>
+              浏览器内核引擎
+            </span>
+            <span style={{ fontSize: 11, color: 'var(--cd-text-faint)' }}>
+              两种内核均独立 Profile、完全隔离 Cookie，Google 官方 100% 信任
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button
+              type="button"
+              className={`cd-create-mode-card ${kernelMode === 'fingerprint' ? 'active' : ''}`}
+              onClick={() => setKernelMode('fingerprint')}
+            >
+              <span className="cd-create-mode-title">🧬 C++ 指纹内核（推荐）</span>
+              <span className="cd-create-mode-sub">底层 Canvas/WebGL/Audio/时区独立防关联</span>
+            </button>
+            <button
+              type="button"
+              className={`cd-create-mode-card ${kernelMode === 'genuine_chrome' ? 'active' : ''}`}
+              onClick={() => setKernelMode('genuine_chrome')}
+            >
+              <span className="cd-create-mode-title">🌐 本机正版 Google Chrome</span>
+              <span className="cd-create-mode-sub">Google 官方二进制签名，超高信任度</span>
+            </button>
+          </div>
         </div>
 
         {/* 第二区块：代理 IP 预设 */}
@@ -535,14 +581,21 @@ export default function CreateAccountModal(props: CreateAccountModalProps): Reac
             onChange={(e) => setSaveAsDefault(e.target.checked)}
             style={{ fontSize: 12 }}
           >
-            将本次「启动网站 / 代理方式」保存为全局默认
+            将本次「内核 / 启动网站 / 代理方式」保存为全局默认
+          </Checkbox>
+          <Checkbox
+            checked={launchAfterCreate}
+            onChange={(e) => setLaunchAfterCreate(e.target.checked)}
+            style={{ fontSize: 12 }}
+          >
+            创建后立即启动真内核浏览器
           </Checkbox>
           <Checkbox
             checked={pinned}
             onChange={(e) => setPinned(e.target.checked)}
             style={{ fontSize: 12 }}
           >
-            置顶常驻（不自动休眠）
+            置顶显示
           </Checkbox>
         </div>
       </div>

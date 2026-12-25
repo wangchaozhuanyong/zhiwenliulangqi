@@ -36,6 +36,8 @@ export default function SchedulerView(): React.JSX.Element {
   const stopCollector = useCloudDockStore((s) => s.stopCollector)
   const clearCollectorLogs = useCloudDockStore((s) => s.clearCollectorLogs)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
+  const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
 
   const [flaggedFilter, setFlaggedFilter] = useState<string>('all')
   const [flaggedPage, setFlaggedPage] = useState(1)
@@ -567,10 +569,21 @@ export default function SchedulerView(): React.JSX.Element {
                               className="cd-btn cd-btn-soft"
                               onClick={() => {
                                 void selectSession(item.sessionId)
-                                setActiveView('workbench')
+                                if (item.reason === 'proxy_offline') {
+                                  openProxyPicker(item.sessionId)
+                                } else {
+                                  void launchExternalBrowser({
+                                    sessionId: item.sessionId,
+                                    mode: 'auto'
+                                  }).then((res) => {
+                                    if (!res.ok) {
+                                      message.warning(res.error || '打开浏览器失败')
+                                    }
+                                  })
+                                }
                               }}
                             >
-                              去窗口处理
+                              {item.reason === 'proxy_offline' ? '更换代理' : '▶ 打开处理'}
                             </button>
                           </td>
                         </tr>

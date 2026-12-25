@@ -430,11 +430,14 @@ export interface PopupRowMenuPayload {
 
 /** 菜单项动作键（与 renderer 既有编排一一对应） */
 export type RowMenuActionKey =
+  | 'openExternal'
   | 'rename'
   | 'editNote'
   | 'clone'
   | 'move'
   | 'importChrome'
+  | 'importCookies'
+  | 'migrateLegacyCookies'
   | 'proxy'
   | 'rotateIp'
   | 'directConnect'

@@ -27,11 +27,12 @@ import {
   type CreateSavedAddressPayload,
   type FillAddressFieldResult,
   type GenerateAddressPayload,
+  type RunningBrowserWindowInfo,
   type SavedAddressActionResult,
   type SavedAddressRecord,
   type UpdateSavedAddressPayload
 } from '../../../shared/modules'
-import { fillIntoWebContents } from '../fill-helper'
+import { fillIntoCdpBrowser, fillIntoWebContents } from '../fill-helper'
 import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 
@@ -782,6 +783,8 @@ export function createAddressModule(deps: {
   storage: CloudDockStorage
   getMainWindow: () => BrowserWindow | null
   getActiveWebContents: () => WebContents | null
+  getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
+  focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): AddressModule {
   function listCountries(): AddressCountryOption[] {
     return COUNTRY_CONFIGS.map(toPublicCountryOption)
@@ -1003,6 +1006,15 @@ export function createAddressModule(deps: {
     const clean = typeof text === 'string' ? text : ''
     if (!clean) return { ok: false, error: '内容为空' }
     clipboard.writeText(clean)
+
+    const running = deps.getTargetRunningBrowser?.() ?? null
+    if (running) {
+      const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'text', async () => {
+        await deps.focusRunningBrowser?.(running.sessionId)
+      })
+      return { ok: true, inserted: res.inserted }
+    }
+
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {
       return { ok: true, inserted: false }

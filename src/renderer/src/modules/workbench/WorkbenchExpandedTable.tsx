@@ -1,4 +1,4 @@
-// 左侧「⤢ 展开全宽账号大表」视图：一行一账号、列排序、分页、勾选批量移分组/配代理/休眠，双击或点「打开」秒回右侧真浏览器
+// 专业指纹浏览器核心工作台（全宽环境管理大表）：一键启动/聚焦/关闭真内核浏览器、多窗平铺/层叠、内核切换、代理与余额总览、勾选批量操作
 import { useMemo, useState } from 'react'
 import { App as AntdApp, Checkbox } from 'antd'
 import {
@@ -12,7 +12,8 @@ import {
   formatCurrencyAmount,
   resolveAisCurrency,
   resolveGcpCurrency,
-  type ProxyPoolItem
+  type ProxyPoolItem,
+  type RunningBrowserWindowInfo
 } from '../../../../shared/modules'
 import { useCloudDockStore } from '../store'
 import PaginationBar from '../components/PaginationBar'
@@ -33,7 +34,7 @@ export type ExpandedStatusFilter =
   | 'crm_setup'
   | 'crm_healthy'
   | 'crm_trial'
-type SortKey = 'default' | 'debt_desc' | 'balance_desc' | 'trial_asc' | 'name_asc'
+type SortKey = 'default' | 'running_first' | 'debt_desc' | 'balance_desc' | 'trial_asc' | 'name_asc'
 
 function normalizeCardKey(card: string | undefined): string {
   return (card ?? '').replace(/[\s-]+/g, '').toLowerCase()
@@ -48,14 +49,21 @@ export interface WorkbenchExpandedTableProps {
   statusFilter: ExpandedStatusFilter
   proxyById: Map<string, ProxyPoolItem>
   wsNameMap: Map<string, string>
-  liveSet: Set<string>
+  runningMap: Map<string, RunningBrowserWindowInfo>
+  openingIds: Set<string>
+  collectingIds: Set<string>
   cardUsageMap: Map<string, number>
   debtCount: number
   onSearchChange: (q: string) => void
   onWorkspaceChange: (wsId: string) => void
   onStatusFilterChange: (f: ExpandedStatusFilter) => void
-  onCollapse: () => void
-  onOpenAccount: (sessionId: string) => void
+  onSelectRow: (sessionId: string) => void
+  onLaunchAccount: (sessionId: string, mode?: 'auto' | 'google_login' | 'external_kernel') => void
+  onFocusAccount: (sessionId: string) => void
+  onCloseAccount: (sessionId: string) => void
+  onCollectOne: (sessionId: string) => void
+  onBatchLaunch: (sessionIds: string[]) => Promise<void>
+  onBatchClose: (sessionIds: string[]) => Promise<void>
   onOpenCreate: () => void
   onOpenImport: () => void
   onOpenEditMeta: (session: StoredSession) => void
@@ -80,14 +88,21 @@ export default function WorkbenchExpandedTable(
     statusFilter,
     proxyById,
     wsNameMap,
-    liveSet,
+    runningMap,
+    openingIds,
+    collectingIds,
     cardUsageMap,
     debtCount,
     onSearchChange,
     onWorkspaceChange,
     onStatusFilterChange,
-    onCollapse,
-    onOpenAccount,
+    onSelectRow,
+    onLaunchAccount,
+    onFocusAccount,
+    onCloseAccount,
+    onCollectOne,
+    onBatchLaunch,
+    onBatchClose,
     onOpenCreate,
     onOpenImport,
     onOpenEditMeta,
@@ -101,17 +116,20 @@ export default function WorkbenchExpandedTable(
   } = props
 
   const { message } = AntdApp.useApp()
+  const settings = useCloudDockStore((s) => s.settings)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const billing = useCloudDockStore((s) => s.billing)
   const exchangeRates = useCloudDockStore((s) => s.exchangeRates)
-  const lru = useCloudDockStore((s) => s.lru)
   const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
+  const sidebarDensity = useCloudDockStore((s) => s.sidebarDensity)
+  const setSidebarDensity = useCloudDockStore((s) => s.setSidebarDensity)
   const togglePin = useCloudDockStore((s) => s.togglePin)
   const updateAccountMeta = useCloudDockStore((s) => s.updateAccountMeta)
   const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
   const autoMatchProxies = useCloudDockStore((s) => s.autoMatchProxies)
-  const sleepSession = useCloudDockStore((s) => s.sleepSession)
+  const setVtCredBarOpen = useCloudDockStore((s) => s.setVtCredBarOpen)
+  const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
 
   const [sortBy, setSortBy] = useState<SortKey>('default')
   const [page, setPage] = useState(1)
@@ -120,7 +138,9 @@ export default function WorkbenchExpandedTable(
   const [batchMoveTarget, setBatchMoveTarget] = useState<string>('')
   const [batchBusy, setBatchBusy] = useState(false)
 
+  const isCompact = sidebarDensity === 'compact'
   const rates = exchangeRates.rates
+  const globalDefaultKernel = settings.defaultBrowserKernel ?? 'fingerprint'
 
   const workspaceScopedSessions = useMemo(
     () =>
@@ -173,7 +193,7 @@ export default function WorkbenchExpandedTable(
         (b?.gcpBalance !== null && b?.gcpBalance !== undefined && b.gcpBalance < 0) ||
         (b?.aisBalance !== null && b?.aisBalance !== undefined && b.aisBalance < 0)
       if (statusFilter === 'debt' && !hasDebt) return false
-      if (statusFilter === 'live' && !liveSet.has(s.id)) return false
+      if (statusFilter === 'live' && !runningMap.has(s.id)) return false
       if (statusFilter === 'pinned' && !meta?.pinned) return false
       if (statusFilter === 'proxied' && !boundPx && !s.proxy) return false
       if (statusFilter === 'unbound' && (boundPx || s.proxy)) return false
@@ -218,7 +238,11 @@ export default function WorkbenchExpandedTable(
     }
 
     return [...base].sort((a, b) => {
-      if (sortBy === 'debt_desc') {
+      if (sortBy === 'running_first') {
+        const ar = runningMap.has(a.id) ? 1 : 0
+        const br = runningMap.has(b.id) ? 1 : 0
+        if (ar !== br) return br - ar
+      } else if (sortBy === 'debt_desc') {
         const diff = rowDebtUsd(b) - rowDebtUsd(a)
         if (Math.abs(diff) > 0.001) return diff
       } else if (sortBy === 'balance_desc') {
@@ -241,7 +265,7 @@ export default function WorkbenchExpandedTable(
     proxyById,
     lifecycleById,
     statusFilter,
-    liveSet,
+    runningMap,
     search,
     wsNameMap,
     sortBy,
@@ -305,7 +329,7 @@ export default function WorkbenchExpandedTable(
     try {
       await onBatchMoveToWorkspace(validSelectedIds, targetWsId)
       const label = targetWsId ? (wsNameMap.get(targetWsId) ?? targetWsId) : '未分组'
-      message.success(`已将 ${validSelectedIds.length} 个账号批量移入「${label}」`)
+      message.success(`已将 ${validSelectedIds.length} 个环境批量移入「${label}」`)
       setSelectedIds([])
       setBatchMoveTarget('')
     } finally {
@@ -318,7 +342,7 @@ export default function WorkbenchExpandedTable(
     const eligibleIds = validSelectedIds.filter((id) => !accountMeta[id]?.manualProxyOnly)
     const skippedManual = validSelectedIds.length - eligibleIds.length
     if (eligibleIds.length === 0) {
-      message.info(`所选 ${skippedManual} 个账号均已锁定「🔒 仅手动指定 IP」，已跳过自动分配`)
+      message.info(`所选 ${skippedManual} 个环境均已锁定「🔒 仅手动指定 IP」，已跳过自动分配`)
       return
     }
     setBatchBusy(true)
@@ -328,7 +352,7 @@ export default function WorkbenchExpandedTable(
         onlyUnboundOrOffline: true
       })
       const skipTail =
-        skippedManual > 0 ? `，已跳过 ${skippedManual} 个「仅手动指定 IP」账号` : ''
+        skippedManual > 0 ? `，已跳过 ${skippedManual} 个「仅手动指定 IP」环境` : ''
       message.success(
         `批量配代理完成：成功绑定 ${res.assignedCount} 个${res.insufficientCount > 0 ? `，另有 ${res.insufficientCount} 个缺少空位` : ''}${skipTail}`
       )
@@ -348,32 +372,35 @@ export default function WorkbenchExpandedTable(
       )
       message.success(
         manualOnly
-          ? `已将 ${validSelectedIds.length} 个账号设为「🔒 仅手动指定 IP」，不参与随机/一键自动分配`
-          : `已为 ${validSelectedIds.length} 个账号恢复允许自动分配代理`
+          ? `已将 ${validSelectedIds.length} 个环境设为「🔒 仅手动指定 IP」，不参与随机/一键自动分配`
+          : `已为 ${validSelectedIds.length} 个环境恢复允许自动分配代理`
       )
     } finally {
       setBatchBusy(false)
     }
   }
 
-  const handleBatchSleep = async (): Promise<void> => {
-    const liveTargets = validSelectedIds.filter((id) => liveSet.has(id))
-    if (liveTargets.length === 0) {
-      message.info('勾选的账号均已处于休眠状态')
-      return
-    }
+  const handleBatchLaunchClick = async (): Promise<void> => {
+    if (validSelectedIds.length === 0) return
     setBatchBusy(true)
     try {
-      let count = 0
-      for (const id of liveTargets) {
-        const ok = await sleepSession(id)
-        if (ok) count += 1
-      }
-      message.success(`已休眠 ${count} 个活跃窗口释放内存，Cookie 完整保留`)
+      await onBatchLaunch(validSelectedIds)
     } finally {
       setBatchBusy(false)
     }
   }
+
+  const handleBatchCloseClick = async (): Promise<void> => {
+    if (validSelectedIds.length === 0) return
+    setBatchBusy(true)
+    try {
+      await onBatchClose(validSelectedIds)
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const colCount = isCompact ? 8 : 13
 
   return (
     <div className="cd-expanded-wrap">
@@ -389,17 +416,34 @@ export default function WorkbenchExpandedTable(
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 15, fontWeight: 700 }}>谷歌账号总览大表（一行一账号）</span>
+            <span style={{ fontSize: 15, fontWeight: 700 }}>指纹浏览器环境工作台</span>
             <span className="cd-badge cd-badge-blue cd-num">
-              命中 {filteredAndSorted.length} / 总 {sessions.length} 个账号
+              命中 {filteredAndSorted.length} / 总 {sessions.length} 个环境
             </span>
+            {runningMap.size > 0 && (
+              <span className="cd-badge cd-badge-green cd-num">
+                ● 运行中 {runningMap.size}
+              </span>
+            )}
             <span style={{ fontSize: 11.5, color: 'var(--cd-text-muted)' }}>
-              双击任意行或点「打开」自动收回并进入右侧真浏览器（按 Esc 也可快速返回）
+              点「▶ 打开」或双击任意行直接启动独立真内核浏览器（默认{' '}
+              {globalDefaultKernel === 'genuine_chrome' ? '🌐 本机正版 Chrome' : '🧬 C++ 指纹内核'}
+              ，独立 Profile + 硬件级指纹隔离）
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className="cd-btn" style={{ height: 28 }} onClick={onOpenCreate}>
-              + 新建
+            <button
+              type="button"
+              className={`cd-btn ${isCompact ? 'cd-btn-primary' : ''}`}
+              style={{ height: 28, padding: '0 10px' }}
+              title={
+                isCompact
+                  ? '当前为极简紧凑视图（收起待办卡与次要列，一屏展示更多环境）；点击切回完整视图'
+                  : '切换为极简紧凑视图：收起待办卡与次要列，一屏直看更多项目名称与备注'
+              }
+              onClick={() => setSidebarDensity(isCompact ? 'card' : 'compact')}
+            >
+              {isCompact ? '完整视图' : '收起模式'}
             </button>
             <button type="button" className="cd-btn" style={{ height: 28 }} onClick={onOpenImport}>
               批量导入
@@ -408,77 +452,79 @@ export default function WorkbenchExpandedTable(
               type="button"
               className="cd-btn cd-btn-primary"
               style={{ height: 28, padding: '0 12px' }}
-              onClick={onCollapse}
+              onClick={onOpenCreate}
             >
-              ⤡ 收回回浏览器 (Esc)
+              + 新建环境
             </button>
           </div>
         </div>
 
-        {/* 账号状态智能待办看板（点击卡片一键筛选当前分组对应账号） */}
-        <div className="cd-crm-grid">
-          {(
-            [
-              {
-                key: 'crm_attention' as const,
-                title: '需处理异常',
-                count: crmCounts.attention,
-                badge: crmCounts.attention > 0 ? '优先处理' : '全部正常',
-                badgeCls: crmCounts.attention > 0 ? 'cd-badge-red' : 'cd-badge-green',
-                numColor: crmCounts.attention > 0 ? 'var(--cd-red)' : 'var(--cd-text)',
-                sub: '欠款 / 掉登录 / 停用 / 代理离线 / 赠金≤7天'
-              },
-              {
-                key: 'crm_setup' as const,
-                title: '待配代理 / 卡',
-                count: crmCounts.setup,
-                badge: '补齐配置',
-                badgeCls: 'cd-badge-amber',
-                numColor: crmCounts.setup > 0 ? 'var(--cd-amber)' : 'var(--cd-text)',
-                sub: '未绑独立代理（含直连免熔断）或未填银行卡'
-              },
-              {
-                key: 'crm_healthy' as const,
-                title: '健康就绪',
-                count: crmCounts.healthy,
-                badge: '运行健康',
-                badgeCls: 'cd-badge-green',
-                numColor: 'var(--cd-green)',
-                sub: '账号正常、独立代理与银行卡已配齐'
-              },
-              {
-                key: 'crm_trial' as const,
-                title: '含赠金可用',
-                count: crmCounts.trial,
-                badge: '剩余赠金',
-                badgeCls: 'cd-badge-blue',
-                numColor: crmCounts.trial > 0 ? 'var(--cd-brand)' : 'var(--cd-text)',
-                sub: '当前账号仍有剩余 GCP 赠金余额可消耗'
-              }
-            ]
-          ).map((card) => {
-            const active = statusFilter === card.key
-            return (
-              <button
-                key={card.key}
-                type="button"
-                className={`cd-crm-card ${active ? 'active' : ''}`}
-                onClick={() => onStatusFilterChange(active ? 'all' : card.key)}
-              >
-                <div className="cd-crm-card-head">
-                  <span>{card.title}</span>
-                  <span className={`cd-badge ${card.badgeCls}`}>{card.badge}</span>
-                </div>
-                <div className="cd-crm-card-num cd-num" style={{ color: card.numColor }}>
-                  {card.count}
-                </div>
-                <div className="cd-crm-card-sub" title={card.sub}>
-                  {card.sub}
-                </div>
-              </button>
-            )
-          })}
-        </div>
+        {/* 账号状态智能待办看板（紧凑收起模式下折叠以腾出更多表格行） */}
+        {!isCompact && (
+          <div className="cd-crm-grid">
+            {(
+              [
+                {
+                  key: 'crm_attention' as const,
+                  title: '需处理异常',
+                  count: crmCounts.attention,
+                  badge: crmCounts.attention > 0 ? '优先处理' : '全部正常',
+                  badgeCls: crmCounts.attention > 0 ? 'cd-badge-red' : 'cd-badge-green',
+                  numColor: crmCounts.attention > 0 ? 'var(--cd-red)' : 'var(--cd-text)',
+                  sub: '欠款 / 掉登录 / 停用 / 代理离线 / 赠金≤7天'
+                },
+                {
+                  key: 'crm_setup' as const,
+                  title: '待配代理 / 卡',
+                  count: crmCounts.setup,
+                  badge: '补齐配置',
+                  badgeCls: 'cd-badge-amber',
+                  numColor: crmCounts.setup > 0 ? 'var(--cd-amber)' : 'var(--cd-text)',
+                  sub: '未绑独立代理（含直连免熔断）或未填银行卡'
+                },
+                {
+                  key: 'crm_healthy' as const,
+                  title: '健康就绪',
+                  count: crmCounts.healthy,
+                  badge: '运行健康',
+                  badgeCls: 'cd-badge-green',
+                  numColor: 'var(--cd-green)',
+                  sub: '账号正常、独立代理与银行卡已配齐'
+                },
+                {
+                  key: 'crm_trial' as const,
+                  title: '含赠金可用',
+                  count: crmCounts.trial,
+                  badge: '剩余赠金',
+                  badgeCls: 'cd-badge-blue',
+                  numColor: crmCounts.trial > 0 ? 'var(--cd-brand)' : 'var(--cd-text)',
+                  sub: '当前账号仍有剩余 GCP 赠金余额可消耗'
+                }
+              ]
+            ).map((card) => {
+              const active = statusFilter === card.key
+              return (
+                <button
+                  key={card.key}
+                  type="button"
+                  className={`cd-crm-card ${active ? 'active' : ''}`}
+                  onClick={() => onStatusFilterChange(active ? 'all' : card.key)}
+                >
+                  <div className="cd-crm-card-head">
+                    <span>{card.title}</span>
+                    <span className={`cd-badge ${card.badgeCls}`}>{card.badge}</span>
+                  </div>
+                  <div className="cd-crm-card-num cd-num" style={{ color: card.numColor }}>
+                    {card.count}
+                  </div>
+                  <div className="cd-crm-card-sub" title={card.sub}>
+                    {card.sub}
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {/* 筛选、分组、排序工具栏 */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -487,7 +533,7 @@ export default function WorkbenchExpandedTable(
             style={{ width: 250 }}
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索窗口名、邮箱、备注、银行卡或代理 IP..."
+            placeholder="搜索环境名、邮箱、备注、银行卡或代理 IP..."
           />
           <select
             className="cd-select"
@@ -517,8 +563,8 @@ export default function WorkbenchExpandedTable(
             {(
               [
                 ['all', '全部'],
+                ['live', `运行中 (${runningMap.size})`],
                 ['debt', debtCount > 0 ? `有欠款 (${debtCount})` : '有欠款'],
-                ['live', `运行中 (${lru.liveSessionIds.length})`],
                 ['pinned', '已置顶'],
                 ['proxied', '已配代理'],
                 ['unbound', '未绑代理']
@@ -538,11 +584,12 @@ export default function WorkbenchExpandedTable(
 
           <select
             className="cd-select"
-            style={{ width: 155, marginLeft: 'auto' }}
+            style={{ width: 165, marginLeft: 'auto' }}
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as SortKey)}
           >
             <option value="default">排序：默认（置顶优先）</option>
+            <option value="running_first">排序：运行中优先</option>
             <option value="debt_desc">排序：欠款最多优先</option>
             <option value="balance_desc">排序：余额最高优先</option>
             <option value="trial_asc">排序：赠金最少优先</option>
@@ -551,14 +598,32 @@ export default function WorkbenchExpandedTable(
         </div>
       </div>
 
-      {/* 勾选批量操作栏（支持一键归组配合按分组定向采集） */}
+      {/* 勾选批量操作栏 */}
       {validSelectedIds.length > 0 && (
         <div className="cd-expanded-batch-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <strong>已勾选 {validSelectedIds.length} 个账号</strong>
+            <strong>已勾选 {validSelectedIds.length} 个环境</strong>
+            <button
+              type="button"
+              className="cd-btn cd-btn-primary"
+              style={{ height: 26 }}
+              disabled={batchBusy}
+              onClick={() => void handleBatchLaunchClick()}
+            >
+              ▶ 批量打开
+            </button>
+            <button
+              type="button"
+              className="cd-btn"
+              style={{ height: 26 }}
+              disabled={batchBusy}
+              onClick={() => void handleBatchCloseClick()}
+            >
+              ⏹ 批量关闭
+            </button>
             <select
               className="cd-select"
-              style={{ width: 170, height: 26 }}
+              style={{ width: 165, height: 26 }}
               value={batchMoveTarget}
               onChange={(e) => setBatchMoveTarget(e.target.value)}
             >
@@ -572,12 +637,12 @@ export default function WorkbenchExpandedTable(
             </select>
             <button
               type="button"
-              className="cd-btn cd-btn-primary"
+              className="cd-btn"
               style={{ height: 26 }}
               disabled={batchBusy || !batchMoveTarget}
               onClick={() => void handleBatchMove()}
             >
-              批量移入分组
+              移入分组
             </button>
             <button
               type="button"
@@ -586,14 +651,14 @@ export default function WorkbenchExpandedTable(
               disabled={batchBusy}
               onClick={() => void handleBatchAutoProxy()}
             >
-              ⚡ 批量自动配代理
+              ⚡ 批量配代理
             </button>
             <button
               type="button"
               className="cd-btn"
               style={{ height: 26 }}
               disabled={batchBusy}
-              title="将勾选账号锁定为「仅手动指定 IP」，不会参与一键/随机自动分配"
+              title="将勾选环境锁定为「仅手动指定 IP」，不会参与一键/随机自动分配"
               onClick={() => void handleBatchSetManualProxyOnly(true)}
             >
               🔒 仅手动IP
@@ -608,15 +673,6 @@ export default function WorkbenchExpandedTable(
             >
               🔓 允许自动IP
             </button>
-            <button
-              type="button"
-              className="cd-btn"
-              style={{ height: 26 }}
-              disabled={batchBusy}
-              onClick={() => void handleBatchSleep()}
-            >
-              批量休眠
-            </button>
           </div>
           <button
             type="button"
@@ -629,7 +685,7 @@ export default function WorkbenchExpandedTable(
         </div>
       )}
 
-      {/* 一行一账号主表格 */}
+      {/* 一行一环境主表格 */}
       <div className="cd-expanded-table-scroll">
         <table className="cd-expanded-table">
           <thead>
@@ -641,27 +697,28 @@ export default function WorkbenchExpandedTable(
                   onChange={(e) => toggleSelectPage(e.target.checked)}
                 />
               </th>
-              <th style={{ width: 58 }}># / 状态</th>
-              <th>窗口名称 / 邮箱 / 备注</th>
-              <th style={{ width: 108 }}>待办阶段</th>
-              <th>分组</th>
-              <th>绑定银行卡（原样）</th>
+              <th style={{ width: 60 }}># / 状态</th>
+              <th>环境名称 / 邮箱 / 备注</th>
+              <th style={{ width: 102 }}>浏览器内核</th>
+              {!isCompact && <th style={{ width: 104 }}>待办阶段</th>}
+              {!isCompact && <th>分组</th>}
+              <th>绑定银行卡</th>
               <th>代理出口</th>
               <th>GCP 余额/欠款</th>
-              <th>AI Studio</th>
-              <th>赠金</th>
-              <th>凭证</th>
-              <th style={{ width: 165 }}>操作</th>
+              {!isCompact && <th>AI Studio</th>}
+              {!isCompact && <th>赠金</th>}
+              {!isCompact && <th>凭证</th>}
+              <th style={{ width: 215 }}>操作</th>
             </tr>
           </thead>
           <tbody>
             {pagedRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={12}
+                  colSpan={colCount}
                   style={{ textAlign: 'center', padding: 36, color: 'var(--cd-text-faint)' }}
                 >
-                  当前筛选条件下暂无匹配的谷歌账号窗口
+                  当前筛选条件下暂无匹配的指纹浏览器环境
                 </td>
               </tr>
             ) : (
@@ -673,7 +730,10 @@ export default function WorkbenchExpandedTable(
                 const aCur = resolveAisCurrency(b)
                 const boundPx = meta?.proxyId ? proxyById.get(meta.proxyId) : undefined
                 const isSelected = s.id === activeId
-                const isLive = liveSet.has(s.id)
+                const runningInfo = runningMap.get(s.id)
+                const isLive = Boolean(runningInfo)
+                const isOpening = openingIds.has(s.id)
+                const isCollecting = collectingIds.has(s.id)
                 const isPinned = Boolean(meta?.pinned)
                 const wsLabel = s.workspaceId ? (wsNameMap.get(s.workspaceId) ?? '未分组') : '未分组'
                 const pxOffline = Boolean(boundPx && (!boundPx.enabled || boundPx.status === 'offline'))
@@ -682,14 +742,21 @@ export default function WorkbenchExpandedTable(
                 const vtRec = vtApiRecords[s.id]
                 const saList = vtSaRecords[s.id] ?? []
                 const life = lifecycleById.get(s.id)
+                const effectiveKernel = runningInfo?.kernelMode ?? meta?.kernelMode ?? globalDefaultKernel
+                const isKernelCustom = Boolean(meta?.kernelMode)
 
                 return (
                   <tr
                     key={s.id}
                     className={isSelected ? 'selected' : ''}
-                    onDoubleClick={() => onOpenAccount(s.id)}
+                    onClick={() => onSelectRow(s.id)}
+                    onDoubleClick={() => {
+                      if (isLive) onFocusAccount(s.id)
+                      else onLaunchAccount(s.id, 'auto')
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault()
+                      onSelectRow(s.id)
                       window.api.sessions.popupRowMenu({
                         id: s.id,
                         x: Math.round(e.clientX),
@@ -711,13 +778,17 @@ export default function WorkbenchExpandedTable(
                         </span>
                         <span
                           className={`cd-dot ${isLive ? 'cd-dot-green' : 'cd-dot-gray'}`}
-                          title={isLive ? '运行中' : '已休眠'}
+                          title={
+                            runningInfo
+                              ? `运行中：${runningInfo.engineName}（PID ${runningInfo.pid} · CDP ${runningInfo.cdpPort}）`
+                              : '未启动'
+                          }
                         />
                         <button
                           type="button"
                           className={`cd-btn-icon ${isPinned ? 'pinned' : ''}`}
                           style={{ width: 20, height: 20 }}
-                          title={isPinned ? '已置顶（点击取消）' : '点击置顶常驻'}
+                          title={isPinned ? '已置顶（点击取消）' : '点击置顶'}
                           onClick={(e) => {
                             e.stopPropagation()
                             void togglePin(s.id)
@@ -727,7 +798,7 @@ export default function WorkbenchExpandedTable(
                         </button>
                       </div>
                     </td>
-                    <td style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <td style={{ maxWidth: isCompact ? 420 : 310, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {editingId === s.id ? (
                         <input
                           className="cd-input"
@@ -739,7 +810,7 @@ export default function WorkbenchExpandedTable(
                           onChange={(e) => onEditingNameChange(e.target.value)}
                           onBlur={onCommitInlineRename}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') onCommitInlineRename()
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) onCommitInlineRename()
                             if (e.key === 'Escape') onCancelInlineRename()
                           }}
                         />
@@ -758,7 +829,11 @@ export default function WorkbenchExpandedTable(
                           {(() => {
                             const email = (meta?.email ?? '').trim()
                             const showEmail =
-                              email && !s.name.toLowerCase().includes(email.toLowerCase()) ? email : ''
+                              !isCompact &&
+                              email &&
+                              !s.name.toLowerCase().includes(email.toLowerCase())
+                                ? email
+                                : ''
                             if (!showEmail && !s.note) return null
                             return (
                               <span
@@ -769,7 +844,7 @@ export default function WorkbenchExpandedTable(
                                   overflow: 'hidden',
                                   textOverflow: 'ellipsis'
                                 }}
-                                title={[showEmail ? `邮箱: ${showEmail}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ')}
+                                title={[email ? `邮箱: ${email}` : '', s.note ? `备注: ${s.note}` : ''].filter(Boolean).join(' · ')}
                               >
                                 {showEmail && (
                                   <span style={{ color: 'var(--cd-brand)', marginRight: s.note ? 6 : 0 }}>
@@ -783,22 +858,50 @@ export default function WorkbenchExpandedTable(
                         </div>
                       )}
                     </td>
-                    <td>
-                      {life && (
-                        <span className={`cd-badge ${life.badgeClass}`} title={life.detail}>
-                          {life.label}
-                        </span>
-                      )}
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <span
+                        className="cd-mini-tag"
+                        style={
+                          effectiveKernel === 'genuine_chrome'
+                            ? {
+                                background: 'var(--cd-brand-soft)',
+                                color: 'var(--cd-brand)',
+                                cursor: 'pointer'
+                              }
+                            : {
+                                background: 'rgba(139, 92, 246, 0.14)',
+                                color: 'var(--cd-purple)',
+                                cursor: 'pointer'
+                              }
+                        }
+                        title={
+                          `${effectiveKernel === 'genuine_chrome' ? '本机正版 Google Chrome' : 'C++ 指纹内核 (FingerprintChromium)'}${isKernelCustom ? '（此环境专属指定）' : '（跟随全局默认）'}\n点击编辑资料切换内核`
+                        }
+                        onClick={() => onOpenEditMeta(s)}
+                      >
+                        {effectiveKernel === 'genuine_chrome' ? '🌐 正版Chrome' : '🧬 C++指纹'}
+                      </span>
                     </td>
-                    <td>
-                      <span className="cd-mini-tag">{wsLabel}</span>
-                    </td>
+                    {!isCompact && (
+                      <td>
+                        {life && (
+                          <span className={`cd-badge ${life.badgeClass}`} title={life.detail}>
+                            {life.label}
+                          </span>
+                        )}
+                      </td>
+                    )}
+                    {!isCompact && (
+                      <td>
+                        <span className="cd-mini-tag">{wsLabel}</span>
+                      </td>
+                    )}
                     <td>
                       {meta?.bankCard ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                           <span
                             className="cd-mini-tag card cd-mono"
-                            style={{ maxWidth: 165 }}
+                            style={{ maxWidth: 160 }}
                             title={`绑定银行卡：${meta.bankCard}（点击修改）`}
                             onClick={(e) => {
                               e.stopPropagation()
@@ -872,68 +975,145 @@ export default function WorkbenchExpandedTable(
                         <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
                       )}
                     </td>
-                    <td className="cd-mono">
-                      {b?.aisBalance !== null && b?.aisBalance !== undefined ? (
-                        <span
-                          className="cd-mini-tag cd-num"
-                          style={
-                            b.aisBalance < 0
-                              ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
-                              : { background: 'var(--cd-ais-soft)', color: 'var(--cd-ais)' }
-                          }
-                          title={`折算 ≈ ${formatCurrencyAmount(convertToUsd(b.aisBalance, aCur, rates), 'USD', { signed: true })}`}
-                        >
-                          {b.aisBalance < 0
-                            ? `欠${formatCurrencyAmount(Math.abs(b.aisBalance), aCur, { compact: true })}`
-                            : `余${formatCurrencyAmount(b.aisBalance, aCur, { compact: true })}`}
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
-                      )}
-                    </td>
-                    <td className="cd-mono">
-                      {b?.gcpTrialRemaining !== null &&
-                      b?.gcpTrialRemaining !== undefined &&
-                      b.gcpTrialRemaining > 0 ? (
-                        <span className="cd-mini-tag cd-num" style={{ background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }}>
-                          {formatCurrencyAmount(b.gcpTrialRemaining, gCur, { compact: true, decimals: 0 })}
-                          {b.gcpTrialDaysLeft !== null ? ` (${b.gcpTrialDaysLeft}天)` : ''}
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
-                      )}
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        {vtRec && (
-                          <span className="cd-mini-tag" style={{ background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)' }}>
-                            VT
+                    {!isCompact && (
+                      <td className="cd-mono">
+                        {b?.aisBalance !== null && b?.aisBalance !== undefined ? (
+                          <span
+                            className="cd-mini-tag cd-num"
+                            style={
+                              b.aisBalance < 0
+                                ? { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                                : { background: 'var(--cd-ais-soft)', color: 'var(--cd-ais)' }
+                            }
+                            title={`折算 ≈ ${formatCurrencyAmount(convertToUsd(b.aisBalance, aCur, rates), 'USD', { signed: true })}`}
+                          >
+                            {b.aisBalance < 0
+                              ? `欠${formatCurrencyAmount(Math.abs(b.aisBalance), aCur, { compact: true })}`
+                              : `余${formatCurrencyAmount(b.aisBalance, aCur, { compact: true })}`}
                           </span>
-                        )}
-                        {saList.length > 0 && (
-                          <span className="cd-mini-tag" style={{ background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)' }}>
-                            JSON×{saList.length}
-                          </span>
-                        )}
-                        {!vtRec && saList.length === 0 && (
+                        ) : (
                           <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
                         )}
-                      </div>
-                    </td>
+                      </td>
+                    )}
+                    {!isCompact && (
+                      <td className="cd-mono">
+                        {b?.gcpTrialRemaining !== null &&
+                        b?.gcpTrialRemaining !== undefined &&
+                        b.gcpTrialRemaining > 0 ? (
+                          <span className="cd-mini-tag cd-num" style={{ background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }}>
+                            {formatCurrencyAmount(b.gcpTrialRemaining, gCur, { compact: true, decimals: 0 })}
+                            {b.gcpTrialDaysLeft !== null ? ` (${b.gcpTrialDaysLeft}天)` : ''}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
+                        )}
+                      </td>
+                    )}
+                    {!isCompact && (
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          {vtRec && (
+                            <span
+                              className="cd-mini-tag"
+                              style={{ background: 'var(--cd-brand-soft)', color: 'var(--cd-brand)', cursor: 'pointer' }}
+                              title="点击展开顶部 Vertex API Key 凭证栏"
+                              onClick={() => {
+                                if (activeId === s.id) toggleVtCredBarOpen()
+                                else {
+                                  onSelectRow(s.id)
+                                  setVtCredBarOpen(true)
+                                }
+                              }}
+                            >
+                              VT
+                            </span>
+                          )}
+                          {saList.length > 0 && (
+                            <span
+                              className="cd-mini-tag"
+                              style={{ background: 'rgba(139,92,246,0.16)', color: 'var(--cd-purple)', cursor: 'pointer' }}
+                              title={`点击展开查看 ${saList.length} 份已交付服务账号 JSON`}
+                              onClick={() => {
+                                if (activeId === s.id) toggleVtCredBarOpen()
+                                else {
+                                  onSelectRow(s.id)
+                                  setVtCredBarOpen(true)
+                                }
+                              }}
+                            >
+                              JSON×{saList.length}
+                            </span>
+                          )}
+                          {!vtRec && saList.length === 0 && (
+                            <span style={{ color: 'var(--cd-text-faint)' }}>—</span>
+                          )}
+                        </div>
+                      </td>
+                    )}
                     <td onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', gap: 4 }}>
+                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                        {isLive ? (
+                          <>
+                            <button
+                              type="button"
+                              className="cd-btn"
+                              style={{
+                                height: 24,
+                                fontSize: 11,
+                                padding: '0 8px',
+                                background: 'var(--cd-green-soft)',
+                                borderColor: 'rgba(34, 197, 94, 0.35)',
+                                color: 'var(--cd-green)',
+                                fontWeight: 600
+                              }}
+                              title="将已打开的真内核浏览器窗口提到前台"
+                              onClick={() => onFocusAccount(s.id)}
+                            >
+                              ● 聚焦
+                            </button>
+                            <button
+                              type="button"
+                              className="cd-btn"
+                              style={{
+                                height: 24,
+                                fontSize: 11,
+                                padding: '0 7px',
+                                color: 'var(--cd-red)',
+                                borderColor: 'rgba(239, 68, 68, 0.3)'
+                              }}
+                              title="安全关闭该真内核浏览器窗口（登录态永久保留）"
+                              onClick={() => onCloseAccount(s.id)}
+                            >
+                              关闭
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="cd-btn cd-btn-primary"
+                            style={{ height: 24, fontSize: 11, padding: '0 10px' }}
+                            disabled={isOpening}
+                            onClick={() => onLaunchAccount(s.id, 'auto')}
+                          >
+                            {isOpening ? '启动中…' : '▶ 打开'}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="cd-btn cd-btn-primary"
-                          style={{ height: 24, fontSize: 11, padding: '0 8px' }}
-                          onClick={() => onOpenAccount(s.id)}
+                          className="cd-btn"
+                          style={{ height: 24, fontSize: 11, padding: '0 6px' }}
+                          disabled={isCollecting}
+                          title="使用真内核静默采集该账号最新的 GCP / AI Studio 余额与赠金"
+                          onClick={() => onCollectOne(s.id)}
                         >
-                          打开窗口
+                          {isCollecting ? '…' : '⚡'}
                         </button>
                         <button
                           type="button"
                           className="cd-btn"
                           style={{ height: 24, fontSize: 11, padding: '0 7px' }}
+                          title="编辑窗口名称、备注、邮箱、银行卡与浏览器内核"
                           onClick={() => onOpenEditMeta(s)}
                         >
                           资料
@@ -942,8 +1122,9 @@ export default function WorkbenchExpandedTable(
                           type="button"
                           className="cd-btn"
                           style={{ height: 24, fontSize: 11, padding: '0 6px' }}
-                          title="更多操作（VT API / 生成 3 份 JSON / 代理 / 重命名 / 删除）"
+                          title="更多操作（VT API / 生成 3 份 JSON / 换新 IP / 导入 Cookie / 迁移旧登录态 / 删除）"
                           onClick={(e) => {
+                            onSelectRow(s.id)
                             const rect = e.currentTarget.getBoundingClientRect()
                             window.api.sessions.popupRowMenu({
                               id: s.id,
@@ -972,7 +1153,7 @@ export default function WorkbenchExpandedTable(
           page={safePage}
           pageSize={pageSize}
           pageSizeOptions={[20, 50, 100, 200]}
-          unitLabel="个账号"
+          unitLabel="个环境"
           alwaysShow
           onPageChange={setPage}
           onPageSizeChange={(sz) => {

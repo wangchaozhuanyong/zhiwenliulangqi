@@ -10,6 +10,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  screen,
   session,
   webContents,
   type CookiesSetDetails,
@@ -25,17 +26,30 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANTI_LEAK_CHANNELS,
-  GOOGLE_QUICK_URLS,
   getCountryInfo,
+  type ArrangeExternalWindowsMode,
+  type ArrangeExternalWindowsResult,
+  type BrowserKernelMode,
+  type CloseExternalBrowserResult,
   type ExternalKernelCheckResult,
   type ImportRawCookiesPayload,
   type ImportRawCookiesResult,
   type LaunchExternalBrowserPayload,
   type LaunchExternalBrowserResult,
+  type MigrateLegacyCookiesResult,
+  type OpenUrlInExternalPayload,
+  type OpenUrlInExternalResult,
+  type RunningBrowserWindowInfo,
   type SessionEnvProfile,
   type SyncExternalCookiesResult
 } from '../../../shared/modules'
 import { partitionFor } from '../../browser/registry'
+import {
+  activateCdpTab,
+  createCdpTab,
+  listCdpPageTargets,
+  setCdpWindowBounds
+} from '../cdp-adapter'
 import { assertMainWindowSender } from '../ipc-guard'
 import type { CloudDockStorage } from '../storage'
 import type { ProxyBridgeService } from '../proxy-bridge'
@@ -229,12 +243,15 @@ interface CdpRawCookie {
 interface ActiveExternalInstance {
   sessionId: string
   mode: 'google_login' | 'external_kernel'
+  kernelMode: BrowserKernelMode
   engineName: string
   binaryPath: string
   profileDir: string
   cdpPort: number
   launchedProxyMode: 'bridged' | 'direct'
   launchedProxyPort?: number
+  launchedAt: number
+  lastFocusedAt: number
   child: ChildProcess
   pollTimer: ReturnType<typeof setInterval> | null
   lastSnapshot: NormalizedTransferCookie[]
@@ -522,13 +539,16 @@ async function pushCookiesAndOpenUrlsViaBrowserCdp(opts: {
   workbenchCookies: Electron.Cookie[]
   urlsToOpen: string[]
   closeInitialBlank: boolean
+  includeGoogleDomains?: boolean
 }): Promise<{ pushedCount: number; openedUrls: number } | null> {
-  const { port, workbenchCookies, urlsToOpen, closeInitialBlank } = opts
+  const { port, workbenchCookies, urlsToOpen, closeInitialBlank, includeGoogleDomains } = opts
   return await withBrowserCdp(
     port,
     async (send) => {
-      // 1. 强制跳过 Google 域 Cookie，杜绝跨版本内核重放触发 Google 服务端吊销右侧原登录态
-      const params = convertElectronCookiesToCdp(workbenchCookies, { skipGoogleDomains: true })
+      // 仅在「首次从已退役的旧 Electron 分区一次性迁入全新空真内核目录」时允许迁入 Google 域 Cookie
+      const params = convertElectronCookiesToCdp(workbenchCookies, {
+        skipGoogleDomains: !includeGoogleDomains
+      })
       let pushedCount = 0
       const CHUNK_SIZE = 50
       for (let i = 0; i < params.length; i += CHUNK_SIZE) {
@@ -669,41 +689,6 @@ async function fetchCookiesViaBrowserCdp(
   }
 }
 
-/**
- * 浏览器级 CDP 联合轮询：同一次 WebSocket 拿到当前全部明文 Cookie + 可见页面/窗口数量。
- * - 用于 macOS 上用户直接点击左上角红叉关闭最后一个窗口（Chrome/Chromium 进程仍留在 Dock 后台、
- *   可见 page 数量降为 0）时自动识别、抓拍最新 Cookie、优雅退出空壳进程并立即回传登录态到右侧工作台。
- * - 绝不附加任何页面 Target 或 V8 Runtime，对网站 100% 隐形、0 网络请求。
- */
-async function pollExternalBrowserStateViaCdp(
-  port: number,
-  timeoutMs = 2500
-): Promise<{ cookies: NormalizedTransferCookie[]; visiblePageCount: number } | null> {
-  return await withBrowserCdp(
-    port,
-    async (send) => {
-      const [cookieRes, targetRes] = await Promise.all([
-        send('Storage.getCookies', {}),
-        send('Target.getTargets', {})
-      ])
-      const rawCookies = Array.isArray(cookieRes.cookies)
-        ? (cookieRes.cookies as CdpRawCookie[])
-        : []
-      const targetInfos = Array.isArray(targetRes.targetInfos)
-        ? (targetRes.targetInfos as Array<{ type?: string }>)
-        : []
-      const visiblePageCount = targetInfos.filter(
-        (t) => t.type === 'page' || t.type === 'app'
-      ).length
-      return {
-        cookies: normalizeCdpCookies(rawCookies),
-        visiblePageCount
-      }
-    },
-    timeoutMs
-  )
-}
-
 /** 通过浏览器级 CDP 发送 Browser.close 优雅退出无窗口空壳进程（等同 ⌘Q，完整落盘不损坏 Profile） */
 async function closeExternalBrowserViaCdp(port: number, timeoutMs = 2500): Promise<boolean> {
   const res = await withBrowserCdp(
@@ -800,6 +785,16 @@ function mapChromeSameSite(val: unknown): CookiesSetDetails['sameSite'] {
   return 'unspecified'
 }
 
+export interface HeadlessKernelLaunchPlan {
+  ok: true
+  binaryPath: string
+  args: string[]
+  cdpPort: number
+  profileDir: string
+  kernelMode: BrowserKernelMode
+  engineName: string
+}
+
 export interface AntiLeakModule {
   attachGlobalWebContentsHook(): () => void
   getSessionEnv(sessionId: string): SessionEnvProfile
@@ -807,6 +802,16 @@ export interface AntiLeakModule {
   applyAllLiveSessions(sessionIds: string[]): void
   inspectKernel(customPath?: string): ExternalKernelCheckResult
   launchExternal(payload: LaunchExternalBrowserPayload): Promise<LaunchExternalBrowserResult>
+  listRunning(): RunningBrowserWindowInfo[]
+  getRunningInstance(sessionId?: string): RunningBrowserWindowInfo | null
+  closeExternal(sessionId: string): Promise<CloseExternalBrowserResult>
+  closeAllExternal(): Promise<CloseExternalBrowserResult>
+  focusExternal(sessionId: string): Promise<boolean>
+  openUrlInExternal(payload: OpenUrlInExternalPayload): Promise<OpenUrlInExternalResult>
+  arrangeWindows(mode: ArrangeExternalWindowsMode): Promise<ArrangeExternalWindowsResult>
+  migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult>
+  resolveHeadlessLaunchPlan(sessionId: string): Promise<HeadlessKernelLaunchPlan | { ok: false; error: string }>
+  onSessionsDeleted(ids: string[]): Promise<void>
   syncExternalCookies(sessionId: string): Promise<SyncExternalCookiesResult>
   importRawCookies(payload: ImportRawCookiesPayload): Promise<ImportRawCookiesResult>
   registerIpc(): void
@@ -828,6 +833,460 @@ export function createAntiLeakModule(deps: {
     { cookies: NormalizedTransferCookie[]; capturedAt: number; engineName: string }
   >()
   let cachedMacAesKeys: Buffer[] | null = null
+
+  function toRunningInfo(inst: ActiveExternalInstance): RunningBrowserWindowInfo {
+    return {
+      sessionId: inst.sessionId,
+      pid: inst.child.pid ?? 0,
+      cdpPort: inst.cdpPort,
+      engineName: inst.engineName,
+      kernelMode: inst.kernelMode,
+      launchedProxyMode: inst.launchedProxyMode,
+      localProxyPort: inst.launchedProxyPort,
+      launchedAt: inst.launchedAt,
+      lastFocusedAt: inst.lastFocusedAt
+    }
+  }
+
+  function listRunning(): RunningBrowserWindowInfo[] {
+    const out: RunningBrowserWindowInfo[] = []
+    for (const list of activeExternalInstances.values()) {
+      for (const inst of list) {
+        if (inst.child.exitCode === null && !inst.child.killed && !inst.closingAfterWindowClose) {
+          out.push(toRunningInfo(inst))
+        }
+      }
+    }
+    return out.sort((a, b) => b.lastFocusedAt - a.lastFocusedAt)
+  }
+
+  function broadcastRunningChanged(): void {
+    const win = deps.getMainWindow?.()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(ANTI_LEAK_CHANNELS.runningChanged, listRunning())
+    }
+  }
+
+  function getRunningInstance(sessionId?: string): RunningBrowserWindowInfo | null {
+    const all = listRunning()
+    if (all.length === 0) return null
+    if (sessionId) {
+      return all.find((x) => x.sessionId === sessionId) ?? null
+    }
+    return all[0] ?? null
+  }
+
+  function resolveKernelBinaryForSession(
+    sessionId: string,
+    overrideMode: 'auto' | 'google_login' | 'external_kernel' = 'auto'
+  ): {
+    binaryPath: string | null
+    kernelMode: BrowserKernelMode
+    engineName: string
+    profileDir: string
+    isFpKernel: boolean
+    needKernelSetup?: boolean
+    error?: string
+  } {
+    const db = deps.storage.getCached()
+    const desiredMode: BrowserKernelMode =
+      overrideMode === 'google_login'
+        ? 'genuine_chrome'
+        : overrideMode === 'external_kernel'
+          ? 'fingerprint'
+          : (db.accountMeta[sessionId]?.kernelMode ?? db.settings.defaultBrowserKernel ?? 'fingerprint')
+
+    let binaryPath: string | null = null
+    if (desiredMode === 'genuine_chrome') {
+      binaryPath = detectGenuineChromePaths().find((p) => isExecutableFile(p)) ?? null
+      if (!binaryPath) {
+        const check = inspectKernel()
+        binaryPath = check.executable ? check.checkedPath : check.detectedPath
+      }
+    } else {
+      const check = inspectKernel()
+      binaryPath = check.executable ? check.checkedPath : check.detectedPath
+      if (!binaryPath) {
+        binaryPath = detectGenuineChromePaths().find((p) => isExecutableFile(p)) ?? null
+      }
+    }
+
+    if (!binaryPath) {
+      const check = inspectKernel()
+      return {
+        binaryPath: null,
+        kernelMode: desiredMode,
+        engineName: '',
+        profileDir: '',
+        isFpKernel: false,
+        needKernelSetup: true,
+        error: check.hint
+      }
+    }
+
+    const isFpKernel = isFingerprintChromiumBinary(binaryPath)
+    const kernelMode: BrowserKernelMode = isFpKernel ? 'fingerprint' : 'genuine_chrome'
+    const engineName = isFpKernel
+      ? 'FingerprintChromium'
+      : binaryPath.toLowerCase().includes('google chrome')
+        ? '正版 Google Chrome'
+        : '外置 Chromium'
+    const profileDir = getExternalProfileDir(sessionId, isFpKernel ? 'fp' : 'chrome')
+    return { binaryPath, kernelMode, engineName, profileDir, isFpKernel }
+  }
+
+  async function terminateExternalInstance(inst: ActiveExternalInstance): Promise<void> {
+    inst.syncDispatched = true
+    inst.closingAfterWindowClose = true
+    if (inst.pollTimer) {
+      clearInterval(inst.pollTimer)
+      inst.pollTimer = null
+    }
+    if (inst.child.exitCode !== null || inst.child.killed) return
+    await closeExternalBrowserViaCdp(inst.cdpPort, 2000).catch(() => false)
+    await new Promise<void>((resolve) => {
+      if (inst.child.exitCode !== null || inst.child.killed) {
+        resolve()
+        return
+      }
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(termTimer)
+        clearTimeout(killTimer)
+        clearTimeout(giveUpTimer)
+        resolve()
+      }
+      inst.child.once('exit', finish)
+      const termTimer = setTimeout(() => {
+        try {
+          if (inst.child.exitCode === null && !inst.child.killed) inst.child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+      }, 1000)
+      const killTimer = setTimeout(() => {
+        try {
+          if (inst.child.exitCode === null && !inst.child.killed) inst.child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }, 2100)
+      const giveUpTimer = setTimeout(finish, 2600)
+    })
+  }
+
+  async function closeExternal(sessionId: string): Promise<CloseExternalBrowserResult> {
+    const list = [...(activeExternalInstances.get(sessionId) ?? [])]
+    if (list.length === 0) {
+      return { ok: true, closedCount: 0 }
+    }
+    await Promise.all(list.map((inst) => terminateExternalInstance(inst)))
+    broadcastRunningChanged()
+    return { ok: true, closedCount: list.length }
+  }
+
+  async function closeAllExternal(): Promise<CloseExternalBrowserResult> {
+    const allInsts: ActiveExternalInstance[] = []
+    for (const list of activeExternalInstances.values()) {
+      allInsts.push(...list)
+    }
+    if (allInsts.length === 0) {
+      return { ok: true, closedCount: 0 }
+    }
+    await Promise.all(allInsts.map((inst) => terminateExternalInstance(inst)))
+    broadcastRunningChanged()
+    return { ok: true, closedCount: allInsts.length }
+  }
+
+  async function focusExternal(sessionId: string): Promise<boolean> {
+    const list = (activeExternalInstances.get(sessionId) ?? []).filter(
+      (x) => x.child.exitCode === null && !x.child.killed && !x.closingAfterWindowClose
+    )
+    const target = list[list.length - 1]
+    if (!target) return false
+    target.lastFocusedAt = Date.now()
+    broadcastRunningChanged()
+    activateProcessWindowOnMac(target.child.pid)
+    const pages = await listCdpPageTargets(target.cdpPort, 2000)
+    if (pages[0]?.id) {
+      await activateCdpTab(target.cdpPort, pages[0].id)
+    }
+    return true
+  }
+
+  async function openUrlInExternal(
+    payload: OpenUrlInExternalPayload
+  ): Promise<OpenUrlInExternalResult> {
+    const sessionId = payload?.sessionId
+    const rawUrl = (payload?.url ?? '').trim()
+    if (!sessionId || !/^https?:\/\//i.test(rawUrl)) {
+      return { ok: false, error: '无效的窗口或网址' }
+    }
+    const running = getRunningInstance(sessionId)
+    if (running) {
+      const targetId = await createCdpTab(running.cdpPort, rawUrl, {
+        activate: payload.activate !== false
+      })
+      if (targetId) {
+        if (payload.activate !== false) {
+          await focusExternal(sessionId)
+        }
+        return { ok: true, launched: false }
+      }
+    }
+    const launched = await launchExternal({ sessionId, mode: 'auto', urls: [rawUrl] })
+    if (!launched.ok) {
+      return { ok: false, error: launched.error || '打开真内核浏览器失败' }
+    }
+    return { ok: true, launched: true }
+  }
+
+  async function arrangeWindows(
+    mode: ArrangeExternalWindowsMode
+  ): Promise<ArrangeExternalWindowsResult> {
+    const running = listRunning()
+    if (running.length === 0) {
+      return { ok: false, arrangedCount: 0, error: '当前没有正在运行的浏览器窗口' }
+    }
+    const workArea = screen.getPrimaryDisplay().workArea
+    const count = running.length
+    let arrangedCount = 0
+
+    if (mode === 'cascade') {
+      const stepX = 36
+      const stepY = 30
+      const winW = Math.max(960, Math.min(1380, Math.round(workArea.width * 0.72)))
+      const winH = Math.max(640, Math.min(920, Math.round(workArea.height * 0.8)))
+      for (let i = 0; i < count; i += 1) {
+        const left = workArea.x + ((i * stepX) % Math.max(120, workArea.width - winW + 40))
+        const top = workArea.y + ((i * stepY) % Math.max(90, workArea.height - winH + 40))
+        const ok = await setCdpWindowBounds(running[i].cdpPort, {
+          left,
+          top,
+          width: winW,
+          height: winH
+        })
+        if (ok) arrangedCount += 1
+      }
+    } else {
+      const cols = Math.ceil(Math.sqrt(count))
+      const rows = Math.ceil(count / cols)
+      const cellW = Math.floor(workArea.width / cols)
+      const cellH = Math.floor(workArea.height / rows)
+      for (let i = 0; i < count; i += 1) {
+        const col = i % cols
+        const row = Math.floor(i / cols)
+        const ok = await setCdpWindowBounds(running[i].cdpPort, {
+          left: workArea.x + col * cellW,
+          top: workArea.y + row * cellH,
+          width: cellW,
+          height: cellH
+        })
+        if (ok) arrangedCount += 1
+      }
+    }
+
+    for (const item of [...running].reverse()) {
+      activateProcessWindowOnMac(item.pid)
+    }
+    return { ok: arrangedCount > 0, arrangedCount }
+  }
+
+  async function migrateLegacyCookies(sessionId: string): Promise<MigrateLegacyCookiesResult> {
+    try {
+      const targetSes = session.fromPartition(partitionFor(sessionId))
+      const allLegacy = await targetSes.cookies.get({})
+      if (allLegacy.length === 0) {
+        return {
+          ok: false,
+          sessionId,
+          migratedCount: 0,
+          googleAuthCount: 0,
+          error: '旧版内置浏览器分区里没有可迁移的 Cookie 记录'
+        }
+      }
+      const googleAuthCount = allLegacy.filter(
+        (c) =>
+          Boolean(c.domain) &&
+          isGoogleDomain(c.domain!) &&
+          GOOGLE_AUTH_COOKIE_NAMES.has(c.name) &&
+          c.value.length > 0
+      ).length
+
+      const running = getRunningInstance(sessionId)
+      if (running) {
+        const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
+          port: running.cdpPort,
+          workbenchCookies: allLegacy,
+          urlsToOpen: [],
+          closeInitialBlank: false,
+          includeGoogleDomains: true
+        })
+        if (pushed && pushed.pushedCount > 0) {
+          return {
+            ok: true,
+            sessionId,
+            migratedCount: pushed.pushedCount,
+            googleAuthCount,
+            hint: `已将旧版分区的 ${pushed.pushedCount} 条 Cookie 迁入当前运行的真内核窗口（刷新网页即生效）`
+          }
+        }
+      }
+
+      // 若目标真内核未启动，用同内核短时无头模式直接写入目标 Profile 目录后退出
+      const resolved = resolveKernelBinaryForSession(sessionId, 'auto')
+      if (!resolved.binaryPath) {
+        return {
+          ok: false,
+          sessionId,
+          migratedCount: 0,
+          googleAuthCount: 0,
+          error: resolved.error || '未检测到可用真内核浏览器'
+        }
+      }
+      mkdirSync(resolved.profileDir, { recursive: true })
+      const cdpPort = await findFreeLocalPort()
+      const child = spawn(
+        resolved.binaryPath,
+        [
+          `--user-data-dir=${resolved.profileDir}`,
+          `--remote-debugging-port=${cdpPort}`,
+          '--headless=new',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-gpu',
+          'about:blank'
+        ],
+        { detached: false, stdio: 'ignore' }
+      )
+      try {
+        const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
+          port: cdpPort,
+          workbenchCookies: allLegacy,
+          urlsToOpen: [],
+          closeInitialBlank: false,
+          includeGoogleDomains: true
+        })
+        await closeExternalBrowserViaCdp(cdpPort, 2000).catch(() => false)
+        const count = pushed?.pushedCount ?? 0
+        if (count > 0) {
+          try {
+            writeFileSync(
+              join(resolved.profileDir, '.clouddock-migrated-legacy-v1'),
+              String(Date.now()),
+              'utf8'
+            )
+          } catch {
+            // ignore
+          }
+          return {
+            ok: true,
+            sessionId,
+            migratedCount: count,
+            googleAuthCount,
+            hint: `已一次性将旧版分区的 ${count} 条 Cookie 迁入「${resolved.engineName}」独立目录，现在点「打开」即可直接使用`
+          }
+        }
+        return {
+          ok: false,
+          sessionId,
+          migratedCount: 0,
+          googleAuthCount: 0,
+          error: '写入真内核目录失败，请先点击「打开」后再试一次迁移'
+        }
+      } finally {
+        try {
+          if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        sessionId,
+        migratedCount: 0,
+        googleAuthCount: 0,
+        error: `迁移旧 Cookie 异常：${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+  }
+
+  async function resolveHeadlessLaunchPlan(
+    sessionId: string
+  ): Promise<HeadlessKernelLaunchPlan | { ok: false; error: string }> {
+    const { proxy, killSwitchEnabled } = deps.proxyPool.resolveSessionUpstream(sessionId)
+    if (killSwitchEnabled && (!proxy || !proxy.enabled || proxy.status === 'offline')) {
+      return { ok: false, error: '硬熔断保护：代理未绑定或已离线，禁止无头直连采集' }
+    }
+    const resolved = resolveKernelBinaryForSession(sessionId, 'auto')
+    if (!resolved.binaryPath) {
+      return { ok: false, error: resolved.error || '未检测到可用真内核浏览器' }
+    }
+    mkdirSync(resolved.profileDir, { recursive: true })
+    // 若该账号首次升级真内核且尚未迁移旧版内置 Electron 分区里的历史登录态，先一次性自动迁入，确保无头静默采集开箱即用
+    const legacyMigrationMarker = join(resolved.profileDir, '.clouddock-migrated-legacy-v1')
+    if (!existsSync(legacyMigrationMarker) && !findCookieDbInProfile(resolved.profileDir)) {
+      await migrateLegacyCookies(sessionId).catch(() => undefined)
+    }
+    const env = getSessionEnv(sessionId)
+    const cdpPort = await findFreeLocalPort()
+    const db = deps.storage.getCached()
+    const args: string[] = [
+      `--user-data-dir=${resolved.profileDir}`,
+      `--remote-debugging-port=${cdpPort}`,
+      '--headless=new',
+      `--lang=${env.locale}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,DeviceBoundSessionsFederatedRegistration,PersistDeviceBoundSessions'
+    ]
+    if (resolved.isFpKernel) {
+      args.push(
+        `--fingerprint=${env.fingerprintSeedInt}`,
+        `--fingerprint-platform=${process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux'}`,
+        '--fingerprint-brand=Chrome',
+        `--accept-lang=${env.acceptLanguage.split(',')[0] || env.locale}`,
+        `--timezone=${env.timezone}`
+      )
+    }
+    if (env.webrtcBlocked) {
+      if (resolved.isFpKernel) args.push('--disable-non-proxied-udp')
+      args.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+    }
+    if (proxy || killSwitchEnabled) {
+      const localProxyPort = await deps.proxyBridge.ensureLocalPort(sessionId)
+      args.push(
+        `--proxy-server=http://127.0.0.1:${localProxyPort}`,
+        '--proxy-bypass-list=<-loopback>',
+        '--disable-quic'
+      )
+      if (resolved.isFpKernel || db.settings.strictDnsOnGenuineChrome) {
+        args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1')
+      } else {
+        args.push('--dns-prefetch-disable')
+      }
+    }
+    args.push('about:blank')
+    return {
+      ok: true,
+      binaryPath: resolved.binaryPath,
+      args,
+      cdpPort,
+      profileDir: resolved.profileDir,
+      kernelMode: resolved.kernelMode,
+      engineName: resolved.engineName
+    }
+  }
+
+  async function onSessionsDeleted(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      await closeExternal(id).catch(() => undefined)
+    }
+  }
 
   function getExternalProfileDir(sessionId: string, kind: 'legacy' | 'chrome' | 'fp' = 'legacy'): string {
     const base = join(app.getPath('userData'), 'ExternalProfiles')
@@ -1839,37 +2298,105 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    const targetSession = session.fromPartition(partitionFor(sessionId))
-    let importedCount = 0
-    let failedCount = 0
-
+    const cdpParams: CdpCookieParam[] = []
     for (const c of parsedList) {
       const sameSite = mapChromeSameSite(c.sameSite)
-      const secure = sameSite === 'no_restriction' || c.name.startsWith('__Secure-') || c.name.startsWith('__Host-') ? true : c.secure
-      const details: CookiesSetDetails = {
-        url: buildCookieUrl(c.domain, c.path),
+      const isHostPrefix = c.name.startsWith('__Host-')
+      const secure =
+        sameSite === 'no_restriction' || c.name.startsWith('__Secure-') || isHostPrefix
+          ? true
+          : c.secure
+      const cookiePath = isHostPrefix ? '/' : c.path || '/'
+      const cleanHost = c.domain.replace(/^\.+/, '')
+      if (!cleanHost) continue
+      const param: CdpCookieParam = {
         name: c.name,
         value: c.value,
-        path: c.path,
+        url: `${secure ? 'https' : 'http'}://${cleanHost}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`,
+        path: cookiePath,
         secure,
-        httpOnly: c.httpOnly,
-        sameSite
+        httpOnly: c.httpOnly
       }
-      if (c.domain.startsWith('.') && !c.name.startsWith('__Host-')) {
-        details.domain = c.domain
+      if (c.domain.startsWith('.') && !isHostPrefix) {
+        param.domain = c.domain
       }
-      if (c.expirationDate !== undefined) {
-        details.expirationDate = c.expirationDate
+      const mappedSameSite = sameSite ? mapElectronSameSiteToCdp(sameSite) : undefined
+      if (mappedSameSite) param.sameSite = mappedSameSite
+      if (c.expirationDate !== undefined) param.expires = c.expirationDate
+      cdpParams.push(param)
+    }
+
+    const writeCdpBatch = async (port: number): Promise<number> => {
+      const count = await withBrowserCdp(
+        port,
+        async (send) => {
+          let okCnt = 0
+          for (let i = 0; i < cdpParams.length; i += 40) {
+            const chunk = cdpParams.slice(i, i + 40)
+            try {
+              await send('Storage.setCookies', { cookies: chunk })
+              okCnt += chunk.length
+            } catch {
+              for (const one of chunk) {
+                try {
+                  await send('Storage.setCookies', { cookies: [one] })
+                  okCnt += 1
+                } catch {
+                  // skip single bad cookie
+                }
+              }
+            }
+          }
+          return okCnt
+        },
+        10_000
+      )
+      return count ?? 0
+    }
+
+    let importedCount = 0
+    const running = getRunningInstance(sessionId)
+    if (running) {
+      importedCount = await writeCdpBatch(running.cdpPort)
+    } else {
+      const resolved = resolveKernelBinaryForSession(sessionId, 'auto')
+      if (!resolved.binaryPath) {
+        return {
+          ok: false,
+          sessionId,
+          importedCount: 0,
+          failedCount: cdpParams.length,
+          error: resolved.error || '未检测到可用真内核浏览器'
+        }
       }
+      mkdirSync(resolved.profileDir, { recursive: true })
+      const cdpPort = await findFreeLocalPort()
+      const child = spawn(
+        resolved.binaryPath,
+        [
+          `--user-data-dir=${resolved.profileDir}`,
+          `--remote-debugging-port=${cdpPort}`,
+          '--headless=new',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-gpu',
+          'about:blank'
+        ],
+        { detached: false, stdio: 'ignore' }
+      )
       try {
-        await targetSession.cookies.set(details)
-        importedCount += 1
-      } catch {
-        failedCount += 1
+        importedCount = await writeCdpBatch(cdpPort)
+        await closeExternalBrowserViaCdp(cdpPort, 2000).catch(() => false)
+      } finally {
+        try {
+          if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
       }
     }
 
-    await targetSession.cookies.flushStore()
+    const failedCount = Math.max(0, cdpParams.length - importedCount)
     return {
       ok: importedCount > 0,
       sessionId,
@@ -1898,54 +2425,46 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    // 2. 选择浏览器内核：google_login 模式优先使用本机正版签名 Google Chrome（100% 通过 Google 风控）
-    let binaryPath: string | null = null
-    if (mode === 'google_login') {
-      binaryPath = detectGenuineChromePaths().find((p) => isExecutableFile(p)) ?? null
-    }
-    if (!binaryPath) {
-      const check = inspectKernel()
-      binaryPath = check.executable ? check.checkedPath : check.detectedPath
-      if (!binaryPath) {
-        return {
-          ok: false,
-          needKernelSetup: true,
-          error: check.hint
-        }
+    // 2. 按账号 kernelMode 或全局默认内核（默认 C++ 指纹内核 FingerprintChromium）解析真内核与独立存档目录
+    const resolvedKernel = resolveKernelBinaryForSession(sessionId, mode)
+    if (!resolvedKernel.binaryPath) {
+      return {
+        ok: false,
+        needKernelSetup: resolvedKernel.needKernelSetup ?? true,
+        error: resolvedKernel.error || '未检测到可用真内核浏览器，请前往「设置」配置路径'
       }
     }
 
-    const isFpKernel = isFingerprintChromiumBinary(binaryPath)
-    const engineName = isFpKernel
-      ? 'FingerprintChromium'
-      : binaryPath.toLowerCase().includes('google chrome')
-        ? '正版 Google Chrome'
-        : '外置 Chromium'
-
-    // 3. 按内核分目录隔离（避免 Chrome 与 FingerprintChromium 的 Keychain 密钥和 SingletonLock 冲突）
-    const profileKind: 'fp' | 'chrome' = isFpKernel ? 'fp' : 'chrome'
-    const profileDir = getExternalProfileDir(sessionId, profileKind)
+    const { binaryPath, isFpKernel, kernelMode, engineName, profileDir } = resolvedKernel
     mkdirSync(profileDir, { recursive: true })
     writeProfileEngineMeta(profileDir, { binaryPath, engineName, mode })
 
+    const db = deps.storage.getCached()
     const env = getSessionEnv(sessionId)
 
-    // 仅读取右侧工作台的非 Google Cookie（如微软云 Azure），严禁跨内核克隆 Google 核心登录态以防触发 Google 互踢吊销
-    let nonGoogleWorkbenchCookies: Electron.Cookie[] = []
-    try {
-      const targetSes = session.fromPartition(partitionFor(sessionId))
-      const allWb = await targetSes.cookies.get({})
-      nonGoogleWorkbenchCookies = allWb.filter((c) => Boolean(c.domain) && !isGoogleDomain(c.domain!))
-    } catch {
-      nonGoogleWorkbenchCookies = []
+    // 首次升级零丢失平滑迁移：若该真内核目录尚未迁移且本身为空白新库，而旧版 Electron 分区里留有历史 Cookie，
+    // 自动一次性安全迁入（旧内嵌 Electron 已退役，且已禁用 DBSC 硬件锁，不再存在双端并发互踢）
+    const legacyMigrationMarker = join(profileDir, '.clouddock-migrated-legacy-v1')
+    const hasExistingCookieDb = Boolean(findCookieDbInProfile(profileDir))
+    let legacyCookiesToMigrate: Electron.Cookie[] = []
+    if (!existsSync(legacyMigrationMarker) && !hasExistingCookieDb) {
+      try {
+        const targetSes = session.fromPartition(partitionFor(sessionId))
+        const allLegacy = await targetSes.cookies.get({})
+        if (allLegacy.length > 0) {
+          legacyCookiesToMigrate = allLegacy
+        } else {
+          writeFileSync(legacyMigrationMarker, String(Date.now()), 'utf8')
+        }
+      } catch {
+        legacyCookiesToMigrate = []
+      }
     }
 
-    const defaultUrls =
-      mode === 'google_login'
-        ? [
-            'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fbilling'
-          ]
-        : [GOOGLE_QUICK_URLS.gcpBilling, GOOGLE_QUICK_URLS.aiStudio]
+    // 默认启动网址严格遵循设置项 defaultStartupUrls（空数组 [] = 不强开网站，直接开干净新标签页 / 恢复上次会话）
+    const defaultUrls = Array.isArray(db.settings.defaultStartupUrls)
+      ? db.settings.defaultStartupUrls.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))
+      : []
     const sanitizedInputUrls = Array.isArray(payload.urls)
       ? payload.urls
           .map((raw) => {
@@ -1962,9 +2481,7 @@ export function createAntiLeakModule(deps: {
                 const cont =
                   parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
                 if (cont && /^https?:\/\//i.test(cont)) {
-                  return mode === 'google_login'
-                    ? `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(cont)}`
-                    : cont
+                  return cont
                 }
                 return null
               }
@@ -1979,8 +2496,8 @@ export function createAntiLeakModule(deps: {
 
     const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
 
-    // 若同一账号同一内核的外置窗口当前仍在运行：
-    // - 代理路由一致（或原为 bridged 现切为直连——本地桥已支持直连透明转发）：直接复用并置顶；
+    // 若同一账号同一内核的真实浏览器窗口当前仍在运行：
+    // - 代理路由一致（或原为 bridged 现切为直连——本地桥已支持直连透明转发）：直接聚焦置顶（若有显式传入 urls 则顺手新开标签）；
     // - 若原为「直连（未带 --proxy-server）」而现在已绑代理/开启熔断：严禁复用以防漏本机 IP，先安全关闭旧进程再带新代理桥重开！
     const liveSameProfile = (activeExternalInstances.get(sessionId) ?? []).find(
       (x) => x.profileDir === profileDir && x.child.exitCode === null && !x.child.killed
@@ -1991,71 +2508,43 @@ export function createAntiLeakModule(deps: {
       const mustWaitExit = proxyUpgradeRequired || liveSameProfile.closingAfterWindowClose
       if (!mustWaitExit) {
         liveSameProfile.emptyPagePolls = 0
-        const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
-          port: liveSameProfile.cdpPort,
-          workbenchCookies: nonGoogleWorkbenchCookies,
-          urlsToOpen: urls,
-          closeInitialBlank: false
-        })
+        liveSameProfile.lastFocusedAt = Date.now()
+        broadcastRunningChanged()
+        if (sanitizedInputUrls.length > 0) {
+          for (const u of sanitizedInputUrls) {
+            await createCdpTab(liveSameProfile.cdpPort, u, { activate: true })
+          }
+        } else {
+          const pages = await listCdpPageTargets(liveSameProfile.cdpPort, 2000)
+          if (pages[0]?.id) {
+            await activateCdpTab(liveSameProfile.cdpPort, pages[0].id)
+          }
+        }
         activateProcessWindowOnMac(liveSameProfile.child.pid)
-        if (pushed) {
-          let localProxyPort: number | undefined
-          if (wantProxyMode === 'bridged') {
-            localProxyPort =
-              liveSameProfile.launchedProxyPort ?? (await deps.proxyBridge.ensureLocalPort(sessionId))
-          }
-          return {
-            ok: true,
-            pid: liveSameProfile.child.pid,
-            localProxyPort,
-            profileDir,
-            fingerprintSeedInt: env.fingerprintSeedInt,
-            engineName,
-            autoSyncOnExit: true,
-            pushedCookieCount: pushed.pushedCount,
-            reusedExisting: true
-          }
+        let localProxyPort: number | undefined
+        if (wantProxyMode === 'bridged') {
+          localProxyPort =
+            liveSameProfile.launchedProxyPort ?? (await deps.proxyBridge.ensureLocalPort(sessionId))
+        }
+        return {
+          ok: true,
+          pid: liveSameProfile.child.pid,
+          cdpPort: liveSameProfile.cdpPort,
+          localProxyPort,
+          profileDir,
+          fingerprintSeedInt: env.fingerprintSeedInt,
+          engineName,
+          kernelMode,
+          autoSyncOnExit: false,
+          pushedCookieCount: 0,
+          reusedExisting: true
         }
       } else {
-        // 若因路由切换需重启，抑制旧实例退出时的无效同步提示；若因红叉关闭正在优雅退出，则等待其退出释放 SingletonLock
-        if (proxyUpgradeRequired) {
-          liveSameProfile.syncDispatched = true
-        }
-        await new Promise<void>((resolve) => {
-          let done = false
-          const finish = (): void => {
-            if (done) return
-            done = true
-            clearTimeout(killTimer)
-            clearTimeout(giveUpTimer)
-            resolve()
-          }
-          if (liveSameProfile.child.exitCode !== null) {
-            finish()
-            return
-          }
-          liveSameProfile.child.once('exit', finish)
-          if (proxyUpgradeRequired) {
-            try {
-              liveSameProfile.child.kill('SIGTERM')
-            } catch {
-              finish()
-              return
-            }
-          }
-          const killTimer = setTimeout(() => {
-            try {
-              if (liveSameProfile.child.exitCode === null) liveSameProfile.child.kill('SIGKILL')
-            } catch {
-              // ignore
-            }
-          }, 1500)
-          const giveUpTimer = setTimeout(finish, 2400)
-        })
+        await terminateExternalInstance(liveSameProfile)
       }
     }
 
-    // 分配本地回环 CDP 端口，供工作台无弹窗双向同步 Cookie（不附加网页 Runtime，对站点 100% 隐形）
+    // 分配本地回环 CDP 端口（仅绑定 127.0.0.1，日常浏览 0 附加网页 Runtime，仅在触发 2FA/地址填入或自动化任务时按需使用）
     const cdpPort = await findFreeLocalPort()
 
     const args: string[] = [
@@ -2064,12 +2553,10 @@ export function createAntiLeakModule(deps: {
       `--lang=${env.locale}`,
       '--no-first-run',
       '--no-default-browser-check',
-      // 关闭 Chrome 135+/159 默认启用的 Google DBSC（设备硬件绑定会话），确保外置登录后签发的是可跨内核同步的标准 Cookie，
-      // 防止将 __Secure-1PSIDTS 锁死在单进程硬件私钥里导致同步到右侧 Electron 后立刻被 Google 吊销掉线
       '--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,DeviceBoundSessionsFederatedRegistration,PersistDeviceBoundSessions'
     ]
 
-    // 仅在 fingerprint-chromium 上附加完整 C++ 硬件指纹参数，正版 Chrome 保持 100% 原生纯净无异常标志
+    // C++ 指纹内核附加完整底层硬件指纹与代理地区时区/语言；正版 Chrome 保持原生纯净
     if (isFpKernel) {
       args.push(
         `--fingerprint=${env.fingerprintSeedInt}`,
@@ -2091,23 +2578,24 @@ export function createAntiLeakModule(deps: {
       args.push(
         `--proxy-server=http://127.0.0.1:${localProxyPort}`,
         '--proxy-bypass-list=<-loopback>',
-        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
         '--disable-quic'
       )
+      // C++ 指纹内核默认开启严格 DNS 拦截；正版 Chrome 默认关闭该参数以消除顶栏灰条提示（可在设置中按需开启严格 DNS）
+      if (isFpKernel || db.settings.strictDnsOnGenuineChrome) {
+        args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1')
+      } else {
+        args.push('--dns-prefetch-disable')
+      }
     }
 
-    // 当右侧工作台有非 Google Cookie（如 Azure）需要带入时，先以 about:blank 冷启动再注入并打开目标页；
-    // 否则直接带 URL 启动，速度更快且零空白页闪烁
-    const shouldPreloadCookies = nonGoogleWorkbenchCookies.length > 0
-    if (shouldPreloadCookies) {
+    const shouldMigrateLegacy = legacyCookiesToMigrate.length > 0
+    if (shouldMigrateLegacy) {
       args.push('about:blank')
-    } else {
+    } else if (urls.length > 0) {
       args.push(...urls)
     }
 
     try {
-      // 仅安全单向同步（外置登录完关闭或点同步回工作台；不对 Google 做跨内核反向克隆以防互踢）
-      const autoSyncOnExit = true
       const child = spawn(binaryPath, args, {
         detached: false,
         stdio: 'ignore'
@@ -2118,12 +2606,15 @@ export function createAntiLeakModule(deps: {
       const inst: ActiveExternalInstance = {
         sessionId,
         mode: isFpKernel ? 'external_kernel' : 'google_login',
+        kernelMode,
         engineName,
         binaryPath,
         profileDir,
         cdpPort,
         launchedProxyMode: wantProxyMode,
         launchedProxyPort: localProxyPort,
+        launchedAt,
+        lastFocusedAt: launchedAt,
         child,
         pollTimer: null,
         lastSnapshot: [],
@@ -2131,112 +2622,64 @@ export function createAntiLeakModule(deps: {
         hasSeenPageTarget: false,
         emptyPagePolls: 0,
         closingAfterWindowClose: false,
-        syncDispatched: false
+        syncDispatched: true
       }
 
       let pushedCookieCount = 0
-      if (shouldPreloadCookies) {
+      if (shouldMigrateLegacy) {
         const pushed = await pushCookiesAndOpenUrlsViaBrowserCdp({
           port: cdpPort,
-          workbenchCookies: nonGoogleWorkbenchCookies,
-          urlsToOpen: urls,
-          closeInitialBlank: true
+          workbenchCookies: legacyCookiesToMigrate,
+          urlsToOpen: urls.length > 0 ? urls : ['chrome://newtab'],
+          closeInitialBlank: true,
+          includeGoogleDomains: true
         })
         if (pushed) {
           pushedCookieCount = pushed.pushedCount
           if (pushed.openedUrls > 0) {
             inst.hasSeenPageTarget = true
           }
+          try {
+            writeFileSync(legacyMigrationMarker, String(Date.now()), 'utf8')
+          } catch {
+            // ignore
+          }
         }
         activateProcessWindowOnMac(child.pid)
       }
 
-      const dispatchExitSyncOnce = (): void => {
-        if (inst.syncDispatched) return
-        inst.syncDispatched = true
-        setTimeout(() => {
-          void syncExternalCookies(sessionId).then((res) => {
-            const win = deps.getMainWindow?.()
-            if (win && !win.isDestroyed()) {
-              win.webContents.send(ANTI_LEAK_CHANNELS.cookiesSynced, res)
-            }
-          })
-        }, 350)
-      }
-
-      // 每 2 秒静默通过浏览器级 CDP 缓存最新明文 Cookie 快照（0 流量、不碰网页 JS），
-      // 并在 macOS 点红叉关闭所有浏览器窗口（可见页面连续 2 次降为 0）后自动优雅退出空壳进程并立即回传登录态
+      // 轻量级窗口存活监测（仅用浏览器级 Target.getTargets，0 网页附加、0 Cookie 轮询开销）：
+      // 当 macOS 点红叉关闭全部浏览器窗口（连续 2 次可见 page 归 0）后自动优雅退出空壳进程并更新中控台状态
       let pollInFlight = false
       inst.pollTimer = setInterval(() => {
         if (pollInFlight || inst.closingAfterWindowClose || child.exitCode !== null || child.killed) {
           return
         }
         pollInFlight = true
-        void pollExternalBrowserStateViaCdp(cdpPort, 2200)
-          .then((state) => {
-            if (!state || inst.closingAfterWindowClose) return
-            if (state.cookies.length > 0) {
-              inst.lastSnapshot = state.cookies
-              inst.lastSnapshotAt = Date.now()
-              const prev = lastExternalCookieCache.get(sessionId)
-              if (
-                !prev ||
-                countGoogleAuthCookies(state.cookies) >= countGoogleAuthCookies(prev.cookies) ||
-                state.cookies.length >= prev.cookies.length
-              ) {
-                lastExternalCookieCache.set(sessionId, {
-                  cookies: state.cookies,
-                  capturedAt: inst.lastSnapshotAt,
-                  engineName
-                })
-              }
-            }
-
-            if (state.visiblePageCount > 0) {
+        void listCdpPageTargets(cdpPort, 1800)
+          .then((pages) => {
+            if (inst.closingAfterWindowClose) return
+            if (pages.length > 0) {
               inst.hasSeenPageTarget = true
               inst.emptyPagePolls = 0
               return
             }
-
-            // 曾观测到可见窗口，且现在连续 2 次（~2 秒）无任何页面/窗口：判定用户已点红叉关闭全部窗口
             if (inst.hasSeenPageTarget) {
               inst.emptyPagePolls += 1
               if (inst.emptyPagePolls >= 2) {
-                inst.closingAfterWindowClose = true
-                if (inst.pollTimer) {
-                  clearInterval(inst.pollTimer)
-                  inst.pollTimer = null
-                }
-                void closeExternalBrowserViaCdp(cdpPort, 2500).finally(() => {
-                  // 若 Browser.close 后仍滞留空壳进程，兜底发送 SIGTERM -> SIGKILL 确保退出并触发回传
-                  const termTimer = setTimeout(() => {
-                    try {
-                      if (child.exitCode === null && !child.killed) child.kill('SIGTERM')
-                    } catch {
-                      // ignore
-                    }
-                    const killTimer = setTimeout(() => {
-                      try {
-                        if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
-                      } catch {
-                        // ignore
-                      }
-                    }, 1200)
-                    killTimer.unref?.()
-                  }, 1600)
-                  termTimer.unref?.()
-                })
+                void terminateExternalInstance(inst)
               }
             }
           })
           .finally(() => {
             pollInFlight = false
           })
-      }, 2000)
+      }, 2200)
       inst.pollTimer.unref?.()
 
       const existingList = activeExternalInstances.get(sessionId) ?? []
       activeExternalInstances.set(sessionId, [...existingList, inst])
+      broadcastRunningChanged()
 
       child.once('exit', () => {
         if (inst.pollTimer) {
@@ -2246,26 +2689,19 @@ export function createAntiLeakModule(deps: {
         const curList = (activeExternalInstances.get(sessionId) ?? []).filter((x) => x !== inst)
         if (curList.length > 0) activeExternalInstances.set(sessionId, curList)
         else activeExternalInstances.delete(sessionId)
-
-        // 若同一目录已有正在运行的主实例（此次启动仅是拉起新标签后瞬间退出），不重复触发关闭同步
-        const livedMs = Date.now() - launchedAt
-        const sameProfileStillAlive = curList.some((x) => x.profileDir === profileDir)
-        if (livedMs < 2000 && sameProfileStillAlive) {
-          return
-        }
-
-        // 外置窗口关闭（无论点红叉还是 ⌘Q）后自动将最新登录态同步回左侧对应隔离分区并通知界面刷新
-        dispatchExitSyncOnce()
+        broadcastRunningChanged()
       })
 
       return {
         ok: true,
         pid: child.pid,
+        cdpPort,
         localProxyPort,
         profileDir,
         fingerprintSeedInt: env.fingerprintSeedInt,
         engineName,
-        autoSyncOnExit,
+        kernelMode,
+        autoSyncOnExit: false,
         pushedCookieCount
       }
     } catch (error) {
@@ -2292,6 +2728,40 @@ export function createAntiLeakModule(deps: {
         return launchExternal(payload)
       }
     )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.listRunning, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return listRunning()
+    })
+    ipcMain.handle(ANTI_LEAK_CHANNELS.closeExternal, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return closeExternal(sessionId)
+    })
+    ipcMain.handle(ANTI_LEAK_CHANNELS.closeAllExternal, (e) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return closeAllExternal()
+    })
+    ipcMain.handle(ANTI_LEAK_CHANNELS.focusExternal, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return focusExternal(sessionId)
+    })
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.openUrlInExternal,
+      (e, payload: OpenUrlInExternalPayload) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return openUrlInExternal(payload)
+      }
+    )
+    ipcMain.handle(
+      ANTI_LEAK_CHANNELS.arrangeWindows,
+      (e, mode: ArrangeExternalWindowsMode) => {
+        assertMainWindowSender(e.sender, deps.getMainWindow)
+        return arrangeWindows(mode)
+      }
+    )
+    ipcMain.handle(ANTI_LEAK_CHANNELS.migrateLegacyCookies, (e, sessionId: string) => {
+      assertMainWindowSender(e.sender, deps.getMainWindow)
+      return migrateLegacyCookies(sessionId)
+    })
     ipcMain.handle(ANTI_LEAK_CHANNELS.syncExternalCookies, (e, sessionId: string) => {
       assertMainWindowSender(e.sender, deps.getMainWindow)
       return syncExternalCookies(sessionId)
@@ -2312,6 +2782,16 @@ export function createAntiLeakModule(deps: {
     applyAllLiveSessions,
     inspectKernel,
     launchExternal,
+    listRunning,
+    getRunningInstance,
+    closeExternal,
+    closeAllExternal,
+    focusExternal,
+    openUrlInExternal,
+    arrangeWindows,
+    migrateLegacyCookies,
+    resolveHeadlessLaunchPlan,
+    onSessionsDeleted,
     syncExternalCookies,
     importRawCookies,
     registerIpc

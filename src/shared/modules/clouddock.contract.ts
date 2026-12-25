@@ -1,4 +1,5 @@
 import type { ProxyPoolItem } from './proxy-pool.contract'
+import type { RunningBrowserWindowInfo } from './anti-leak.contract'
 import type { CollectorConfig, CollectorRunState } from './collector.contract'
 import type { ExchangeRatesSnapshot } from './billing.contract'
 import type { VtApiCredentialRecord, VtApiTaskState } from './vt-api.contract'
@@ -16,6 +17,7 @@ export type ProxyPoolProtocol = 'socks5' | 'http' | 'https'
 export type ProxyHealthStatus = 'online' | 'offline' | 'unchecked'
 export type AccountHealthStatus = 'active' | 'need_login' | 'suspended' | 'disabled'
 export type NewWindowProxyMode = 'auto' | 'direct_bypass' | 'unbound'
+export type BrowserKernelMode = 'fingerprint' | 'genuine_chrome'
 
 /** 规范化新建窗口默认打开的网址列表（支持数组或多行文本，自动补全 https://，仅保留 http/https，去重并限制最多 10 条） */
 export function normalizeStartupUrls(raw: unknown): string[] {
@@ -104,6 +106,10 @@ export interface CloudDockSettings {
   defaultNewWindowProxyMode?: NewWindowProxyMode
   /** 新建窗口默认开启「仅手动指定 IP」（开启后新建账号绝不参与一键自动/随机分配代理） */
   defaultNewWindowManualProxyOnly?: boolean
+  /** 默认浏览器内核：fingerprint = C++ 指纹内核（推荐防关联）；genuine_chrome = 本机正版 Chrome */
+  defaultBrowserKernel?: BrowserKernelMode
+  /** 正版 Chrome 是否开启严格 DNS 拦截（--host-resolver-rules）；关闭可消除 Chrome 顶栏灰条提示（代理桥本身已走远端 DNS 解析 + 禁 QUIC + 禁 WebRTC UDP） */
+  strictDnsOnGenuineChrome?: boolean
   killSwitchEnabled: boolean
   blockWebRtcLeak: boolean
   autoGeoSync: boolean
@@ -125,6 +131,8 @@ export const DEFAULT_CLOUDDOCK_SETTINGS: CloudDockSettings = {
   defaultStartupUrls: [],
   defaultNewWindowProxyMode: 'direct_bypass',
   defaultNewWindowManualProxyOnly: false,
+  defaultBrowserKernel: 'fingerprint',
+  strictDnsOnGenuineChrome: false,
   killSwitchEnabled: true,
   blockWebRtcLeak: true,
   autoGeoSync: false,
@@ -149,6 +157,8 @@ export interface AccountMeta {
   allowDirectBypass?: boolean
   /** 锁定为「仅手动指定 IP」：不参与任何一键自动/随机分配代理，只有手动绑定时才调用指定代理 */
   manualProxyOnly?: boolean
+  /** 该账号专属浏览器内核（未设置时继承全局 settings.defaultBrowserKernel，默认 C++ 指纹内核） */
+  kernelMode?: BrowserKernelMode
   fingerprintSeed: string
   accountStatus: AccountHealthStatus
   createdAt: number
@@ -252,6 +262,7 @@ export interface UpdateAccountMetaPayload {
   pinned?: boolean
   allowDirectBypass?: boolean
   manualProxyOnly?: boolean
+  kernelMode?: BrowserKernelMode | null
   accountStatus?: AccountHealthStatus
 }
 
@@ -333,6 +344,7 @@ export interface CloudDockBootstrapSnapshot {
   vtSaRecords?: Record<string, VtSaCredentialRecord[]>
   twoFaItems?: TwoFaLiveItem[]
   savedAddresses?: SavedAddressRecord[]
+  runningBrowsers?: RunningBrowserWindowInfo[]
   telegramConfig?: TelegramNotifyConfig
   telegramLogs?: TelegramDeliveryLogEntry[]
 }

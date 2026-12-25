@@ -7,6 +7,7 @@
 // 4. OTP 模式在页面未手动点中输入框时（如 Google 2-Step Verification），自动定位并聚焦唯一/最佳验证码框
 //    （支持单框 totpPin/one-time-code 与 4–8 格分格 OTP 输入框），重填时自动覆盖过期旧码。
 import { BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
+import { connectActiveCdpPage } from './cdp-adapter'
 
 export type FillMode = 'otp' | 'text'
 
@@ -14,6 +15,17 @@ export interface FillWebContentsResult {
   inserted: boolean
   method?: 'insertText' | 'execCommand' | 'nativeSetter' | 'splitOtp' | 'alreadyFilled'
   reason?: string
+}
+
+interface FillFrameAdapter {
+  isDestroyed(): boolean
+  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>
+}
+
+interface FillHostAdapter {
+  isDestroyed(): boolean
+  focus(): void | Promise<void>
+  insertText(text: string): Promise<void>
 }
 
 interface FrameProbeResult {
@@ -312,7 +324,7 @@ const DOM_HELPERS_SNIPPET = `
 `
 
 async function probeFrame(
-  frame: WebFrameMain,
+  frame: FillFrameAdapter,
   mode: FillMode,
   cleanText: string
 ): Promise<FrameProbeResult | null> {
@@ -409,7 +421,7 @@ async function probeFrame(
 }
 
 async function focusSingleTarget(
-  frame: WebFrameMain,
+  frame: FillFrameAdapter,
   useActive: boolean,
   candidateIndex: number,
   mode: FillMode,
@@ -475,7 +487,7 @@ async function focusSingleTarget(
 }
 
 async function readSingleTargetValue(
-  frame: WebFrameMain,
+  frame: FillFrameAdapter,
   useActive: boolean,
   candidateIndex: number
 ): Promise<ReadValueResult> {
@@ -510,7 +522,7 @@ async function readSingleTargetValue(
 }
 
 async function fallbackInsertSingleInFrame(
-  frame: WebFrameMain,
+  frame: FillFrameAdapter,
   useActive: boolean,
   candidateIndex: number,
   mode: FillMode,
@@ -622,8 +634,8 @@ async function fallbackInsertSingleInFrame(
 }
 
 async function fillSplitOtpBoxes(
-  wc: WebContents,
-  frame: WebFrameMain,
+  host: FillHostAdapter,
+  frame: FillFrameAdapter,
   splitIndices: number[],
   code: string
 ): Promise<boolean> {
@@ -673,13 +685,13 @@ async function fillSplitOtpBoxes(
     }
   }
 
-  // 策略 1：聚焦第 1 格并整体 wc.insertText（多数现代 React/Vue OTP 组件会自动分发到全部 6 格）
+  // 策略 1：聚焦第 1 格并整体 insertText（多数现代 React/Vue OTP 组件会自动分发到全部 6 格）
   if (await focusBox(splitIndices[0])) {
-    wc.focus()
+    await host.focus()
     await delay(30)
-    if (!wc.isDestroyed()) {
+    if (!host.isDestroyed()) {
       try {
-        await wc.insertText(digits)
+        await host.insertText(digits)
       } catch {
         // 继续尝试逐格写入
       }
@@ -688,14 +700,14 @@ async function fillSplitOtpBoxes(
     }
   }
 
-  // 策略 2：逐格聚焦 + 单字符 wc.insertText
+  // 策略 2：逐格聚焦 + 单字符 insertText
   for (let i = 0; i < digits.length; i += 1) {
-    if (wc.isDestroyed() || frame.isDestroyed()) return false
+    if (host.isDestroyed() || frame.isDestroyed()) return false
     await focusBox(splitIndices[i])
-    wc.focus()
+    await host.focus()
     await delay(15)
     try {
-      await wc.insertText(digits[i])
+      await host.insertText(digits[i])
     } catch {
       // 忽略单格失败，随后统一校验并兜底
     }
@@ -735,53 +747,17 @@ async function fillSplitOtpBoxes(
   } catch {
     return false
   }
-  if (!wc.isDestroyed()) wc.focus()
+  if (!host.isDestroyed()) await host.focus()
   return (await readCombined()) === digits
 }
 
-export async function fillIntoWebContents(
-  wc: WebContents | null,
-  mainWin: BrowserWindow | null,
-  text: string,
+async function fillWithAdapter(
+  host: FillHostAdapter,
+  frames: FillFrameAdapter[],
+  cleanText: string,
   mode: FillMode
 ): Promise<FillWebContentsResult> {
-  const cleanText = typeof text === 'string' ? text : ''
-  if (!cleanText || !wc || wc.isDestroyed()) {
-    return { inserted: false, reason: 'invalid-target' }
-  }
-
-  // Step 1: 激活目标窗口并把系统焦点从右侧 React 抽屉交还给目标 WebContentsView / 弹窗
-  try {
-    const targetWin = BrowserWindow.fromWebContents(wc)
-    const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
-    if (isPopupWin && targetWin) {
-      if (targetWin.isMinimized()) targetWin.restore()
-      targetWin.focus()
-    } else if (mainWin && !mainWin.isDestroyed()) {
-      if (mainWin.isMinimized()) mainWin.restore()
-      if (!mainWin.isFocused()) mainWin.focus()
-    }
-    wc.focus()
-    await delay(50)
-    if (wc.isDestroyed()) return { inserted: false, reason: 'destroyed' }
-  } catch {
-    return { inserted: false, reason: 'focus-failed' }
-  }
-
-  // Step 2: 遍历主帧及全部子 iframe（含跨源 payments.google.com 等）探测最佳填入目标
-  const frames: WebFrameMain[] = []
-  try {
-    const mainFrame = wc.mainFrame
-    if (mainFrame && !mainFrame.isDestroyed()) {
-      for (const f of mainFrame.framesInSubtree) {
-        if (f && !f.isDestroyed()) frames.push(f)
-      }
-    }
-  } catch {
-    // 忽略异常
-  }
-
-  const probes: Array<{ frame: WebFrameMain; probe: FrameProbeResult }> = []
+  const probes: Array<{ frame: FillFrameAdapter; probe: FrameProbeResult }> = []
   for (const frame of frames) {
     const p = await probeFrame(frame, mode, cleanText)
     if (p) probes.push({ frame, probe: p })
@@ -793,9 +769,9 @@ export async function fillIntoWebContents(
 
   // 统计全页非搜索可见输入总数，供极简单框页兜底使用
   let totalNonSearch = 0
-  let soleNonSearch: { frame: WebFrameMain; index: number } | null = null
+  let soleNonSearch: { frame: FillFrameAdapter; index: number } | null = null
   let totalNonSearchNonEmail = 0
-  let soleNonSearchNonEmail: { frame: WebFrameMain; index: number } | null = null
+  let soleNonSearchNonEmail: { frame: FillFrameAdapter; index: number } | null = null
   for (const item of probes) {
     totalNonSearch += item.probe.visibleNonSearchCount
     if (item.probe.visibleNonSearchCount === 1 && item.probe.firstNonSearchIndex >= 0) {
@@ -812,8 +788,8 @@ export async function fillIntoWebContents(
 
   // 选出唯一目标（frame + 填入策略）
   type ChosenTarget =
-    | { kind: 'otp-split'; frame: WebFrameMain; splitIndices: number[] }
-    | { kind: 'single'; frame: WebFrameMain; useActive: boolean; candidateIndex: number }
+    | { kind: 'otp-split'; frame: FillFrameAdapter; splitIndices: number[] }
+    | { kind: 'single'; frame: FillFrameAdapter; useActive: boolean; candidateIndex: number }
 
   let chosen: ChosenTarget | null = null
 
@@ -831,9 +807,8 @@ export async function fillIntoWebContents(
       }
     }
 
-    // 未聚焦（最常见：用户直接在右侧抽屉点「填入」，未点网页验证码框）→ 选全页得分最高的 OTP 输入框
     if (!chosen) {
-      let bestItem: { frame: WebFrameMain; probe: FrameProbeResult } | null = null
+      let bestItem: { frame: FillFrameAdapter; probe: FrameProbeResult } | null = null
       for (const item of probes) {
         if (item.probe.bestKind && item.probe.bestScore >= 40) {
           if (!bestItem || item.probe.bestScore > bestItem.probe.bestScore) {
@@ -859,7 +834,6 @@ export async function fillIntoWebContents(
       }
     }
 
-    // 次选：某个 frame 内保留着上次焦点（如 OOPIF 内）
     if (!chosen) {
       const anyActive = probes.find((x) => x.probe.activeEditable && !x.probe.activeIsSearch)
       if (anyActive) {
@@ -875,7 +849,6 @@ export async function fillIntoWebContents(
       }
     }
 
-    // 兜底：全页仅有唯一一个可见非搜索、非邮箱输入框（如无标准语义属性的极简验证页）
     if (!chosen && totalNonSearchNonEmail === 1 && soleNonSearchNonEmail) {
       chosen = {
         kind: 'single',
@@ -885,7 +858,6 @@ export async function fillIntoWebContents(
       }
     }
   } else {
-    // mode === 'text'（地址生成器等常规文本）：严格优先用户当前点中的输入框
     const focusedActive = probes.find((x) => x.probe.hasFocus && x.probe.activeEditable)
     if (focusedActive) {
       chosen = { kind: 'single', frame: focusedActive.frame, useActive: true, candidateIndex: -1 }
@@ -910,11 +882,11 @@ export async function fillIntoWebContents(
 
   // Step 3A: 分格 OTP 专用填充
   if (chosen.kind === 'otp-split') {
-    const ok = await fillSplitOtpBoxes(wc, chosen.frame, chosen.splitIndices, cleanText)
+    const ok = await fillSplitOtpBoxes(host, chosen.frame, chosen.splitIndices, cleanText)
     return ok ? { inserted: true, method: 'splitOtp' } : { inserted: false, reason: 'split-failed' }
   }
 
-  // Step 3B: 单框聚焦 + 原生 wc.insertText + 回读验证 + 自动兜底
+  // Step 3B: 单框聚焦 + 原生 insertText + 回读验证 + 自动兜底
   const focused = await focusSingleTarget(
     chosen.frame,
     chosen.useActive,
@@ -926,20 +898,20 @@ export async function fillIntoWebContents(
     return { inserted: false, reason: 'target-lost' }
   }
   if (focused.alreadyMatched) {
-    if (!wc.isDestroyed()) wc.focus()
+    if (!host.isDestroyed()) await host.focus()
     return { inserted: true, method: 'alreadyFilled' }
   }
 
-  if (wc.isDestroyed() || chosen.frame.isDestroyed()) {
+  if (host.isDestroyed() || chosen.frame.isDestroyed()) {
     return { inserted: false, reason: 'destroyed' }
   }
 
-  // 尝试 1：Chromium 原生可信输入 wc.insertText（完全等价于用户键盘/输入法键入）
-  wc.focus()
+  // 尝试 1：Chromium 原生可信输入 insertText（完全等价于用户键盘/输入法键入）
+  await host.focus()
   await delay(35)
-  if (!wc.isDestroyed()) {
+  if (!host.isDestroyed()) {
     try {
-      await wc.insertText(cleanText)
+      await host.insertText(cleanText)
     } catch {
       // 交由下方校验与兜底接管
     }
@@ -961,7 +933,7 @@ export async function fillIntoWebContents(
       'execCommand'
     )
     if (after2.ok && didSingleInsertSucceed(mode, focused.beforeValue, after2.value, cleanText)) {
-      if (!wc.isDestroyed()) wc.focus()
+      if (!host.isDestroyed()) await host.focus()
       return { inserted: true, method: 'execCommand' }
     }
   }
@@ -977,10 +949,103 @@ export async function fillIntoWebContents(
       'nativeSetter'
     )
     if (after3.ok && didSingleInsertSucceed(mode, focused.beforeValue, after3.value, cleanText)) {
-      if (!wc.isDestroyed()) wc.focus()
+      if (!host.isDestroyed()) await host.focus()
       return { inserted: true, method: 'nativeSetter' }
     }
   }
 
   return { inserted: false, reason: 'verify-failed' }
+}
+
+/** 面向真内核浏览器（C++ 指纹内核 / 正版 Chrome）的按需 CDP 跨 iframe 一键填入（填完立即断开零残留） */
+export async function fillIntoCdpBrowser(
+  cdpPort: number,
+  text: string,
+  mode: FillMode,
+  focusBrowserWindow?: () => Promise<void> | void
+): Promise<FillWebContentsResult> {
+  const cleanText = typeof text === 'string' ? text : ''
+  if (!cleanText || !cdpPort) {
+    return { inserted: false, reason: 'invalid-target' }
+  }
+
+  const page = await connectActiveCdpPage(cdpPort, 4000)
+  if (!page) {
+    return { inserted: false, reason: 'cdp-unreachable' }
+  }
+
+  try {
+    if (focusBrowserWindow) {
+      await Promise.resolve(focusBrowserWindow()).catch(() => undefined)
+    }
+    await page.bringToFront()
+    await delay(65)
+    if (page.isClosed()) {
+      return { inserted: false, reason: 'destroyed' }
+    }
+
+    const frames = await page.listFrameRunners()
+    if (frames.length === 0) {
+      return { inserted: false, reason: 'no-frames' }
+    }
+
+    const host: FillHostAdapter = {
+      isDestroyed: () => page.isClosed(),
+      focus: () => page.bringToFront(),
+      insertText: (val) => page.insertText(val)
+    }
+    return await fillWithAdapter(host, frames, cleanText, mode)
+  } finally {
+    page.close()
+  }
+}
+
+export async function fillIntoWebContents(
+  wc: WebContents | null,
+  mainWin: BrowserWindow | null,
+  text: string,
+  mode: FillMode
+): Promise<FillWebContentsResult> {
+  const cleanText = typeof text === 'string' ? text : ''
+  if (!cleanText || !wc || wc.isDestroyed()) {
+    return { inserted: false, reason: 'invalid-target' }
+  }
+
+  try {
+    const targetWin = BrowserWindow.fromWebContents(wc)
+    const isPopupWin = Boolean(targetWin && !targetWin.isDestroyed() && targetWin !== mainWin)
+    if (isPopupWin && targetWin) {
+      if (targetWin.isMinimized()) targetWin.restore()
+      targetWin.focus()
+    } else if (mainWin && !mainWin.isDestroyed()) {
+      if (mainWin.isMinimized()) mainWin.restore()
+      if (!mainWin.isFocused()) mainWin.focus()
+    }
+    wc.focus()
+    await delay(50)
+    if (wc.isDestroyed()) return { inserted: false, reason: 'destroyed' }
+  } catch {
+    return { inserted: false, reason: 'focus-failed' }
+  }
+
+  const frames: WebFrameMain[] = []
+  try {
+    const mainFrame = wc.mainFrame
+    if (mainFrame && !mainFrame.isDestroyed()) {
+      for (const f of mainFrame.framesInSubtree) {
+        if (f && !f.isDestroyed()) frames.push(f)
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const host: FillHostAdapter = {
+    isDestroyed: () => wc.isDestroyed(),
+    focus: () => {
+      if (!wc.isDestroyed()) wc.focus()
+    },
+    insertText: (val) => wc.insertText(val)
+  }
+  return await fillWithAdapter(host, frames, cleanText, mode)
 }

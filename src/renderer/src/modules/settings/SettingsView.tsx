@@ -322,9 +322,9 @@ export default function SettingsView(): React.JSX.Element {
 
           <div className="cd-setting-row">
             <div>
-              <div style={{ fontWeight: 600 }}>左侧账号列表展示模式</div>
+              <div style={{ fontWeight: 600 }}>工作台环境表格展示密度</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-                收起模式仅展示「项目名称 + 备注」（一屏看 22~28 个），与工作台顶栏按钮双向同步
+                收起模式会折叠顶部待办看板与次要列，一屏直看更多项目名称与备注，与工作台顶部按钮双向同步
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -333,17 +333,17 @@ export default function SettingsView(): React.JSX.Element {
                 className={`cd-btn ${sidebarDensity === 'card' ? 'cd-btn-primary' : ''}`}
                 onClick={() => {
                   setSidebarDensity('card')
-                  message.success('左侧账号栏已切为详细模式')
+                  message.success('工作台已切为完整视图')
                 }}
               >
-                详细模式
+                完整视图
               </button>
               <button
                 type="button"
                 className={`cd-btn ${sidebarDensity === 'compact' ? 'cd-btn-primary' : ''}`}
                 onClick={() => {
                   setSidebarDensity('compact')
-                  message.success('左侧账号栏已切为收起模式（仅显示名称+备注）')
+                  message.success('工作台已切为收起模式')
                 }}
               >
                 收起模式
@@ -383,33 +383,10 @@ export default function SettingsView(): React.JSX.Element {
           </div>
         </div>
 
-        {/* 百号 LRU 内存治理 */}
+        {/* 新建环境默认启动与代理策略 */}
         <div className="cd-card">
-          <div style={{ fontWeight: 700, marginBottom: 12 }}>百号级内存治理（LRU 自动休眠）</div>
-          <div style={{ marginBottom: 10 }}>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                fontSize: 12,
-                fontWeight: 600
-              }}
-            >
-              <span>右侧同时保活最大窗口数</span>
-              <span className="cd-badge cd-badge-green cd-num">{settings.lruMaxActive} 个窗口</span>
-            </div>
-            <Slider
-              min={2}
-              max={12}
-              value={settings.lruMaxActive}
-              onChange={(val) => void updateSettings({ lruMaxActive: val })}
-            />
-            <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
-              超出数量时自动销毁最久未访问且未 Pin 的窗口释放内存，磁盘 Cookie 100% 保留。
-            </div>
-          </div>
-
-          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--cd-border-subtle)' }}>
+          <div style={{ fontWeight: 700, marginBottom: 12 }}>新建环境默认启动与代理策略</div>
+          <div style={{ marginTop: 2 }}>
             <div
               style={{
                 display: 'flex',
@@ -606,12 +583,64 @@ export default function SettingsView(): React.JSX.Element {
           </div>
         </div>
 
-        {/* 防关联与外置 C++ 指纹内核（Phase 3 已启用） */}
+        {/* 真内核指纹引擎与防关联设置 */}
         <div className="cd-card">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-            <span style={{ fontWeight: 700 }}>防关联与外置 C++ 指纹内核</span>
-            <span className="cd-badge cd-badge-green">已启用</span>
+            <span style={{ fontWeight: 700 }}>真内核指纹引擎与防关联</span>
+            <span className="cd-badge cd-badge-green">v2.0 真内核驱动</span>
           </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>全局默认浏览器内核</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                所有未单独指定内核的环境将使用此引擎；也可在每个环境的「资料」中单独切换
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className={`cd-btn ${(settings.defaultBrowserKernel ?? 'fingerprint') === 'fingerprint' ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ defaultBrowserKernel: 'fingerprint' })
+                  message.success('全局默认浏览器内核已切换为：🧬 C++ 指纹内核')
+                }}
+              >
+                🧬 C++ 指纹内核
+              </button>
+              <button
+                type="button"
+                className={`cd-btn ${settings.defaultBrowserKernel === 'genuine_chrome' ? 'cd-btn-primary' : ''}`}
+                onClick={() => {
+                  void updateSettings({ defaultBrowserKernel: 'genuine_chrome' })
+                  message.success('全局默认浏览器内核已切换为：🌐 本机正版 Chrome')
+                }}
+              >
+                🌐 本机正版 Chrome
+              </button>
+            </div>
+          </div>
+
+          <div className="cd-setting-row">
+            <div>
+              <div style={{ fontWeight: 600 }}>正版 Chrome 启用严格 DNS 拦截（--host-resolver-rules）</div>
+              <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
+                默认关闭：彻底消除正版 Chrome 顶栏「不受支持的命令行标记」灰条（本地代理桥已走远端 DNS + 禁 QUIC + 禁 WebRTC UDP）；C++ 指纹内核始终强制开启严格 DNS 拦截
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(settings.strictDnsOnGenuineChrome)}
+              onChange={(checked) => {
+                void updateSettings({ strictDnsOnGenuineChrome: checked })
+                message.success(
+                  checked
+                    ? '已开启：正版 Chrome 启动时附加 --host-resolver-rules（将出现顶部提醒条）'
+                    : '已关闭：正版 Chrome 顶栏保持纯净无灰条提示'
+                )
+              }}
+            />
+          </div>
+
           <div className="cd-setting-row">
             <div>
               <div style={{ fontWeight: 600 }}>强制禁用 WebRTC 非代理 UDP 泄漏</div>
@@ -629,7 +658,7 @@ export default function SettingsView(): React.JSX.Element {
           </div>
           <div className="cd-setting-row">
             <div>
-              <div style={{ fontWeight: 600 }}>右侧浏览器默认网页语言</div>
+              <div style={{ fontWeight: 600 }}>浏览器默认网页语言</div>
               <div style={{ fontSize: 11, color: 'var(--cd-text-muted)' }}>
                 默认美式英文（en-US，底层内核与请求头统一纯英文），也可切为跟随代理地区或简体中文
               </div>

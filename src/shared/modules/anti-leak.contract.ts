@@ -1,4 +1,5 @@
-// Phase 3 防关联防泄漏、正版 Chrome 隔离安全登录同步与外置指纹双引擎共享契约
+// Phase 3 防关联防泄漏、专业独立真内核浏览器管理（C++ 指纹内核 / 正版 Chrome）与 CDP 自动化共享契约
+import type { BrowserKernelMode } from './clouddock.contract'
 
 export interface SessionEnvProfile {
   sessionId: string
@@ -20,27 +21,76 @@ export interface ExternalKernelCheckResult {
   hint: string
 }
 
+export interface RunningBrowserWindowInfo {
+  sessionId: string
+  pid: number
+  cdpPort: number
+  engineName: string
+  kernelMode: BrowserKernelMode
+  launchedProxyMode: 'bridged' | 'direct'
+  localProxyPort?: number
+  launchedAt: number
+  lastFocusedAt: number
+}
+
+export type ArrangeExternalWindowsMode = 'tile' | 'cascade'
+
 export interface LaunchExternalBrowserPayload {
   sessionId: string
   urls?: string[]
-  /** auto=优先指纹内核兜底正版Chrome；google_login=优先正版签名Chrome过谷歌风控并在关闭时自动同步Cookie */
+  /** auto=遵循该账号 kernelMode（默认 C++ 指纹内核）；google_login=强制用正版签名 Chrome；external_kernel=强制用 C++ 指纹内核 */
   mode?: 'auto' | 'google_login' | 'external_kernel'
 }
 
 export interface LaunchExternalBrowserResult {
   ok: boolean
   pid?: number
+  cdpPort?: number
   localProxyPort?: number
   profileDir?: string
   fingerprintSeedInt?: number
   engineName?: string
+  kernelMode?: BrowserKernelMode
   autoSyncOnExit?: boolean
-  /** 启动或复用外置浏览器时从右侧工作台同步推送过去的 Cookie 数量 */
+  /** 首次从旧 Electron 分区一次性迁入到真内核的 Cookie 数量（仅首次空库迁移） */
   pushedCookieCount?: number
-  /** 是否直接复用了已打开的同账号外置浏览器窗口 */
+  /** 是否直接复用了已打开的同账号真内核浏览器窗口 */
   reusedExisting?: boolean
   error?: string
   needKernelSetup?: boolean
+}
+
+export interface CloseExternalBrowserResult {
+  ok: boolean
+  closedCount: number
+  error?: string
+}
+
+export interface OpenUrlInExternalPayload {
+  sessionId: string
+  url: string
+  activate?: boolean
+}
+
+export interface OpenUrlInExternalResult {
+  ok: boolean
+  launched?: boolean
+  error?: string
+}
+
+export interface ArrangeExternalWindowsResult {
+  ok: boolean
+  arrangedCount: number
+  error?: string
+}
+
+export interface MigrateLegacyCookiesResult {
+  ok: boolean
+  sessionId: string
+  migratedCount: number
+  googleAuthCount: number
+  error?: string
+  hint?: string
 }
 
 export interface SyncExternalCookiesResult {
@@ -70,7 +120,15 @@ export const ANTI_LEAK_CHANNELS = {
   getSessionEnv: 'clouddock:anti-leak:get-session-env',
   inspectKernel: 'clouddock:anti-leak:inspect-kernel',
   launchExternal: 'clouddock:anti-leak:launch-external',
+  listRunning: 'clouddock:anti-leak:list-running',
+  closeExternal: 'clouddock:anti-leak:close-external',
+  closeAllExternal: 'clouddock:anti-leak:close-all-external',
+  focusExternal: 'clouddock:anti-leak:focus-external',
+  openUrlInExternal: 'clouddock:anti-leak:open-url-in-external',
+  arrangeWindows: 'clouddock:anti-leak:arrange-windows',
+  migrateLegacyCookies: 'clouddock:anti-leak:migrate-legacy-cookies',
   syncExternalCookies: 'clouddock:anti-leak:sync-external-cookies',
   importRawCookies: 'clouddock:anti-leak:import-raw-cookies',
-  cookiesSynced: 'clouddock:anti-leak:cookies-synced'
+  cookiesSynced: 'clouddock:anti-leak:cookies-synced',
+  runningChanged: 'clouddock:anti-leak:running-changed'
 } as const

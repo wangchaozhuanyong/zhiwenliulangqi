@@ -23,10 +23,13 @@ export const sessions = {
     editFailed: '保存失败，请重试',
     menuAria: '会话操作',
     menu: {
+      openExternal: '▶ 打开 / 聚焦真内核浏览器',
       rename: '重命名',
-      editNote: '编辑备注 / 银行卡',
-      clone: '克隆会话',
-      move: '移动到工作区…',
+      editNote: '编辑资料（名称 / 备注 / 邮箱 / 卡 / 内核）',
+      clone: '克隆环境',
+      move: '移动到分组…',
+      importCookies: '导入 Cookie（JSON / Netscape）',
+      migrateLegacyCookies: '从旧内置浏览器迁入登录态 Cookie',
       rotateIp: '一键换新 IP（刷新出口）',
       directConnect: '改为本地直连（不走代理）',
       setManualProxyOnly: '锁定为仅手动指定 IP（不参与自动分配）',
@@ -34,7 +37,7 @@ export const sessions = {
       runVtApi: '执行 VT API',
       runVtSaJson: '生成 Vertex 服务账号 JSON（单项目）',
       runVtSaAuto3: '一键全自动生成 3 份 Vertex JSON',
-      delete: '删除会话'
+      delete: '删除环境'
     },
     deleteConfirm: {
       title: '删除会话',

@@ -16,12 +16,13 @@ import {
   type PreviewTwoFaPayload,
   type PreviewTwoFaResult,
   type RevealTwoFaSecretResult,
+  type RunningBrowserWindowInfo,
   type TwoFaActionResult,
   type TwoFaAlgorithm,
   type TwoFaLiveItem,
   type UpdateTwoFaPayload
 } from '../../../shared/modules'
-import { fillIntoWebContents } from '../fill-helper'
+import { fillIntoCdpBrowser, fillIntoWebContents } from '../fill-helper'
 import { assertMainWindowSender } from '../ipc-guard'
 import {
   decryptSecret,
@@ -313,6 +314,8 @@ export function createTwoFaModule(deps: {
   storage: CloudDockStorage
   getMainWindow: () => BrowserWindow | null
   getActiveWebContents: () => WebContents | null
+  getTargetRunningBrowser?: (preferredSessionId?: string) => RunningBrowserWindowInfo | null
+  focusRunningBrowser?: (sessionId: string) => Promise<boolean>
 }): TwoFaModule {
   function listLive(): TwoFaLiveItem[] {
     const entries = deps.storage.getCached().twoFaEntries ?? []
@@ -634,6 +637,18 @@ export function createTwoFaModule(deps: {
     const live = toLiveItem(rec)
     clipboard.writeText(live.code)
 
+    // 优先经 CDP 填入当前运行中的真内核浏览器（优先匹配该 2FA 绑定的环境窗口，否则取最近聚焦的运行窗口）
+    const running =
+      (rec.sessionId ? deps.getTargetRunningBrowser?.(rec.sessionId) : null) ??
+      deps.getTargetRunningBrowser?.() ??
+      null
+    if (running) {
+      const res = await fillIntoCdpBrowser(running.cdpPort, live.code, 'otp', async () => {
+        await deps.focusRunningBrowser?.(running.sessionId)
+      })
+      return { ok: true, code: live.code, inserted: res.inserted }
+    }
+
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {
       return { ok: true, code: live.code, inserted: false }
@@ -648,6 +663,14 @@ export function createTwoFaModule(deps: {
       return { ok: false, error: '验证码为空或格式无效' }
     }
     clipboard.writeText(clean)
+
+    const running = deps.getTargetRunningBrowser?.() ?? null
+    if (running) {
+      const res = await fillIntoCdpBrowser(running.cdpPort, clean, 'otp', async () => {
+        await deps.focusRunningBrowser?.(running.sessionId)
+      })
+      return { ok: true, code: clean, inserted: res.inserted }
+    }
 
     const wc = deps.getActiveWebContents()
     if (!wc || wc.isDestroyed()) {

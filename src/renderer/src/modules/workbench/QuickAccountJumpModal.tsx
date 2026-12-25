@@ -1,6 +1,6 @@
 // 全局 ⌘K / Ctrl+K 极速搜号跳转弹窗：全量检索邮箱、窗口名、银行卡、备注、分组与代理 IP，回车直达对应浏览器窗口
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Input, Modal } from 'antd'
+import { App as AntdApp, Input, Modal } from 'antd'
 import type { InputRef } from 'antd'
 import {
   formatCurrencyAmount,
@@ -11,14 +11,16 @@ import { useSessionsStore } from '../../stores/sessions'
 import { useCloudDockStore } from '../store'
 
 export default function QuickAccountJumpModal(): React.JSX.Element {
+  const { message } = AntdApp.useApp()
   const open = useCloudDockStore((s) => s.quickJumpOpen)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
-  const setSidebarExpanded = useCloudDockStore((s) => s.setSidebarExpanded)
+  const openProxyPicker = useCloudDockStore((s) => s.openProxyPicker)
+  const launchExternalBrowser = useCloudDockStore((s) => s.launchExternalBrowser)
   const accountMeta = useCloudDockStore((s) => s.accountMeta)
   const billing = useCloudDockStore((s) => s.billing)
   const proxies = useCloudDockStore((s) => s.proxies)
-  const lru = useCloudDockStore((s) => s.lru)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
 
   const sessions = useSessionsStore((s) => s.sessions)
   const workspaces = useSessionsStore((s) => s.workspaces)
@@ -31,7 +33,10 @@ export default function QuickAccountJumpModal(): React.JSX.Element {
 
   const wsNameMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces])
   const proxyById = useMemo(() => new Map(proxies.map((p) => [p.id, p])), [proxies])
-  const liveSet = useMemo(() => new Set(lru.liveSessionIds), [lru.liveSessionIds])
+  const liveSet = useMemo(
+    () => new Set(runningBrowsers.map((inst) => inst.sessionId)),
+    [runningBrowsers]
+  )
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -71,8 +76,14 @@ export default function QuickAccountJumpModal(): React.JSX.Element {
     setQuery('')
     setCursor(0)
     setActiveView('workbench')
-    setSidebarExpanded(false)
     await selectSession(sessionId)
+    const res = await launchExternalBrowser({ sessionId, mode: 'auto' })
+    if (!res.ok) {
+      message.warning(res.error || '打开真内核浏览器失败')
+      if (res.error && (res.error.includes('硬熔断') || res.error.includes('代理'))) {
+        openProxyPicker(sessionId)
+      }
+    }
   }
 
   return (

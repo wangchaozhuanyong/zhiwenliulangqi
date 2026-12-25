@@ -7,6 +7,7 @@
 // 通过 Electron 特权 wc.mainFrame.framesInSubtree 直接读取全部跨域子帧，零遗漏、零误抓。
 
 import type { WebContents } from 'electron'
+import type { CdpFrameRunner } from '../../cdp-adapter'
 import {
   GOOGLE_QUICK_URLS,
   MULTI_CURRENCY_REGEX_SOURCE,
@@ -127,16 +128,34 @@ function isPaymentsEmbedUrl(rawUrl: string): boolean {
   }
 }
 
-/** 遍历 WebContents 主帧及全部跨域 payments.google.com / pay.google.com 子帧，提取纯文本与链接 */
+/** 遍历 WebContents 主帧及全部跨域 payments.google.com / pay.google.com 子帧，提取纯文本与链接（同时兼容真内核 CDP OOPIF 与 Electron WebContents） */
 export async function collectBillingFrames(wc: WebContents): Promise<FrameTextSnapshot[]> {
   if (wc.isDestroyed()) return []
-  const frames = wc.mainFrame?.framesInSubtree ?? []
+  const cdpFramesFn = (
+    wc as unknown as { __listCdpFrames?: () => Promise<CdpFrameRunner[]> }
+  ).__listCdpFrames
+
+  const frameEntries: Array<{
+    url: string
+    isTop: boolean
+    isDestroyed: () => boolean
+    executeJavaScript: (code: string, userGesture?: boolean) => Promise<unknown>
+  }> = cdpFramesFn
+    ? await cdpFramesFn()
+    : (wc.mainFrame?.framesInSubtree ?? []).map((frame) => ({
+        url: frame.url || '',
+        isTop: frame === wc.mainFrame,
+        isDestroyed: () => frame.isDestroyed(),
+        executeJavaScript: (code: string, userGesture = true) =>
+          frame.executeJavaScript(code, userGesture)
+      }))
+
   const results: FrameTextSnapshot[] = []
 
-  for (const frame of frames) {
+  for (const frame of frameEntries) {
     if (frame.isDestroyed()) continue
     const url = frame.url || ''
-    const isTop = frame === wc.mainFrame
+    const isTop = frame.isTop
     const isPaymentsEmbed = !isTop && isPaymentsEmbedUrl(url)
 
     if (!isTop && !isPaymentsEmbed) continue

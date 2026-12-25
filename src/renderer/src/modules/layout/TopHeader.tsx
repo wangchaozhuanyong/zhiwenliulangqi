@@ -10,9 +10,10 @@ import { useCloudDockStore } from '../store'
 export default function TopHeader(): React.JSX.Element {
   const { message } = AntdApp.useApp()
   const activeId = useSessionsStore((s) => s.activeId)
+  const sessions = useSessionsStore((s) => s.sessions)
   const activeView = useCloudDockStore((s) => s.activeView)
   const settings = useCloudDockStore((s) => s.settings)
-  const lru = useCloudDockStore((s) => s.lru)
+  const runningBrowsers = useCloudDockStore((s) => s.runningBrowsers)
   const proxies = useCloudDockStore((s) => s.proxies)
   const vtApiRecords = useCloudDockStore((s) => s.vtApiRecords)
   const vtSaRecords = useCloudDockStore((s) => s.vtSaRecords)
@@ -20,12 +21,14 @@ export default function TopHeader(): React.JSX.Element {
   const vtSaState = useCloudDockStore((s) => s.vtSaState)
   const vtCredBarOpen = useCloudDockStore((s) => s.vtCredBarOpen)
   const toggleVtCredBarOpen = useCloudDockStore((s) => s.toggleVtCredBarOpen)
-  const sleepInactive = useCloudDockStore((s) => s.sleepInactive)
+  const arrangeExternalWindows = useCloudDockStore((s) => s.arrangeExternalWindows)
+  const closeAllExternalBrowsers = useCloudDockStore((s) => s.closeAllExternalBrowsers)
   const setActiveView = useCloudDockStore((s) => s.setActiveView)
   const setQuickJumpOpen = useCloudDockStore((s) => s.setQuickJumpOpen)
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme)
   const setMode = useAppearanceStore((s) => s.setMode)
   const [isOsFullscreen, setIsOsFullscreen] = useState(false)
+  const [busyWindowOp, setBusyWindowOp] = useState(false)
   const shortcutLabel = windowTrafficControls ? '⌘K' : 'Ctrl+K'
 
   useEffect(() => {
@@ -45,6 +48,23 @@ export default function TopHeader(): React.JSX.Element {
     }
   }, [])
 
+  const sessionNameMap = useMemo(
+    () => new Map(sessions.map((s) => [s.id, s.name])),
+    [sessions]
+  )
+
+  const runningTooltip = useMemo(() => {
+    if (runningBrowsers.length === 0) {
+      return '当前无运行中的真内核浏览器窗口；在工作台点任意账号的「▶ 打开」即可启动'
+    }
+    const lines = runningBrowsers.map((inst) => {
+      const name = sessionNameMap.get(inst.sessionId) ?? inst.sessionId
+      const kernel = inst.kernelMode === 'genuine_chrome' ? '正版Chrome' : 'C++指纹内核'
+      return `• ${name}（${kernel} · PID ${inst.pid}）`
+    })
+    return `当前运行中的独立真内核环境（${runningBrowsers.length} 个）：\n${lines.join('\n')}`
+  }, [runningBrowsers, sessionNameMap])
+
   // 与代理池页严格同源的口径 A：仅统计「实测在线」代理的剩余空位，分母固定为全池总容量
   const proxyStats = useMemo(() => computeProxyPoolStats(proxies), [proxies])
   const slotDotClass =
@@ -57,12 +77,37 @@ export default function TopHeader(): React.JSX.Element {
           : 'cd-dot-gray'
   const slotTooltip = `代理池共 ${proxyStats.totalProxies} 条（实测在线 ${proxyStats.onlineCount} / 待测活 ${proxyStats.uncheckedCount} / 离线 ${proxyStats.offlineCount}${proxyStats.disabledCount > 0 ? ` / 禁用 ${proxyStats.disabledCount}` : ''}）\n实测在线空位：${proxyStats.onlineFreeSlots} 位 | 待测活潜力空位：${proxyStats.uncheckedFreeSlots} 位 | 已绑窗口：${proxyStats.usedSlots} / 全池总容量 ${proxyStats.allTotalSlots} 位`
 
-  const handleSleepInactive = async (): Promise<void> => {
-    const count = await sleepInactive()
-    if (count > 0) {
-      message.success(`已休眠 ${count} 个非当前活跃窗口释放内存，Cookie 已完整保留`)
-    } else {
-      message.info('当前仅保留正在查看及已 Pin 常驻的窗口')
+  const handleArrange = async (mode: 'tile' | 'cascade'): Promise<void> => {
+    if (busyWindowOp) return
+    setBusyWindowOp(true)
+    try {
+      const res = await arrangeExternalWindows(mode)
+      if (!res.ok) {
+        message.warning(res.error || '排列窗口失败')
+      } else {
+        message.success(
+          `已将 ${res.arrangedCount} 个运行中的真内核窗口${mode === 'tile' ? '智能平铺' : '层叠排列'}`
+        )
+      }
+    } finally {
+      setBusyWindowOp(false)
+    }
+  }
+
+  const handleCloseAll = async (): Promise<void> => {
+    if (busyWindowOp) return
+    setBusyWindowOp(true)
+    try {
+      const res = await closeAllExternalBrowsers()
+      if (!res.ok) {
+        message.warning(res.error || '关闭浏览器窗口失败')
+      } else if (res.closedCount > 0) {
+        message.success(`已安全关闭全部 ${res.closedCount} 个运行中的真内核浏览器（登录态已落盘保留）`)
+      } else {
+        message.info('当前没有运行中的浏览器窗口')
+      }
+    } finally {
+      setBusyWindowOp(false)
     }
   }
 
@@ -93,7 +138,7 @@ export default function TopHeader(): React.JSX.Element {
         <span className="cd-brand-name" title="可在设置页自由修改软件名称">
           {settings.appName}
         </span>
-        <span className="cd-brand-pill">v1.0 · 全模块就绪</span>
+        <span className="cd-brand-pill">v2.0 · 真内核指纹引擎</span>
       </div>
 
       <div className="cd-header-right">
@@ -113,8 +158,8 @@ export default function TopHeader(): React.JSX.Element {
             onClick={toggleVtCredBarOpen}
             title={
               vtCredBarOpen
-                ? '点击收起顶部已交付凭证栏，释放右侧浏览器空间'
-                : '点击展开查看当前账号已交付的 JSON / Vertex API Key（定位文件、单次测通）'
+                ? '点击收起顶部已交付凭证栏'
+                : '点击展开查看当前选中账号已交付的 JSON / Vertex API Key（定位文件、单次测通）'
             }
           >
             <span>📦 {credPillLabel}</span>
@@ -126,7 +171,7 @@ export default function TopHeader(): React.JSX.Element {
           type="button"
           className="cd-pill-btn"
           onClick={() => setQuickJumpOpen(true)}
-          title={`极速搜号直达浏览器（快捷键 ${shortcutLabel}，支持按邮箱、银行卡尾号、备注、分组或代理 IP 秒查）`}
+          title={`极速搜号直达并打开真内核浏览器（快捷键 ${shortcutLabel}，支持按邮箱、银行卡尾号、备注、分组或代理 IP 秒查）`}
         >
           <span>🔍 速搜</span>
           <kbd className="cd-kbd">{shortcutLabel}</kbd>
@@ -135,14 +180,47 @@ export default function TopHeader(): React.JSX.Element {
         <button
           type="button"
           className="cd-pill-btn cd-num"
-          onClick={() => void handleSleepInactive()}
-          title="点击一键释放所有非当前/非 Pin 窗口内存（磁盘 Cookie 完整保留）"
+          onClick={() => setActiveView('workbench')}
+          title={runningTooltip}
         >
-          <span className="cd-dot cd-dot-green" />
-          <span>
-            LRU 活跃 {lru.liveSessionIds.length}/{lru.maxActive} · ~{lru.estimatedMemoryMb} MB
-          </span>
+          <span
+            className={`cd-dot ${runningBrowsers.length > 0 ? 'cd-dot-green' : 'cd-dot-gray'}`}
+          />
+          <span>运行中 {runningBrowsers.length} 个环境</span>
         </button>
+
+        {runningBrowsers.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="cd-pill-btn"
+              disabled={busyWindowOp}
+              onClick={() => void handleArrange('tile')}
+              title="将所有运行中的真内核浏览器智能网格平铺在屏幕上"
+            >
+              <span>⊞ 平铺</span>
+            </button>
+            <button
+              type="button"
+              className="cd-pill-btn"
+              disabled={busyWindowOp}
+              onClick={() => void handleArrange('cascade')}
+              title="将所有运行中的真内核浏览器层叠排列"
+            >
+              <span>❐ 层叠</span>
+            </button>
+            <button
+              type="button"
+              className="cd-pill-btn"
+              disabled={busyWindowOp}
+              style={{ color: 'var(--cd-red)', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+              onClick={() => void handleCloseAll()}
+              title="一键安全关闭所有运行中的真内核浏览器（所有登录态均已持久保存在独立配置目录中）"
+            >
+              <span>⏹ 全关</span>
+            </button>
+          </>
+        )}
 
         <button
           type="button"
@@ -160,9 +238,9 @@ export default function TopHeader(): React.JSX.Element {
           type="button"
           className="cd-pill-btn"
           onClick={() => setActiveView('settings')}
-          title="自定义软件名称、LRU 上限与防关联设置"
+          title="默认浏览器内核、正版 Chrome DNS 策略、加密备份与系统设置"
         >
-          <span>改名 / 设置</span>
+          <span>设置</span>
         </button>
 
         <button

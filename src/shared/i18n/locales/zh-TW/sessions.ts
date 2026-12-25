@@ -24,10 +24,13 @@ export const sessions: Dictionary['sessions'] = {
     editFailed: '儲存失敗，請重試',
     menuAria: '會話操作',
     menu: {
+      openExternal: '▶ 開啟 / 聚焦真核心瀏覽器',
       rename: '重新命名',
-      editNote: '編輯備註 / 銀行卡',
-      clone: '克隆會話',
-      move: '移動到工作區…',
+      editNote: '編輯資料（名稱 / 備註 / 信箱 / 卡 / 核心）',
+      clone: '複製環境',
+      move: '移動到分組…',
+      importCookies: '匯入 Cookie（JSON / Netscape）',
+      migrateLegacyCookies: '從舊內建瀏覽器遷入登入 Cookie',
       rotateIp: '一鍵換新 IP（刷新出口）',
       directConnect: '改為本機直連（不走代理）',
       setManualProxyOnly: '鎖定為僅手動指定 IP（不參與自動分配）',
@@ -35,7 +38,7 @@ export const sessions: Dictionary['sessions'] = {
       runVtApi: '執行 VT API',
       runVtSaJson: '產生 Vertex 服務帳號 JSON（單專案）',
       runVtSaAuto3: '一鍵全自動產生 3 份 Vertex JSON',
-      delete: '刪除會話'
+      delete: '刪除環境'
     },
     deleteConfirm: {
       title: '刪除會話',
