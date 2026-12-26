@@ -1176,11 +1176,9 @@ export async function fillIntoCdpBrowser(
 
       const host: FillHostAdapter = {
         isDestroyed: () => page.isClosed(),
+        // 填入过程中仅走 CDP 切焦点，避免每次 focus 反复派生 macOS osascript 抢焦点
         focus: async () => {
           await page.bringToFront().catch(() => undefined)
-          if (focusBrowserWindow) {
-            await Promise.resolve(focusBrowserWindow()).catch(() => undefined)
-          }
         },
         insertText: (val) => page.insertText(val)
       }
