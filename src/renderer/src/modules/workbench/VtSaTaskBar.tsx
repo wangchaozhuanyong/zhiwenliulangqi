@@ -2,7 +2,7 @@
 // 停靠在 GoogleQuickBar / VtApiTaskBar 下方、WebContentsView 上方，绝不遮挡右侧 Google Cloud 操作画面。
 // 严守红线：仅展示非敏感元数据（type: service_account、项目 ID、服务账号邮箱、真实文件名与路径、单次调用状态），绝不触碰私钥明文。
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { App as AntdApp, Input, Modal } from 'antd'
 import {
   VT_SA_DEFAULT_CALL_REGION,
@@ -111,6 +111,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const openVtSaOutputDir = useCloudDockStore((s) => s.openVtSaOutputDir)
   const openVtSaKeysConsole = useCloudDockStore((s) => s.openVtSaKeysConsole)
   const testVtSaCall = useCloudDockStore((s) => s.testVtSaCall)
+  const cancelVtSaTestCall = useCloudDockStore((s) => s.cancelVtSaTestCall)
   const copyVtSaForNewApi = useCloudDockStore((s) => s.copyVtSaForNewApi)
   const removeVtSaRecord = useCloudDockStore((s) => s.removeVtSaRecord)
   const clearVtSaRecords = useCloudDockStore((s) => s.clearVtSaRecords)
@@ -124,6 +125,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   const [regionInput, setRegionInput] = useState(VT_SA_DEFAULT_CALL_REGION)
   const [modelInput, setModelInput] = useState(() => VT_SA_DEFAULT_TEST_MODELS.join(','))
   const [runningTest, setRunningTest] = useState(false)
+  const testRunGenRef = useRef(0)
   const [pruning, setPruning] = useState(false)
   const [confirmClearSessionId, setConfirmClearSessionId] = useState<string | null>(null)
 
@@ -156,7 +158,11 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
   }
 
   const closeCallTestModal = (): void => {
-    if (runningTest) return
+    if (runningTest) {
+      testRunGenRef.current += 1
+      setRunningTest(false)
+      void cancelVtSaTestCall()
+    }
     setTestTarget(null)
     setOverlayModalOpen(false, 'vt-sa')
   }
@@ -165,6 +171,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
     if (!testTarget) return
     const targetRegion = (overrideRegion ?? regionInput).trim() || VT_SA_DEFAULT_CALL_REGION
     const targetModels = overrideModels ?? parseModelsInput(modelInput)
+    const runGen = ++testRunGenRef.current
     setRunningTest(true)
     try {
       const res = await testVtSaCall({
@@ -173,6 +180,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
         region: targetRegion,
         models: targetModels
       })
+      if (testRunGenRef.current !== runGen) return
       if (!res.ok) {
         message.warning(res.error || '发起调用验证失败')
       } else if (res.record?.callTest?.passed) {
@@ -183,7 +191,9 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
         setTestTarget(res.record)
       }
     } finally {
-      setRunningTest(false)
+      if (testRunGenRef.current === runGen) {
+        setRunningTest(false)
+      }
     }
   }
 
@@ -513,7 +523,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
           running={runningTest}
           onRegionChange={setRegionInput}
           onModelChange={setModelInput}
-          onRun={() => void executeCallTest()}
+          onRun={(models, region) => void executeCallTest(models, region)}
           onCancel={closeCallTestModal}
         />
       </>
@@ -896,10 +906,10 @@ function CallTestModal(props: {
       title={rec ? `Vertex 5 模型测通（New-API 同款协议）· ${rec.projectId}` : 'Vertex 模型测通'}
       okText={
         props.running
-          ? '正在逐一调用 Vertex…'
+          ? `正在并发实测 ${parsedModels.length} 个模型（最长 18s 超时）…`
           : `🚀 测通所选 ${parsedModels.length} 个模型`
       }
-      cancelText="关闭"
+      cancelText={props.running ? '中止并关闭' : '关闭'}
       confirmLoading={props.running}
       onOk={() => props.onRun()}
       onCancel={props.onCancel}
@@ -1055,45 +1065,66 @@ function CallTestModal(props: {
                       key={item.model}
                       style={{
                         display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '4px 8px',
+                        flexDirection: 'column',
+                        gap: 3,
+                        padding: '5px 8px',
                         borderRadius: 6,
                         background: 'rgba(0,0,0,0.16)',
                         fontSize: 11.5
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <span
-                          className="cd-mini-tag cd-mono"
-                          style={
-                            item.passed
-                              ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
-                              : item.category === 'rate_limit'
-                                ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
-                                : { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
-                          }
-                        >
-                          {item.passed ? '✅ 200' : `HTTP ${item.httpStatus || 'ERR'}`}
-                        </span>
-                        <span className="cd-mono" style={{ fontWeight: 600 }}>
-                          {item.model}
-                        </span>
-                        <span className="cd-mono" style={{ fontSize: 10.5, opacity: 0.72 }}>
-                          {item.latencyMs}ms
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="cd-btn"
-                        style={{ height: 20, fontSize: 10.5, padding: '0 6px', flexShrink: 0 }}
-                        disabled={props.running}
-                        title={item.summary}
-                        onClick={() => props.onRun([item.model])}
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8
+                        }}
                       >
-                        单测
-                      </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span
+                            className="cd-mini-tag cd-mono"
+                            style={
+                              item.passed
+                                ? { background: 'var(--cd-green-soft)', color: 'var(--cd-green)' }
+                                : item.category === 'rate_limit'
+                                  ? { background: 'var(--cd-amber-soft)', color: 'var(--cd-amber)' }
+                                  : { background: 'var(--cd-red-soft)', color: 'var(--cd-red)' }
+                            }
+                          >
+                            {item.passed ? '✅ 200' : `HTTP ${item.httpStatus || 'ERR'}`}
+                          </span>
+                          <span className="cd-mono" style={{ fontWeight: 600 }}>
+                            {item.model}
+                          </span>
+                          <span className="cd-mono" style={{ fontSize: 10.5, opacity: 0.72 }}>
+                            {item.latencyMs}ms
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="cd-btn"
+                          style={{ height: 20, fontSize: 10.5, padding: '0 6px', flexShrink: 0 }}
+                          disabled={props.running}
+                          title={item.summary}
+                          onClick={() => props.onRun([item.model])}
+                        >
+                          单测
+                        </button>
+                      </div>
+                      {!item.passed && item.summary && (
+                        <div
+                          className="cd-mono"
+                          style={{
+                            fontSize: 10.5,
+                            opacity: 0.85,
+                            wordBreak: 'break-word',
+                            lineHeight: 1.4
+                          }}
+                        >
+                          {item.summary}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

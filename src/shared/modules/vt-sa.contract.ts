@@ -270,6 +270,7 @@ export const VT_SA_CHANNELS = {
   openOutputDir: 'clouddock:vt-sa:open-output-dir',
   openKeysConsole: 'clouddock:vt-sa:open-keys-console',
   testCall: 'clouddock:vt-sa:test-call',
+  cancelTestCall: 'clouddock:vt-sa:cancel-test-call',
   copyForNewApi: 'clouddock:vt-sa:copy-for-new-api',
   removeRecord: 'clouddock:vt-sa:remove-record',
   clearRecords: 'clouddock:vt-sa:clear-records',

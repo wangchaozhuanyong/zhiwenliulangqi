@@ -63,6 +63,7 @@ export interface ServiceAccountsListSnapshot {
 
 export interface SaOrgPolicyCheckSnapshot {
   href: string
+  loggedInEmail: string | null
   needLogin: boolean
   needMfa: boolean
   accessDenied: boolean
@@ -601,9 +602,11 @@ export async function inspectSaKeyOrgPolicyPage(
   wc: WebContents,
   constraintId: string
 ): Promise<SaOrgPolicyCheckSnapshot> {
+  void constraintId
   if (wc.isDestroyed()) {
     return {
       href: '',
+      loggedInEmail: null,
       needLogin: false,
       needMfa: false,
       accessDenied: false,
@@ -614,12 +617,48 @@ export async function inspectSaKeyOrgPolicyPage(
     }
   }
 
-  const cidLit = JSON.stringify(constraintId)
   const raw = (await wc.executeJavaScript(`(() => {
     const href = location.href || '';
     const lowerHref = href.toLowerCase();
     const bodyText = (document.body?.innerText || '').slice(0, 14000);
     const lowerBody = bodyText.toLowerCase();
+
+    const emailRe = /[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\\.[a-z]{2,24}/i;
+    const isUserEmail = (s) => {
+      if (!s) return false;
+      const c = s.trim().toLowerCase();
+      return emailRe.test(c) && !c.endsWith('.gserviceaccount.com');
+    };
+    let loggedInEmail = null;
+    try {
+      const rawChooser = window.pantheon_account_chooser_data;
+      if (typeof rawChooser === 'string' && rawChooser.trim().startsWith('[')) {
+        const parsed = JSON.parse(rawChooser);
+        const acct = Array.isArray(parsed) ? parsed[1] : null;
+        if (Array.isArray(acct)) {
+          for (const candidate of [acct[4], acct[10], ...acct]) {
+            if (typeof candidate === 'string' && isUserEmail(candidate)) {
+              loggedInEmail = candidate.trim().toLowerCase();
+              break;
+            }
+          }
+        }
+      }
+    } catch {}
+    if (!loggedInEmail) {
+      const topEls = [...document.querySelectorAll('header a, header button, [role="banner"] a, [role="banner"] button, a[aria-label*="Google"], button[aria-label*="Google"], [aria-label*="@"], [title*="@"], img[alt*="@"]')];
+      for (const el of topEls) {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0 };
+        if (r.top > 110) continue;
+        const blob = [el.getAttribute('aria-label') || '', el.getAttribute('title') || '', el.getAttribute('alt') || '', el.textContent || ''].join(' ');
+        const hits = blob.match(/[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\\.[a-z]{2,24}/gi) || [];
+        const hit = hits.find((h) => isUserEmail(h));
+        if (hit) {
+          loggedInEmail = hit.trim().toLowerCase();
+          break;
+        }
+      }
+    }
 
     const visible = (el) => {
       if (!el) return false;
@@ -646,7 +685,7 @@ export async function inspectSaKeyOrgPolicyPage(
         lowerBody
       );
     if (noOrg) {
-      return { href, needLogin, needMfa, accessDenied: false, loading, canEdit: false, state: 'allowed', reasonText: '无组织层级限制' };
+      return { href, loggedInEmail, needLogin, needMfa, accessDenied: false, loading, canEdit: false, state: 'allowed', reasonText: '无组织层级限制' };
     }
 
     const accessDenied =
@@ -687,27 +726,26 @@ export async function inspectSaKeyOrgPolicyPage(
           /\\benforced\\b|已强制|強制執行/i.test(bodyText)));
 
     if (explicitlyEnforced) {
-      const reasonLine =
-        bodyText
-          .split(/\\n+/)
-          .map((s) => s.trim())
-          .find((s) => s.length > 6 && /enforced|强制|阻止|禁止|policy|策略|${cidLit.slice(1, -1)}/i.test(s)) ||
-        '有效策略处于强制执行（Enforced）状态';
+      const reasonText = canEdit
+        ? '有效策略处于 Enforced（强制执行）状态（可自动修改放行）'
+        : '有效策略处于 Enforced（强制执行）状态，且当前账号缺少 Manage policy 权限（需组织政策管理员 roles/orgpolicy.policyAdmin）';
       return {
         href,
+        loggedInEmail,
         needLogin,
         needMfa,
         accessDenied,
         loading,
         canEdit,
         state: 'blocked',
-        reasonText: reasonLine.slice(0, 200)
+        reasonText
       };
     }
 
     if (explicitlyNotEnforced) {
       return {
         href,
+        loggedInEmail,
         needLogin,
         needMfa,
         accessDenied,
@@ -720,6 +758,7 @@ export async function inspectSaKeyOrgPolicyPage(
 
     return {
       href,
+      loggedInEmail,
       needLogin,
       needMfa,
       accessDenied,

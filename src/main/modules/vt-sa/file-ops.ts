@@ -77,6 +77,8 @@ export const VT_SA_OFFICIAL_URLS = {
   resourceManager: (): string => 'https://console.cloud.google.com/cloud-resource-manager?hl=en',
   projectSettings: (projectId: string): string =>
     `https://console.cloud.google.com/iam-admin/settings?project=${encodeURIComponent(projectId)}&hl=en`,
+  agentPlatformApiKeys: (projectId: string): string =>
+    `https://console.cloud.google.com/agent-platform/api-keys?hl=en&project=${encodeURIComponent(projectId)}`,
   vertexApiLibrary: (projectId: string): string =>
     `https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=${encodeURIComponent(projectId)}&hl=en`,
   billingProjects: (): string => 'https://console.cloud.google.com/billing/projects?hl=en',
@@ -589,6 +591,10 @@ export async function runMultiModelVertexCallTest(opts: {
   models?: readonly string[]
   fetcher: (input: string, init?: RequestInit) => Promise<Response>
   onProgress?: (index: number, total: number, model: string) => void
+  signal?: AbortSignal
+  tokenTimeoutMs?: number
+  modelTimeoutMs?: number
+  jwtRetryDelaysMs?: readonly number[]
 }): Promise<VtSaCallTestRecord> {
   const region = (opts.region?.trim() || VT_SA_DEFAULT_CALL_REGION).toLowerCase()
   const rawModels =
@@ -729,11 +735,108 @@ export async function runMultiModelVertexCallTest(opts: {
     return `${unsigned}.${signature}`
   }
 
-  // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路，供本次全部模型复用）
-  // 刚创建下载的全新 SA 密钥，Google OAuth 公钥缓存可能有 5~25 秒同步延迟（返回 HTTP 400 Invalid JWT Signature）；自动退避重试最多 3 次
-  const JWT_RETRY_DELAYS_MS = [6000, 9000, 12000]
+  // 2. 用 JWT 换取短时 OAuth2 Access Token（走当前账号隔离分区代理链路，带硬超时与中止保护，供本次全部模型复用）
+  const tokenTimeoutMs = Math.max(3000, opts.tokenTimeoutMs ?? 12_000)
+  const modelTimeoutMs = Math.max(4000, opts.modelTimeoutMs ?? 18_000)
+  const outerSignal = opts.signal
+
+  const abortableDelay = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (outerSignal?.aborted) {
+        resolve()
+        return
+      }
+      const timer = setTimeout(() => {
+        outerSignal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      outerSignal?.addEventListener('abort', onAbort, { once: true })
+    })
+
+  const fetchTextWithTimeout = async (
+    url: string,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<
+    | { ok: true; status: number; httpOk: boolean; text: string }
+    | { ok: false; abortedByUser: boolean; timedOut: boolean; error: string }
+  > => {
+    if (outerSignal?.aborted) {
+      return { ok: false, abortedByUser: true, timedOut: false, error: '已取消测通' }
+    }
+    const ctrl = new AbortController()
+    let timedOut = false
+    const onOuterAbort = (): void => {
+      ctrl.abort()
+    }
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctrl.abort()
+    }, timeoutMs)
+
+    try {
+      const res = await opts.fetcher(url, { ...init, signal: ctrl.signal })
+      const text = await Promise.race([
+        res.text(),
+        new Promise<string>((_, reject) => {
+          if (ctrl.signal.aborted) {
+            reject(new Error(timedOut ? 'REQUEST_TIMEOUT' : 'REQUEST_ABORTED'))
+            return
+          }
+          ctrl.signal.addEventListener(
+            'abort',
+            () => reject(new Error(timedOut ? 'REQUEST_TIMEOUT' : 'REQUEST_ABORTED')),
+            { once: true }
+          )
+        })
+      ])
+      return { ok: true, status: res.status, httpOk: res.ok, text }
+    } catch (err) {
+      if (outerSignal?.aborted) {
+        return { ok: false, abortedByUser: true, timedOut: false, error: '已取消测通' }
+      }
+      if (timedOut) {
+        return {
+          ok: false,
+          abortedByUser: false,
+          timedOut: true,
+          error: `请求超时（>${Math.round(timeoutMs / 1000)}s，请检查代理线路或切换区域）`
+        }
+      }
+      return {
+        ok: false,
+        abortedByUser: false,
+        timedOut: false,
+        error: redactSaText(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      clearTimeout(timer)
+      outerSignal?.removeEventListener('abort', onOuterAbort)
+    }
+  }
+
+  // 刚创建下载的全新 SA 密钥，Google OAuth 公钥缓存可能有 5~20 秒同步延迟（返回 HTTP 400 Invalid JWT Signature）；自动退避重试最多 2 次
+  const JWT_RETRY_DELAYS_MS = opts.jwtRetryDelaysMs ?? [5000, 8000]
   let accessToken = ''
   for (let jwtAttempt = 0; jwtAttempt <= JWT_RETRY_DELAYS_MS.length; jwtAttempt += 1) {
+    if (outerSignal?.aborted) {
+      return {
+        model: primaryModelLabel,
+        region,
+        httpStatus: 0,
+        latencyMs: Date.now() - startedAt,
+        returnedText: false,
+        passed: false,
+        category: 'other',
+        summary: '已手动中止测通',
+        testedAt: Date.now()
+      }
+    }
     let assertion: string
     try {
       assertion = signFreshAssertion()
@@ -751,55 +854,19 @@ export async function runMultiModelVertexCallTest(opts: {
       }
     }
 
-    try {
-      const tokenRes = await opts.fetcher(tokenUri, {
+    const tokenRes = await fetchTextWithTimeout(
+      tokenUri,
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
           grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
           assertion
         }).toString()
-      })
-      const tokenText = await tokenRes.text()
-      if (!tokenRes.ok) {
-        const isFreshKeyJwtPropagation =
-          tokenRes.status === 400 &&
-          /invalid_grant|invalid\s+jwt\s+signature|invalid\s+jwt/i.test(tokenText) &&
-          jwtAttempt < JWT_RETRY_DELAYS_MS.length
-        if (isFreshKeyJwtPropagation) {
-          await new Promise((r) => setTimeout(r, JWT_RETRY_DELAYS_MS[jwtAttempt]))
-          continue
-        }
-        const cat = classifyVertexError(tokenRes.status, tokenText)
-        return {
-          model: primaryModelLabel,
-          region,
-          httpStatus: tokenRes.status,
-          latencyMs: Date.now() - startedAt,
-          returnedText: false,
-          passed: false,
-          category: cat,
-          summary: `换取 OAuth Token 失败（HTTP ${tokenRes.status}）：${redactSaText(tokenText).slice(0, 180)}`,
-          testedAt: Date.now()
-        }
-      }
-      const tokenJson = JSON.parse(tokenText) as { access_token?: string }
-      accessToken = tokenJson.access_token || ''
-      if (!accessToken) {
-        return {
-          model: primaryModelLabel,
-          region,
-          httpStatus: tokenRes.status,
-          latencyMs: Date.now() - startedAt,
-          returnedText: false,
-          passed: false,
-          category: 'permission',
-          summary: 'OAuth 响应缺少 access_token',
-          testedAt: Date.now()
-        }
-      }
-      break
-    } catch (err) {
+      },
+      tokenTimeoutMs
+    )
+    if (!tokenRes.ok) {
       return {
         model: primaryModelLabel,
         region,
@@ -807,43 +874,102 @@ export async function runMultiModelVertexCallTest(opts: {
         latencyMs: Date.now() - startedAt,
         returnedText: false,
         passed: false,
-        category: 'network',
-        summary: `连接 Google OAuth 失败：${redactSaText(err instanceof Error ? err.message : String(err))}`,
+        category: tokenRes.abortedByUser ? 'other' : 'network',
+        summary: tokenRes.abortedByUser ? '已手动中止测通' : `连接 Google OAuth 失败：${tokenRes.error}`,
         testedAt: Date.now()
       }
     }
+    const tokenText = tokenRes.text
+    if (!tokenRes.httpOk) {
+      const isFreshKeyJwtPropagation =
+        tokenRes.status === 400 &&
+        /invalid_grant|invalid\s+jwt\s+signature|invalid\s+jwt/i.test(tokenText) &&
+        jwtAttempt < JWT_RETRY_DELAYS_MS.length
+      if (isFreshKeyJwtPropagation) {
+        await abortableDelay(JWT_RETRY_DELAYS_MS[jwtAttempt])
+        continue
+      }
+      const cat = classifyVertexError(tokenRes.status, tokenText)
+      return {
+        model: primaryModelLabel,
+        region,
+        httpStatus: tokenRes.status,
+        latencyMs: Date.now() - startedAt,
+        returnedText: false,
+        passed: false,
+        category: cat,
+        summary: `换取 OAuth Token 失败（HTTP ${tokenRes.status}）：${redactSaText(tokenText).slice(0, 180)}`,
+        testedAt: Date.now()
+      }
+    }
+    try {
+      const tokenJson = JSON.parse(tokenText) as { access_token?: string }
+      accessToken = tokenJson.access_token || ''
+    } catch {
+      accessToken = ''
+    }
+    if (!accessToken) {
+      return {
+        model: primaryModelLabel,
+        region,
+        httpStatus: tokenRes.status,
+        latencyMs: Date.now() - startedAt,
+        returnedText: false,
+        passed: false,
+        category: 'permission',
+        summary: 'OAuth 响应缺少 access_token',
+        testedAt: Date.now()
+      }
+    }
+    break
   }
 
-  // 3. 按开源 New-API 同款端点与请求头（含 x-goog-user-project）顺序实测每个模型
+  // 3. 按开源 New-API 同款端点与请求头（含 x-goog-user-project）并发实测全部所选模型（每模型独立硬超时，杜绝串行卡死）
   const host = buildVertexAiHost(region)
-  const modelResults: VtSaModelTestItem[] = []
+  let completedCount = 0
 
-  for (let i = 0; i < models.length; i += 1) {
-    const model = models[i]
-    opts.onProgress?.(i, models.length, model)
-    if (i > 0) {
-      await new Promise((r) => setTimeout(r, 250))
-    }
-    const modelStart = Date.now()
-    const endpoint = `https://${host}/v1/projects/${encodeURIComponent(creds.project_id)}/locations/${encodeURIComponent(region)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`
+  const modelResults: VtSaModelTestItem[] = await Promise.all(
+    models.map(async (model) => {
+      const modelStart = Date.now()
+      const endpoint = `https://${host}/v1/projects/${encodeURIComponent(creds.project_id!)}/locations/${encodeURIComponent(region)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`
 
-    try {
-      const apiRes = await opts.fetcher(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          'x-goog-user-project': creds.project_id
+      const apiRes = await fetchTextWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            'x-goog-user-project': creds.project_id!
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK only.' }] }],
+            generationConfig: { maxOutputTokens: 256, temperature: 0 }
+          })
         },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: 'Reply with OK only.' }] }],
-          generationConfig: { maxOutputTokens: 256, temperature: 0 }
-        })
-      })
+        modelTimeoutMs
+      )
+
       const latencyMs = Date.now() - modelStart
-      const bodyText = await apiRes.text()
+      completedCount += 1
+      opts.onProgress?.(Math.min(completedCount - 1, models.length - 1), models.length, model)
 
       if (!apiRes.ok) {
+        return {
+          model,
+          httpStatus: 0,
+          latencyMs,
+          returnedText: false,
+          passed: false,
+          category: apiRes.abortedByUser ? ('other' as const) : ('network' as const),
+          summary: apiRes.abortedByUser
+            ? '已手动中止测通'
+            : `调用 Vertex 失败：${apiRes.error.slice(0, 150)}`
+        }
+      }
+
+      const bodyText = apiRes.text
+      if (!apiRes.httpOk) {
         let errDetail = bodyText
         try {
           const parsedErr = JSON.parse(bodyText) as { error?: { message?: string; status?: string } }
@@ -860,16 +986,15 @@ export async function runMultiModelVertexCallTest(opts: {
             : /terms of use and policies|acceptable use|policy/i.test(errDetail)
               ? '（Google 政策/风控拦截）'
               : ''
-        modelResults.push({
+        return {
           model,
           httpStatus: apiRes.status,
           latencyMs,
           returnedText: false,
           passed: false,
           category: cat,
-          summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 150)}${hint}`
-        })
-        continue
+          summary: `HTTP ${apiRes.status} · ${redactSaText(errDetail).slice(0, 180)}${hint}`
+        }
       }
 
       let returnedText = false
@@ -889,29 +1014,19 @@ export async function runMultiModelVertexCallTest(opts: {
       }
 
       const itemPassed = apiRes.status >= 200 && apiRes.status < 300 && returnedText
-      modelResults.push({
+      return {
         model,
         httpStatus: apiRes.status,
         latencyMs,
         returnedText,
         passed: itemPassed,
-        category: itemPassed ? 'ok' : 'other',
+        category: itemPassed ? ('ok' as const) : ('other' as const),
         summary: itemPassed
           ? `HTTP ${apiRes.status} · ${latencyMs}ms · 已返回文本`
           : `HTTP ${apiRes.status} · ${latencyMs}ms · 响应成功但未提取到文本片段`
-      })
-    } catch (err) {
-      modelResults.push({
-        model,
-        httpStatus: 0,
-        latencyMs: Date.now() - modelStart,
-        returnedText: false,
-        passed: false,
-        category: 'network',
-        summary: `调用 Vertex 失败：${redactSaText(err instanceof Error ? err.message : String(err)).slice(0, 150)}`
-      })
-    }
-  }
+      }
+    })
+  )
 
   const totalLatencyMs = Date.now() - startedAt
   const passedItems = modelResults.filter((m) => m.passed)

@@ -235,6 +235,7 @@ interface CloudDockState {
   openVtSaOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
   openVtSaKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
   testVtSaCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+  cancelVtSaTestCall: () => Promise<VtSaActionResult>
   copyVtSaForNewApi: (payload: VtSaCopyNewApiPayload) => Promise<VtSaCopyNewApiResult>
   removeVtSaRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
   clearVtSaRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
@@ -926,6 +927,10 @@ export const useCloudDockStore = create<CloudDockState>((set, get) => ({
     const res = await window.api.cloudDock.vtSa.testCall(payload)
     if (res.state !== undefined) set({ vtSaState: res.state })
     return res
+  },
+
+  cancelVtSaTestCall: async () => {
+    return window.api.cloudDock.vtSa.cancelTestCall()
   },
 
   copyVtSaForNewApi: async (payload) => {

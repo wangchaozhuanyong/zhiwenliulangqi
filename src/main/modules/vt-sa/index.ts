@@ -54,8 +54,10 @@ import type { ProxyBridgeService } from '../proxy-bridge'
 import type { AntiLeakModule } from '../anti-leak'
 import {
   clickEnableVertexApiOnce,
+  ensureGeminiPlatformAllApisEnabledOnce,
   grantOrgPolicyAdminOnce,
   grantProjectIamRoleOnce,
+  inspectGeminiApiKeysPage,
   inspectOrganizationIdOnConsole,
   inspectProjectIamPage,
   inspectProjectsOnConsole,
@@ -186,6 +188,7 @@ export function createVtSaModule(deps: {
   let autoBatchTestCallsEnabled = true
   let runningLoop = false
   let pendingCancelAfterWrite = false
+  let activeManualTestAbort: AbortController | null = null
 
   function getAutoExportBaseDir(): string {
     return process.platform === 'darwin' ? app.getPath('home') : app.getPath('desktop')
@@ -1132,7 +1135,7 @@ export function createVtSaModule(deps: {
     return { ok: true, projectId: discoveredNewId }
   }
 
-  /** Step 2a：检查项目可访问性、结算与 Vertex AI API（aiplatform.googleapis.com） */
+  /** Step 2a：直达 Agent Platform / Gemini 平台一键全启所需 API（仅在提示结算受限时按需补绑结算；无该卡片时再回退单启 aiplatform.googleapis.com） */
   async function runStepCheckVertexApi(signal: AbortSignal): Promise<'ok' | 'skip_project' | 'stopped'> {
     if (!currentTask || !currentTask.projectId) return 'stopped'
     const projectId = currentTask.projectId
@@ -1142,76 +1145,210 @@ export function createVtSaModule(deps: {
       currentStep: 'precheck_sa',
       pauseReason: null,
       statusMessage: isAuto
-        ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在检查项目 ${projectId} 结算与 Vertex AI API…`
-        : t('vtSa.status.checking_readiness')
+        ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在进入 Gemini 平台一键启用项目 ${projectId} 全部 API…`
+        : '正在进入 Gemini 平台一键启用项目全部 API…'
     })
 
     let triedAutoLinkBilling = false
-    let apiSnap = null as Awaited<ReturnType<typeof inspectVertexApiLibrary>> | null
 
-    // 单项目与全自动模式均先核验结算账号绑定（避免在未关联结算的项目上生成出在中转 403/429 的废 JSON）
-    if (!confirmedBillingProjects.has(projectId)) {
+    const tryAutoLinkProjectBilling = async (): Promise<boolean> => {
+      if (triedAutoLinkBilling || signal.aborted) return false
       triedAutoLinkBilling = true
       updateTask({
         status: 'linking_billing',
         statusMessage: isAuto
-          ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在核验并关联项目 ${projectId} 的结算账号…`
-          : `正在核验并关联项目 ${projectId} 的结算账号…`
+          ? `[${currentTask!.currentIndex}/${currentTask!.targetCount}] 项目 ${projectId} 需要结算，正在自动关联结算账号…`
+          : `项目 ${projectId} 需要结算，正在自动关联结算账号…`
       })
       const navLink = await guard.navigateLockedTab(
         VT_SA_OFFICIAL_URLS.billingLinkedAccount(projectId),
         signal
       )
-      if (navLink.ok) {
-        await abortableSleep(2200, signal)
-        for (let bTry = 0; bTry < 4; bTry += 1) {
-          if (signal.aborted) return 'stopped'
-          const rLink = guard.assertReadyForAction({
-            requireOfficialConsole: true,
-            expectedProjectId: projectId
-          })
-          if (!rLink.ok) break
-          const linked = await linkProjectBillingOnce(rLink.wc)
-          if (linked.needMfa) {
-            pauseTask('mfa_required')
-            return 'stopped'
-          }
-          if (linked.needLogin) {
-            pauseTask('login_required')
-            return 'stopped'
-          }
-          if (linked.ok) {
-            confirmedBillingProjects.add(projectId)
-            pushTimeline(
-              'precheck_sa',
-              'ok',
-              linked.alreadyLinked
-                ? `已确认项目 ${projectId} 已关联结算账号`
-                : `已自动为项目 ${projectId} 关联活跃结算账号`
-            )
-            await abortableSleep(linked.alreadyLinked ? 600 : 2200, signal)
-            break
-          }
-          if (linked.reason === 'not_found' && bTry < 3) {
-            await abortableSleep(1500, signal)
-            continue
-          }
+      if (!navLink.ok) return false
+      await abortableSleep(2000, signal)
+      for (let bTry = 0; bTry < 4; bTry += 1) {
+        if (signal.aborted) return false
+        const rLink = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!rLink.ok) break
+        const linked = await linkProjectBillingOnce(rLink.wc)
+        if (linked.needMfa) {
+          pauseTask('mfa_required')
+          return false
+        }
+        if (linked.needLogin) {
+          pauseTask('login_required')
+          return false
+        }
+        if (linked.ok) {
+          confirmedBillingProjects.add(projectId)
           pushTimeline(
             'precheck_sa',
-            'warn',
-            `项目 ${projectId} 结算核验未直接命中按钮（${linked.detail || '继续检查 API 状态'}）`
+            'ok',
+            linked.alreadyLinked
+              ? `已确认项目 ${projectId} 已关联结算账号`
+              : `已自动为项目 ${projectId} 关联活跃结算账号`
           )
+          await abortableSleep(linked.alreadyLinked ? 600 : 2200, signal)
+          return true
+        }
+        if (linked.reason === 'not_found' && bTry < 3) {
+          await abortableSleep(1500, signal)
+          continue
+        }
+        break
+      }
+      return false
+    }
+
+    // 优先直达 https://console.cloud.google.com/agent-platform/api-keys?hl=en&project=<pid> 一键启用全部平台 API
+    for (let billingRound = 0; billingRound < 2; billingRound += 1) {
+      const navGem = await guard.navigateLockedTab(
+        VT_SA_OFFICIAL_URLS.agentPlatformApiKeys(projectId),
+        signal
+      )
+      if (!navGem.ok) {
+        pauseTask(mapGuardReason(navGem.reason), navGem.detail)
+        return 'stopped'
+      }
+
+      let gemSnap = null as Awaited<ReturnType<typeof inspectGeminiApiKeysPage>> | null
+      const waitStart = Date.now()
+      while (!signal.aborted && Date.now() - waitStart < 10_500) {
+        await abortableSleep(800, signal)
+        const rGem = guard.assertReadyForAction({
+          requireOfficialConsole: true,
+          expectedProjectId: projectId
+        })
+        if (!rGem.ok) {
+          pauseTask(mapGuardReason(rGem.reason), rGem.detail)
+          return 'stopped'
+        }
+        gemSnap = await inspectGeminiApiKeysPage(rGem.wc)
+        recordObservedConsoleEmail(gemSnap.loggedInEmail)
+        if (
+          gemSnap.needMfa ||
+          gemSnap.needLogin ||
+          gemSnap.accessDenied ||
+          gemSnap.billingRestricted ||
+          gemSnap.projectViolated ||
+          gemSnap.pendingDelete ||
+          gemSnap.hasEnableApisCard ||
+          gemSnap.createButtonState !== 'not_found'
+        ) {
           break
         }
       }
-      if (signal.aborted) return 'stopped'
-      updateTask({
-        status: 'checking_readiness',
-        statusMessage: isAuto
-          ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在检查项目 ${projectId} 结算与 Vertex AI API…`
-          : t('vtSa.status.checking_readiness')
+
+      if (signal.aborted || !currentTask || !gemSnap) return 'stopped'
+      if (gemSnap.needMfa) {
+        pauseTask('mfa_required')
+        return 'stopped'
+      }
+      if (gemSnap.needLogin) {
+        pauseTask('login_required')
+        return 'stopped'
+      }
+      if (gemSnap.projectViolated || gemSnap.pendingDelete) {
+        if (isAuto) {
+          skippedUnusableProjects.add(projectId)
+          pushTimeline(
+            'precheck_sa',
+            'warn',
+            `项目 ${projectId} 处于违规/待删除状态（${gemSnap.violationReason || '不可用'}），自动跳过`
+          )
+          return 'skip_project'
+        }
+        pauseTask('project_access_denied', gemSnap.violationReason || `项目 ${projectId} 不可用`)
+        return 'stopped'
+      }
+      if (gemSnap.accessDenied) {
+        if (isAuto) {
+          skippedUnusableProjects.add(projectId)
+          pushTimeline(
+            'precheck_sa',
+            'warn',
+            `项目 ${projectId} 当前账号无操作权限（可能为企业组织下其他子号项目），自动跳过`
+          )
+          return 'skip_project'
+        }
+        pauseTask('project_access_denied')
+        return 'stopped'
+      }
+      if (gemSnap.billingRestricted) {
+        if (isAuto && (await tryAutoLinkProjectBilling())) {
+          continue
+        }
+        if (isAuto) {
+          skippedUnusableProjects.add(projectId)
+          pushTimeline('precheck_sa', 'warn', `项目 ${projectId} 无法关联有效结算账号，自动跳过`)
+          return 'skip_project'
+        }
+        pauseTask('billing_restricted', `项目 ${projectId} 未关联结算账号或结算受限`)
+        return 'stopped'
+      }
+
+      const readyEnable = guard.assertReadyForAction({
+        requireOfficialConsole: true,
+        expectedProjectId: projectId
       })
+      if (!readyEnable.ok) {
+        pauseTask(mapGuardReason(readyEnable.reason), readyEnable.detail)
+        return 'stopped'
+      }
+
+      updateTask({
+        statusMessage: isAuto
+          ? `[${currentTask.currentIndex}/${currentTask.targetCount}] 正在 Gemini 平台一键检查并启用项目 ${projectId} 全部 API…`
+          : `正在 Gemini 平台一键检查并启用项目 ${projectId} 全部 API…`
+      })
+      const enableAllRes = await ensureGeminiPlatformAllApisEnabledOnce(readyEnable.wc)
+      if (signal.aborted || !currentTask) return 'stopped'
+
+      if (enableAllRes.ok && (enableAllRes.state === 'already_all_enabled' || enableAllRes.state === 'enabled_all_now')) {
+        pushTimeline(
+          'precheck_sa',
+          'ok',
+          enableAllRes.detail || `已确认项目 ${projectId} 在 Gemini 平台启用全部所需 API`
+        )
+        return 'ok'
+      }
+
+      if (!enableAllRes.ok && enableAllRes.reason === 'billing_restricted') {
+        if (isAuto && (await tryAutoLinkProjectBilling())) {
+          continue
+        }
+        if (isAuto) {
+          skippedUnusableProjects.add(projectId)
+          pushTimeline('precheck_sa', 'warn', `项目 ${projectId} 一键启用 API 需要结算且无法自动关联，自动跳过`)
+          return 'skip_project'
+        }
+        pauseTask('billing_restricted', enableAllRes.detail || `项目 ${projectId} 启用 API 需关联结算账号`)
+        return 'stopped'
+      }
+
+      if (!enableAllRes.ok && enableAllRes.reason === 'permission_denied') {
+        if (isAuto) {
+          skippedUnusableProjects.add(projectId)
+          pushTimeline('precheck_sa', 'warn', `项目 ${projectId} 缺少启用 API 权限，自动跳过`)
+          return 'skip_project'
+        }
+        pauseTask('project_access_denied', enableAllRes.detail)
+        return 'stopped'
+      }
+
+      if (!enableAllRes.ok && enableAllRes.reason === 'timeout') {
+        pushTimeline('precheck_sa', 'warn', enableAllRes.detail || '一键启用全部 API 等待较久，继续进入后续步骤')
+        return 'ok'
+      }
+
+      // 仅当页面确实没有「启用 API」卡片（card_not_present）时，回退检查单独的 Vertex AI API 库页
+      break
     }
+
+    let apiSnap = null as Awaited<ReturnType<typeof inspectVertexApiLibrary>> | null
 
     const inspectApiLoop = async (): Promise<'ok' | 'skip_project' | 'stopped'> => {
       const nav = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.vertexApiLibrary(projectId), signal)
@@ -1256,31 +1393,8 @@ export function createVtSaModule(deps: {
           return 'stopped'
         }
         if (apiSnap.billingRestricted) {
-          if (isAuto && !triedAutoLinkBilling) {
-            triedAutoLinkBilling = true
-            updateTask({
-              status: 'linking_billing',
-              statusMessage: `[${currentTask!.currentIndex}/${currentTask!.targetCount}] 项目 ${projectId} 未关联结算，正在自动关联结算账号…`
-            })
-            const navLink = await guard.navigateLockedTab(
-              VT_SA_OFFICIAL_URLS.billingLinkedAccount(projectId),
-              signal
-            )
-            if (navLink.ok) {
-              await abortableSleep(1800, signal)
-              const rLink = guard.assertReadyForAction({
-                requireOfficialConsole: true,
-                expectedProjectId: projectId
-              })
-              if (rLink.ok) {
-                const linked = await linkProjectBillingOnce(rLink.wc)
-                if (linked.ok) {
-                  pushTimeline('precheck_sa', 'ok', `已自动为项目 ${projectId} 关联活跃结算账号`)
-                  await abortableSleep(2000, signal)
-                  return inspectApiLoop()
-                }
-              }
-            }
+          if (isAuto && (await tryAutoLinkProjectBilling())) {
+            return inspectApiLoop()
           }
           if (isAuto) {
             skippedUnusableProjects.add(projectId)
@@ -1800,74 +1914,47 @@ export function createVtSaModule(deps: {
       )
     }
 
-    // 回读列表确认新服务账号已生效
-    await abortableSleep(2400, signal)
-    if (signal.aborted) return false
-    const navVerify = await guard.navigateLockedTab(
-      VT_SA_OFFICIAL_URLS.serviceAccountsList(projectId),
-      signal
-    )
-    if (!navVerify.ok) {
-      pauseTask(mapGuardReason(navVerify.reason), navVerify.detail)
-      return false
-    }
-    await abortableSleep(1800, signal)
+    // 省掉多余的回跳服务账号列表页：建号向导完成后直接进 /iam-admin/iam 核验并补授双角色
+    await abortableSleep(2200, signal)
     if (signal.aborted) return false
 
-    const readyVerify = guard.assertReadyForAction({
-      requireOfficialConsole: true,
-      expectedProjectId: projectId
-    })
-    if (!readyVerify.ok) {
-      pauseTask(mapGuardReason(readyVerify.reason), readyVerify.detail)
-      return false
-    }
-    const verifyList = await inspectServiceAccountsListPage(readyVerify.wc, projectId)
-    const createdHit = verifyList.accounts.find((a) => a.email === targetEmail)
-    if (!createdHit) {
-      pauseTask(
-        'dom_changed',
-        `尚未在项目服务账号列表中看到 ${targetEmail}，请在右侧确认创建完成后点「继续」`
-      )
-      return false
-    }
-
-    // 无论向导第 2 步是否看似成功，统一去 /iam-admin/iam 回读确认 roles/aiplatform.user 已真实绑定（缺失即自动补授）
-    const roleReady = await ensureServiceAccountVertexRole(projectId, createdHit.email, signal)
+    const roleReady = await ensureServiceAccountVertexRole(projectId, targetEmail, signal)
     if (!roleReady) return false
 
     pendingCreateSaChoice = null
-    newlyCreatedSaEmails.add(createdHit.email)
+    newlyCreatedSaEmails.add(targetEmail)
     pushTimeline(
       'precheck_sa',
       'ok',
-      `服务账号已创建并绑定双角色（${VT_SA_DEFAULT_ROLE} + ${VT_SA_CONSUMER_ROLE}）：${createdHit.email}`
+      `服务账号已创建并绑定双角色（${VT_SA_DEFAULT_ROLE} + ${VT_SA_CONSUMER_ROLE}）：${targetEmail}`
     )
     updateTask({
-      serviceAccountEmail: createdHit.email,
-      serviceAccountName: createdHit.displayName
+      serviceAccountEmail: targetEmail,
+      serviceAccountName: displayName
     })
     return true
   }
 
   /**
-   * 检查并自动放行企业号项目级组织策略（iam.managed.disableServiceAccountKeyCreation & legacy）：
-   * - 个人 Gmail 账号（无组织）自动返回 allowed（零开销）；
-   * - 企业组织账号如遇 Enforced：若暂缺编辑权则自动识别组织 ID → 临时授予 roles/orgpolicy.policyAdmin → 覆盖当前项目设为 Off → 撤回临时权限。
+   * 检查并自动放行项目级组织策略（优先旧版 iam.disableServiceAccountKeyCreation，再查新版 iam.managed.*）：
+   * - 无组织项目自动返回 allowed（零开销）；
+   * - 如遇 Enforced 且暂缺编辑权：不再硬编码排除 gmail 或依赖窗口命名，直接用控制台抓取的真实邮箱尝试识别组织 ID → 临时授予 roles/orgpolicy.policyAdmin → 覆盖当前项目设为 Off → 撤回临时权限；
+   * - 若无权自解且全自动模式仍有备用项目，返回 skipProject 以便自动切换到其他可用项目。
    */
   async function ensureOrgPoliciesAllowed(
     projectId: string,
     signal: AbortSignal
-  ): Promise<{ ok: boolean; modifiedAny: boolean }> {
+  ): Promise<{ ok: boolean; modifiedAny: boolean; skipProject?: boolean }> {
     if (!currentTask) return { ok: false, modifiedAny: false }
+    const isAuto = currentTask.mode === 'auto_batch'
     const policiesToCheck = [
-      {
-        id: VT_SA_CONSTRAINT_MANAGED,
-        url: VT_SA_OFFICIAL_URLS.orgPolicyManagedDisableSaKey(projectId)
-      },
       {
         id: VT_SA_CONSTRAINT_LEGACY,
         url: VT_SA_OFFICIAL_URLS.orgPolicyLegacyDisableSaKey(projectId)
+      },
+      {
+        id: VT_SA_CONSTRAINT_MANAGED,
+        url: VT_SA_OFFICIAL_URLS.orgPolicyManagedDisableSaKey(projectId)
       }
     ]
     let modifiedAny = false
@@ -1907,6 +1994,7 @@ export function createVtSaModule(deps: {
           return null
         }
         snap = await inspectSaKeyOrgPolicyPage(ready.wc, polId)
+        recordObservedConsoleEmail(snap.loggedInEmail)
         if (snap.needMfa) {
           pauseTask('mfa_required')
           return null
@@ -1938,18 +2026,19 @@ export function createVtSaModule(deps: {
         pushTimeline(
           'check_policy',
           'warn',
-          `检测到企业组织策略 ${pol.id} 处于强制执行状态，正在自动在当前项目 ${projectId} 解除限制…`
+          `检测到组织策略 ${pol.id} 处于强制执行状态，正在自动在当前项目 ${projectId} 解除限制…`
         )
         updateTask({
-          statusMessage: `检测到企业号组织策略拦截（${pol.id}），正在自动解除项目 ${projectId} 限制…`
+          statusMessage: `检测到组织策略拦截（${pol.id}），正在自动解除项目 ${projectId} 限制…`
         })
 
-        // 若当前账号缺少 Manage policy 权限，尝试以企业主号自动临时授予 roles/orgpolicy.policyAdmin
+        // 若当前账号缺少 Manage policy 权限，直接按控制台真实邮箱尝试识别组织 ID 并临时授予 roles/orgpolicy.policyAdmin
+        let autoGrantFailDetail = ''
         if (!snap.canEdit) {
           const loginEmail = resolveAccountEmail()
-          const isEnterprise = Boolean(loginEmail && !/@(?:gmail|googlemail)\.com$/i.test(loginEmail))
-          if (isEnterprise && loginEmail) {
-            const orgDomain = loginEmail.split('@')[1]?.toLowerCase() || null
+          const emailDomain = loginEmail?.split('@')[1]?.toLowerCase() || null
+          const orgDomain = emailDomain && !/^(?:gmail|googlemail)\.com$/i.test(emailDomain) ? emailDomain : null
+          if (loginEmail) {
             const readyOrg = guard.assertReadyForAction({ requireOfficialConsole: true })
             let orgId: string | null = null
             if (readyOrg.ok) {
@@ -1984,20 +2073,38 @@ export function createVtSaModule(deps: {
                       if (snap.state === 'allowed' || snap.canEdit) break
                       await abortableSleep(4500, signal)
                     }
+                  } else {
+                    autoGrantFailDetail = granted.detail || `账号 ${loginEmail} 无权授予组织政策管理员`
                   }
                 }
               }
+            } else {
+              autoGrantFailDetail = `未识别到可管理的组织节点（当前登录：${loginEmail}）`
             }
+          } else {
+            autoGrantFailDetail = '未能识别当前登录邮箱，无法自动定位组织 IAM 授权'
           }
         }
 
         if (snap.state === 'allowed') continue
 
         if (!snap.canEdit) {
+          // 若处于全自动模式且同账号下还有其他未尝试的备用项目（例如 Default Gemini Project），自动跳过此受限项目去尝试备用项目
+          const hasUntriedSpare =
+            isAuto && spareExistingProjects.some((pid) => !skippedUnusableProjects.has(pid) && pid !== projectId)
+          if (hasUntriedSpare) {
+            skippedUnusableProjects.add(projectId)
+            pushTimeline(
+              'check_policy',
+              'warn',
+              `项目 ${projectId} 受组织策略 ${pol.id} 锁死且无法自解（${autoGrantFailDetail || '缺少组织政策管理员权限'}），自动切换至本号其他可用项目`
+            )
+            return { ok: false, modifiedAny, skipProject: true }
+          }
           const blockInfo = {
             projectId,
             constraintId: pol.id,
-            reason: snap.reasonText || '组织策略强制禁止创建服务账号密钥，且当前账号无组织政策编辑权限',
+            reason: autoGrantFailDetail || snap.reasonText || '组织策略强制禁止创建服务账号密钥，且当前账号无组织政策编辑权限',
             pageUrl: pol.url
           }
           updateTask({ policyBlock: blockInfo })
@@ -2053,8 +2160,8 @@ export function createVtSaModule(deps: {
     }
   }
 
-  /** Step 3：检查服务账号密钥创建策略（managed & legacy）与目标服务账号密钥页权限 */
-  async function runStepCheckPolicyAndKeysReady(signal: AbortSignal): Promise<'ready' | 'retry_new_sa' | 'stopped'> {
+  /** Step 3：检查服务账号密钥创建策略（legacy & managed）与目标服务账号密钥页权限 */
+  async function runStepCheckPolicyAndKeysReady(signal: AbortSignal): Promise<'ready' | 'retry_new_sa' | 'skip_project' | 'stopped'> {
     if (!currentTask || !currentTask.projectId || !currentTask.serviceAccountEmail) return 'stopped'
     const projectId = currentTask.projectId
     const saEmail = currentTask.serviceAccountEmail
@@ -2070,7 +2177,7 @@ export function createVtSaModule(deps: {
         : t('vtSa.status.checking_policy')
     })
 
-    // 企业号（非 gmail.com）提前检查并自动放行 iam.managed.disableServiceAccountKeyCreation；个人 Gmail 号直奔密钥页（零额外开销）
+    // 企业号（非 gmail.com）提前检查并自动放行组织策略；个人 Gmail 号直奔密钥页（零额外开销，若撞拦再兜底处理）
     const metaEmailHint = deps.storage.getCached().accountMeta[currentTask.sessionId]?.email
     const emailBlob = `${observedConsoleEmail || ''} ${metaEmailHint || ''} ${currentTask.accountName || ''}`
     const emailMatch = emailBlob.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i)
@@ -2079,6 +2186,7 @@ export function createVtSaModule(deps: {
     )
     if (!isAuto || likelyEnterpriseAccount) {
       const polRes = await ensureOrgPoliciesAllowed(projectId, signal)
+      if (polRes.skipProject) return 'skip_project'
       if (!polRes.ok) return 'stopped'
       if (polRes.modifiedAny) {
         updateTask({
@@ -2141,6 +2249,7 @@ export function createVtSaModule(deps: {
     if (keysSnap.addKeyState === 'disabled_policy') {
       if (isAuto && !likelyEnterpriseAccount) {
         const polRes = await ensureOrgPoliciesAllowed(projectId, signal)
+        if (polRes.skipProject) return 'skip_project'
         if (!polRes.ok) return 'stopped'
         if (polRes.modifiedAny) {
           await abortableSleep(10_000, signal)
@@ -2149,7 +2258,7 @@ export function createVtSaModule(deps: {
       }
       const blockInfo = {
         projectId,
-        constraintId: VT_SA_CONSTRAINT_MANAGED,
+        constraintId: VT_SA_CONSTRAINT_LEGACY,
         reason: keysSnap.policyReason || '服务账号密钥创建已被组织策略禁用',
         pageUrl: keysUrl
       }
@@ -2186,8 +2295,10 @@ export function createVtSaModule(deps: {
   }
 
   /** Step 4 & 5：先选绝对路径并准备单次下载监听，再点击一次创建 JSON 密钥并严格校验交付 */
-  async function runStepPrepareDownloadCreateAndVerify(signal: AbortSignal): Promise<boolean> {
-    if (!currentTask || !currentTask.projectId || !currentTask.serviceAccountEmail) return false
+  async function runStepPrepareDownloadCreateAndVerify(
+    signal: AbortSignal
+  ): Promise<'ok' | 'skip_project' | 'stopped'> {
+    if (!currentTask || !currentTask.projectId || !currentTask.serviceAccountEmail) return 'stopped'
     const projectId = currentTask.projectId
     const saEmail = currentTask.serviceAccountEmail
     const saId = extractAccountIdFromEmail(saEmail)
@@ -2217,7 +2328,7 @@ export function createVtSaModule(deps: {
     })
     if (!targetPrep.ok) {
       pauseTask('file_validation_failed', targetPrep.error)
-      return false
+      return 'stopped'
     }
 
     updateTask({
@@ -2237,7 +2348,7 @@ export function createVtSaModule(deps: {
     })
     if (!readyBeforeWrite.ok) {
       pauseTask(mapGuardReason(readyBeforeWrite.reason), readyBeforeWrite.detail)
-      return false
+      return 'stopped'
     }
 
     // 再拍一次最终基线（保证创建前后 diff 精确）
@@ -2277,7 +2388,8 @@ export function createVtSaModule(deps: {
               `提交创建密钥时触发组织策略拦截，正在自动检查并放行项目 ${projectId} 的组织策略…`
             )
             const polRes = await ensureOrgPoliciesAllowed(projectId, signal)
-            if (!polRes.ok || signal.aborted) return false
+            if (polRes.skipProject) return 'skip_project'
+            if (!polRes.ok || signal.aborted) return 'stopped'
           }
           const waitSec = Math.round(waitPlanMs[retryCount] / 1000)
           pushTimeline(
@@ -2289,33 +2401,33 @@ export function createVtSaModule(deps: {
             statusMessage: `项目 ${projectId} 组织策略正在同步生效（第 ${retryCount + 1}/${waitPlanMs.length} 次等待 ${waitSec} 秒）…`
           })
           await abortableSleep(waitPlanMs[retryCount], signal)
-          if (signal.aborted) return false
+          if (signal.aborted) return 'stopped'
           const navBack = await guard.navigateLockedTab(keysUrl, signal)
           if (!navBack.ok) {
             pauseTask(mapGuardReason(navBack.reason), navBack.detail)
-            return false
+            return 'stopped'
           }
           await abortableSleep(2200, signal)
-          if (signal.aborted) return false
+          if (signal.aborted) return 'stopped'
           return runStepPrepareDownloadCreateAndVerify(signal)
         }
         updateTask({
           policyBlock: {
             projectId,
-            constraintId: VT_SA_CONSTRAINT_MANAGED,
+            constraintId: VT_SA_CONSTRAINT_LEGACY,
             reason: clickRes.detail || '组织策略禁止创建服务账号密钥',
             pageUrl: keysUrl
           }
         })
         pauseTask('policy_blocked', clickRes.detail)
-        return false
+        return 'stopped'
       }
       if (clickRes.reason === 'permission_denied') {
         pauseTask('iam_insufficient', clickRes.detail)
-        return false
+        return 'stopped'
       }
       pauseTask(clickRes.reason === 'ambiguous' ? 'ambiguous_control' : 'dom_changed', clickRes.detail)
-      return false
+      return 'stopped'
     }
 
     // 一旦最终「创建」已点击：永久置位 writeCommitted，严禁自动重试或重复补点
@@ -2373,7 +2485,7 @@ export function createVtSaModule(deps: {
           finishedAt: Date.now()
         })
         guard.release()
-        return false
+        return 'stopped'
       }
 
       // 超时或结果不明确：保留「待回查」，禁止自动补点
@@ -2387,7 +2499,7 @@ export function createVtSaModule(deps: {
         canResume: false,
         canRecheckReadback: true
       })
-      return false
+      return 'stopped'
     }
 
     // 5b. 下载状态为 completed：主进程核验 JSON 五要素 + 控制台新建密钥 ID 对齐
@@ -2419,7 +2531,7 @@ export function createVtSaModule(deps: {
         finishedAt: Date.now()
       })
       guard.release()
-      return false
+      return 'stopped'
     }
 
     // 5c. 若 Vertex-JSON/<邮箱> 文件夹存在旧文件，本次首个文件核验通过后先清理旧文件实现覆盖保留最新，再原子 0600 写入
@@ -2457,7 +2569,7 @@ export function createVtSaModule(deps: {
         finishedAt: Date.now()
       })
       guard.release()
-      return false
+      return 'stopped'
     }
 
     // 5d. 确认真实文件已落盘：保存脱敏交付记录并展示「已下载」
@@ -2482,7 +2594,7 @@ export function createVtSaModule(deps: {
     )
     const nextDelivered = [...currentTask.deliveredCredentials, record]
     if (currentTask.mode === 'auto_batch' || autoBatchTestCallsEnabled) {
-      // 保留交付记录供后续批处理或 4 模型自动测通收口
+      // 保留交付记录供后续批处理或 5 模型自动测通收口
       updateTask({
         deliveredCredentials: nextDelivered,
         credential: record,
@@ -2495,7 +2607,7 @@ export function createVtSaModule(deps: {
             ? `已完成 ${nextDelivered.length}/${currentTask.targetCount} 份 JSON：${record.fileName}`
             : `已导出至 Vertex-JSON/${exportEmailLabel}/${record.fileName}，准备自动测通 5 个模型（Gemini 4 + 3.8 Flash）…`
       })
-      return true
+      return 'ok'
     }
 
     updateTask({
@@ -2510,7 +2622,7 @@ export function createVtSaModule(deps: {
       finishedAt: Date.now()
     })
     guard.release()
-    return true
+    return 'ok'
   }
 
   /** 交付后最终步（单项目与批量通用）：按 New-API 协议逐一实测全部 4 个 Gemini 4 模型（carbon / argon / neon / hydrogen） */
@@ -2527,7 +2639,10 @@ export function createVtSaModule(deps: {
       statusMessage: `已交付 ${list.length} 份 JSON，正在按 New-API 协议实测 5 个模型（carbon / argon / neon / hydrogen / 3.8-flash）…`
     })
 
-    await deps.proxyBridge.applyForSession(currentTask.sessionId).catch(() => undefined)
+    await Promise.race([
+      deps.proxyBridge.applyForSession(currentTask.sessionId).catch(() => undefined),
+      abortableSleep(4000, signal)
+    ])
     const ses = session.fromPartition(partitionFor(currentTask.sessionId))
     const fetcher = (url: string, init?: RequestInit): Promise<Response> => ses.fetch(url, init)
 
@@ -2540,7 +2655,7 @@ export function createVtSaModule(deps: {
       const onProgress = (mIdx: number, mTotal: number, modelName: string): void => {
         if (!currentTask || signal.aborted) return
         updateTask({
-          statusMessage: `正在测通第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${VT_SA_DEFAULT_CALL_REGION} · [${mIdx + 1}/${mTotal}] ${modelName}）…`
+          statusMessage: `正在并发测通第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${VT_SA_DEFAULT_CALL_REGION} · 已返回 ${mIdx + 1}/${mTotal}：${modelName}）…`
         })
       }
 
@@ -2551,7 +2666,10 @@ export function createVtSaModule(deps: {
         region: VT_SA_DEFAULT_CALL_REGION,
         models: VT_SA_DEFAULT_TEST_MODELS,
         fetcher,
-        onProgress
+        onProgress,
+        signal,
+        tokenTimeoutMs: 12_000,
+        modelTimeoutMs: 18_000
       })
 
       // 新建服务账号刚授予双角色时 Google IAM 同步常需 30~60 秒；若首轮命中 aiplatform.endpoints.predict / serviceusage 权限拒绝（非风控拒单），自动退避复测最多 2 轮
@@ -2586,7 +2704,10 @@ export function createVtSaModule(deps: {
           region: VT_SA_DEFAULT_CALL_REGION,
           models: VT_SA_DEFAULT_TEST_MODELS,
           fetcher,
-          onProgress
+          onProgress,
+          signal,
+          tokenTimeoutMs: 12_000,
+          modelTimeoutMs: 18_000
         })
       }
 
@@ -2611,10 +2732,13 @@ export function createVtSaModule(deps: {
             region: fallbackRegion,
             models: VT_SA_DEFAULT_TEST_MODELS,
             fetcher,
+            signal,
+            tokenTimeoutMs: 12_000,
+            modelTimeoutMs: 18_000,
             onProgress: (mIdx, mTotal, modelName) => {
               if (!currentTask || signal.aborted) return
               updateTask({
-                statusMessage: `正在补测第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${fallbackRegion} · [${mIdx + 1}/${mTotal}] ${modelName}）…`
+                statusMessage: `正在并发补测第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${fallbackRegion} · 已返回 ${mIdx + 1}/${mTotal}：${modelName}）…`
               })
             }
           })
@@ -2686,11 +2810,11 @@ export function createVtSaModule(deps: {
 
       if (!currentTask.writeCommitted) {
         const policyOutcome = await runStepCheckPolicyAndKeysReady(signal)
+        if (policyOutcome === 'skip_project') return 'skip_project'
         if (policyOutcome === 'stopped' || signal.aborted || !currentTask) return 'stopped'
         if (policyOutcome === 'retry_new_sa') continue
 
-        const okDeliver = await runStepPrepareDownloadCreateAndVerify(signal)
-        return okDeliver ? 'ok' : 'stopped'
+        return await runStepPrepareDownloadCreateAndVerify(signal)
       }
       break
     }
@@ -3201,6 +3325,14 @@ export function createVtSaModule(deps: {
     return { ok: true }
   }
 
+  function cancelManualTestCall(): VtSaActionResult {
+    if (activeManualTestAbort && !activeManualTestAbort.signal.aborted) {
+      activeManualTestAbort.abort()
+    }
+    activeManualTestAbort = null
+    return { ok: true }
+  }
+
   async function runTestCall(payload: VtSaTestCallPayload): Promise<VtSaActionResult> {
     if (!payload || !SESSION_ID_RE.test(payload.sessionId) || typeof payload.filePath !== 'string') {
       return { ok: false, error: '调用验证参数非法' }
@@ -3212,66 +3344,92 @@ export function createVtSaModule(deps: {
       return { ok: false, error: '未找到对应的已交付服务账号 JSON 记录' }
     }
 
-    // 通过该账号所属隔离分区的 session.fetch 发起调用，严格沿用该账号代理配置而不泄露本机 IP
-    await deps.proxyBridge.applyForSession(payload.sessionId).catch(() => undefined)
-    const ses = session.fromPartition(partitionFor(payload.sessionId))
-    const fetcher = (url: string, init?: RequestInit): Promise<Response> =>
-      ses.fetch(url, init)
-
-    const requestedModels =
-      Array.isArray(payload.models) && payload.models.length > 0
-        ? payload.models.map((m) => String(m || '').trim()).filter(Boolean)
-        : payload.model && payload.model.trim()
-          ? [payload.model.trim()]
-          : [...VT_SA_DEFAULT_TEST_MODELS]
-
-    const callResult = await runMultiModelVertexCallTest({
-      filePath: targetRec.filePath,
-      expectedProjectId: targetRec.projectId,
-      expectedEmail: targetRec.serviceAccountEmail,
-      region: payload.region || VT_SA_DEFAULT_CALL_REGION,
-      models: requestedModels,
-      fetcher
-    })
-
-    const updatedRec = await saveDeliveryRecord({
-      ...targetRec,
-      deliveryStatus: callResult.passed ? 'verified_call' : targetRec.deliveryStatus,
-      callTest: callResult
-    })
-
-    if (currentTask) {
-      const idx = currentTask.deliveredCredentials.findIndex((c) => c.filePath === updatedRec.filePath)
-      const isActiveCred = currentTask.credential?.filePath === updatedRec.filePath
-      if (idx >= 0 || isActiveCred) {
-        const nextDelivered =
-          idx >= 0
-            ? currentTask.deliveredCredentials.map((c, i) => (i === idx ? updatedRec : c))
-            : currentTask.deliveredCredentials
-        pushTimeline(
-          'verify_call',
-          callResult.passed ? 'ok' : 'warn',
-          `测通（${callResult.region}/${callResult.model}）：${callResult.summary}`
-        )
-        updateTask({
-          status:
-            isActiveCred && callResult.passed
-              ? 'verified_call'
-              : currentTask.status,
-          currentStep: 'verify_call',
-          deliveredCredentials: nextDelivered,
-          credential: isActiveCred ? updatedRec : currentTask.credential,
-          statusMessage: callResult.passed
-            ? `已测通（${callResult.region} · ${callResult.model}）：${callResult.summary}`
-            : `调用未全通过（分类：${callResult.category}）：${callResult.summary}`
-        })
-      }
+    if (activeManualTestAbort && !activeManualTestAbort.signal.aborted) {
+      activeManualTestAbort.abort()
     }
+    const manualAbort = new AbortController()
+    activeManualTestAbort = manualAbort
 
-    return {
-      ok: true,
-      record: updatedRec,
-      state: cloneState(currentTask)
+    try {
+      // 通过该账号所属隔离分区的 session.fetch 发起调用，严格沿用该账号代理配置；加 4s 超时防止代理引擎锁阻塞
+      await Promise.race([
+        deps.proxyBridge.applyForSession(payload.sessionId).catch(() => undefined),
+        abortableSleep(4000, manualAbort.signal)
+      ])
+      if (manualAbort.signal.aborted) {
+        return { ok: false, error: '已取消测通' }
+      }
+      const ses = session.fromPartition(partitionFor(payload.sessionId))
+      const fetcher = (url: string, init?: RequestInit): Promise<Response> =>
+        ses.fetch(url, init)
+
+      const requestedModels =
+        Array.isArray(payload.models) && payload.models.length > 0
+          ? payload.models.map((m) => String(m || '').trim()).filter(Boolean)
+          : payload.model && payload.model.trim()
+            ? [payload.model.trim()]
+            : [...VT_SA_DEFAULT_TEST_MODELS]
+
+      const callResult = await runMultiModelVertexCallTest({
+        filePath: targetRec.filePath,
+        expectedProjectId: targetRec.projectId,
+        expectedEmail: targetRec.serviceAccountEmail,
+        region: payload.region || VT_SA_DEFAULT_CALL_REGION,
+        models: requestedModels,
+        fetcher,
+        signal: manualAbort.signal,
+        tokenTimeoutMs: 12_000,
+        modelTimeoutMs: 18_000,
+        jwtRetryDelaysMs: [3000]
+      })
+
+      if (manualAbort.signal.aborted) {
+        return { ok: false, error: '已取消测通' }
+      }
+
+      const updatedRec = await saveDeliveryRecord({
+        ...targetRec,
+        deliveryStatus: callResult.passed ? 'verified_call' : targetRec.deliveryStatus,
+        callTest: callResult
+      })
+
+      if (currentTask) {
+        const idx = currentTask.deliveredCredentials.findIndex((c) => c.filePath === updatedRec.filePath)
+        const isActiveCred = currentTask.credential?.filePath === updatedRec.filePath
+        if (idx >= 0 || isActiveCred) {
+          const nextDelivered =
+            idx >= 0
+              ? currentTask.deliveredCredentials.map((c, i) => (i === idx ? updatedRec : c))
+              : currentTask.deliveredCredentials
+          pushTimeline(
+            'verify_call',
+            callResult.passed ? 'ok' : 'warn',
+            `测通（${callResult.region}/${callResult.model}）：${callResult.summary}`
+          )
+          updateTask({
+            status:
+              isActiveCred && callResult.passed
+                ? 'verified_call'
+                : currentTask.status,
+            currentStep: 'verify_call',
+            deliveredCredentials: nextDelivered,
+            credential: isActiveCred ? updatedRec : currentTask.credential,
+            statusMessage: callResult.passed
+              ? `已测通（${callResult.region} · ${callResult.model}）：${callResult.summary}`
+              : `调用未全通过（分类：${callResult.category}）：${callResult.summary}`
+          })
+        }
+      }
+
+      return {
+        ok: true,
+        record: updatedRec,
+        state: cloneState(currentTask)
+      }
+    } finally {
+      if (activeManualTestAbort === manualAbort) {
+        activeManualTestAbort = null
+      }
     }
   }
 
@@ -3561,6 +3719,10 @@ export function createVtSaModule(deps: {
         assertMainWindowSender(event.sender, deps.getMainWindow)
         return runTestCall(payload)
       })
+      ipcMain.handle(VT_SA_CHANNELS.cancelTestCall, (event): VtSaActionResult => {
+        assertMainWindowSender(event.sender, deps.getMainWindow)
+        return cancelManualTestCall()
+      })
       ipcMain.handle(VT_SA_CHANNELS.copyForNewApi, async (event, payload: VtSaCopyNewApiPayload) => {
         assertMainWindowSender(event.sender, deps.getMainWindow)
         return copyForNewApi(payload)
@@ -3585,6 +3747,10 @@ export function createVtSaModule(deps: {
       if (runAbort && !runAbort.signal.aborted) {
         runAbort.abort()
       }
+      if (activeManualTestAbort && !activeManualTestAbort.signal.aborted) {
+        activeManualTestAbort.abort()
+      }
+      activeManualTestAbort = null
       disposeDownloadClaim()
       guard.release()
     }

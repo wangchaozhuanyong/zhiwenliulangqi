@@ -1081,11 +1081,15 @@ export async function inspectGeminiApiKeysPage(wc: WebContents): Promise<GeminiA
       });
     }
 
-    const hasEnableApisCard = buttons.some(
-      (el) =>
-        !el.closest('nav, header, [role="navigation"]') &&
-        /^(?:启用\\s*api|啟用\\s*api|enable\\s*apis?)$/i.test(labelOf(el))
-    );
+    const hasEnableApisCard =
+      buttons.some(
+        (el) =>
+          !el.closest('nav, header, [role="navigation"]') &&
+          /^(?:启用\\s*apis?|啟用\\s*apis?|启动\\s*apis?|enable\\s*apis?)$/i.test(labelOf(el))
+      ) ||
+      /enable all google cloud apis required for agent development|只需单击一下即可启用代理开发所需的所有/i.test(
+        lowerBody
+      );
 
     const loading =
       createBtns.length === 0 &&
@@ -3215,15 +3219,29 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
       return list.filter((b) => !list.some((o) => o !== b && o.contains(b)));
     };
 
-    // 1. 查找下方卡片里的「启用 API / Enable APIs」入口按钮
+    // 1. 查找下方卡片里的「启用 API / Enable APIs」入口按钮（兼容英文/中文/浏览器翻译与整卡可点两种布局）
     let cardBtn = null;
-    for (let w = 0; w < 10; w += 1) {
+    for (let w = 0; w < 12; w += 1) {
       cardBtn =
         findButtons().find(
           (el) =>
             !el.closest('nav, header, [role="navigation"]') &&
-            /^(?:启用\\s*api|啟用\\s*api|enable\\s*apis?)$/i.test(labelOf(el))
+            /^(?:启用\\s*apis?|啟用\\s*apis?|启动\\s*apis?|enable\\s*apis?)$/i.test(labelOf(el))
         ) || null;
+      if (!cardBtn) {
+        cardBtn =
+          [...document.querySelectorAll('mat-card, a, [role="button"], [tabindex="0"], section, div')]
+            .filter((el) => isVisible(el) && !el.closest('nav, header, [role="navigation"]'))
+            .find((el) => {
+              const r = el.getBoundingClientRect();
+              if (r.width > 520 || r.height > 260) return false;
+              const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+              return (
+                /(?:enable\\s*apis?|启用\\s*apis?|啟用\\s*apis?|启动\\s*apis?)/i.test(txt) &&
+                /(?:agent\\s*development|all\\s*google\\s*cloud\\s*api|代理开发|所有\\s*google\\s*cloud\\s*api)/i.test(txt)
+              );
+            }) || null;
+      }
       if (cardBtn) break;
       await sleep(400);
     }
@@ -3238,32 +3256,83 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
     await sleep(200);
     cardBtn.click();
 
-    // 2. 等待「启用 API」弹窗挂载并加载出各 API 的「已启用 / 未启用」状态列表
+    // 2. 等待「启用 API」弹窗挂载并加载各 API 状态；若全部已启用，点击后弹窗会闪跳消失或直接不弹出
     const findApiDialog = () =>
-      [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
+      [...document.querySelectorAll('mat-dialog-container, [role="dialog"], .cfc-dialog-container')]
         .filter(isVisible)
-        .find((d) => /启用\\s*api|啟用\\s*api|enable\\s*api/i.test(d.innerText || '')) || null;
+        .find((d) => /启用\\s*api|啟用\\s*api|启动\\s*api|enable\\s*api/i.test(d.innerText || '')) || null;
+
+    const findModalEnableBtn = (modal) =>
+      findButtons(modal).find((b) =>
+        /^(?:启用|啟用|启动|全部启用|全部啟用|全部启动|enable|enable\\s*all)$/i.test(labelOf(b))
+      ) || null;
 
     const countApiStatuses = (dlg) => {
       const txt = dlg.innerText || '';
-      const disabledHits = txt.match(/未启用|未啟用|not\\s*enabled/gi) || [];
-      const scrubbed = txt.replace(/not\\s*enabled/gi, '');
-      const enabledHits = scrubbed.match(/已启用|已啟用|\\benabled\\b/gi) || [];
-      return { disabledCount: disabledHits.length, enabledCount: enabledHits.length };
+      const disabledHits = txt.match(/未启用|未啟用|未启动|not\\s*enabled|\\bdisabled\\b/gi) || [];
+      const inProgressTextHits = txt.match(/in\\s*progress|enabling|进行中|正在启用|正在啟用|正在启动|启用中|啟用中/gi) || [];
+      const spinnerCount = [...dlg.querySelectorAll('mat-spinner, [role="progressbar"], .mat-mdc-progress-spinner')].filter(isVisible).length;
+      const scrubbed = txt.replace(/not\\s*enabled|未启用|未啟用|未启动/gi, '');
+      const enabledHits = scrubbed.match(/已启用|已啟用|已启动|\\benabled\\b/gi) || [];
+      return {
+        disabledCount: disabledHits.length,
+        inProgressCount: Math.max(inProgressTextHits.length, spinnerCount),
+        enabledCount: enabledHits.length
+      };
+    };
+
+    const checkDialogError = (dlgText) => {
+      if (/billing\\s*must\\s*be\\s*enabled|enable\\s*billing|link\\s*a\\s*billing\\s*account|需要启用结算|必须启用结算|关联结算账号|结算账号已停用/i.test(dlgText)) {
+        return { reason: 'billing_restricted', detail: '一键启用全部 API 提示需要启用或关联结算账号' };
+      }
+      if (/permission\\s*denied|does\\s*not\\s*have\\s*permission|you\\s*do\\s*not\\s*have\\s*sufficient\\s*permissions|没有足够的权限|无权/i.test(dlgText)) {
+        return { reason: 'permission_denied', detail: '当前账号缺少启用项目 API 的权限' };
+      }
+      return null;
     };
 
     let dlg = null;
-    let counts = { disabledCount: 0, enabledCount: 0 };
+    let sawDialog = false;
+    let counts = { disabledCount: 0, inProgressCount: 0, enabledCount: 0 };
     for (let w = 0; w < 18; w += 1) {
-      await sleep(400);
-      dlg = findApiDialog();
-      if (dlg) {
-        counts = countApiStatuses(dlg);
-        if (counts.disabledCount > 0 || counts.enabledCount > 0) break;
+      await sleep(220);
+      const cur = findApiDialog();
+      if (cur) {
+        sawDialog = true;
+        dlg = cur;
+        counts = countApiStatuses(cur);
+        const btn = findModalEnableBtn(cur);
+        if ((btn && !isDisabled(btn)) || counts.disabledCount > 0 || counts.inProgressCount > 0) {
+          break;
+        }
+        if (counts.enabledCount > 0 && w >= 6) {
+          break;
+        }
+      } else if (sawDialog) {
+        // 弹窗刚闪现即自动消失：Google 判定全部 API 已启用（闪跳关闭）
+        return {
+          ok: true,
+          state: 'already_all_enabled',
+          enabledCount: counts.enabledCount,
+          disabledCount: 0,
+          detail: '点击「启用 API」后弹窗闪跳关闭，确认全部 API 均已启用'
+        };
       }
     }
+
     if (!dlg) {
-      return { ok: true, state: 'card_not_present', detail: '点击「启用 API」后未检测到清单弹窗，转单 API 核验' };
+      // 点击了可用的「启用 API」按钮但未停留弹窗：说明全部 API 已启用（闪跳速度快于轮询）
+      const pageErr = checkDialogError((document.body?.innerText || '').slice(0, 6000));
+      if (pageErr) {
+        return { ok: false, state: 'error', reason: pageErr.reason, detail: pageErr.detail };
+      }
+      return {
+        ok: true,
+        state: 'already_all_enabled',
+        enabledCount: 0,
+        disabledCount: 0,
+        detail: '点击「启用 API」后未出现待启用清单弹窗，视为全部 API 已启用'
+      };
     }
 
     const closeModal = async (modal) => {
@@ -3272,35 +3341,46 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
       );
       if (closeBtn && !isDisabled(closeBtn)) {
         closeBtn.click();
-        await sleep(500);
+        await sleep(450);
       } else {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        await sleep(400);
+        await sleep(350);
       }
     };
 
-    const modalEnableBtn = findButtons(dlg).find((b) =>
-      /^(?:启用|啟用|全部启用|全部啟用|enable|enable\\s*all)$/i.test(labelOf(b))
-    );
+    const initErr = checkDialogError(dlg.innerText || '');
+    if (initErr) {
+      await closeModal(dlg);
+      return { ok: false, state: 'error', reason: initErr.reason, detail: initErr.detail };
+    }
 
-    // 3. 若老号全部 API 均已启用（未启用数 = 0 或「启用」按钮禁用），直接关弹窗返回
-    if (counts.disabledCount === 0 || !modalEnableBtn || isDisabled(modalEnableBtn)) {
+    const modalEnableBtn = findModalEnableBtn(dlg);
+    let clickedEnable = false;
+
+    if (modalEnableBtn && !isDisabled(modalEnableBtn)) {
+      // 3A. 存在未启用项且右下角「启用 / Enable」按钮可点：直接点击一键全部启用
+      modalEnableBtn.scrollIntoView?.({ block: 'center' });
+      modalEnableBtn.click();
+      clickedEnable = true;
+    } else if (counts.inProgressCount > 0) {
+      // 3B. 已处于「In progress / 进行中」批量启用状态：继续等待全部完成，绝不提前关闭弹窗
+      clickedEnable = true;
+    } else {
+      // 3C. 既无待启用项也无进行中项，且启用按钮置灰：全部 API 均已启用，关闭弹窗直接放行
       await closeModal(dlg);
       return {
         ok: true,
         state: 'already_all_enabled',
         enabledCount: counts.enabledCount,
         disabledCount: 0,
-        detail: 'Gemini 平台清单内全部 ' + counts.enabledCount + ' 项 API 均已启用'
+        detail: 'Gemini 平台清单内全部 ' + (counts.enabledCount || '') + ' 项 API 均已启用'
       };
     }
 
-    // 4. 新号或存在未启用项：单次点击弹窗右下角「启用」全部启用，并等待完成（最多 55 秒）
+    // 4. 轮询等待全部 API 启用完成（必须等 inProgressCount 归零或弹窗自动关闭，最多 85 秒）
     const initialDisabled = counts.disabledCount;
-    modalEnableBtn.scrollIntoView?.({ block: 'center' });
-    modalEnableBtn.click();
-
-    for (let w = 0; w < 46; w += 1) {
+    let retriedClick = false;
+    for (let w = 0; w < 70; w += 1) {
       await sleep(1200);
       const curDlg = findApiDialog();
       if (!curDlg) {
@@ -3309,40 +3389,42 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
           state: 'enabled_all_now',
           enabledCount: counts.enabledCount + initialDisabled,
           disabledCount: 0,
-          detail: '已一键全部启用 Gemini 平台缺失的 ' + initialDisabled + ' 项 API'
+          detail: '已一键全部启用 Gemini / Agent Platform 所需全部 API'
         };
       }
-      const dlgText = curDlg.innerText || '';
-      if (/billing\\s*must\\s*be\\s*enabled|enable\\s*billing|需要启用结算|必须启用结算|结算账号已停用/i.test(dlgText)) {
+      const dlgErr = checkDialogError(curDlg.innerText || '');
+      if (dlgErr) {
         await closeModal(curDlg);
-        return { ok: false, state: 'error', reason: 'billing_restricted', detail: '一键启用全部 API 提示结算受限，请先核查结算状态' };
-      }
-      if (/permission\\s*denied|does\\s*not\\s*have\\s*permission|没有足够的权限|无权/i.test(dlgText)) {
-        await closeModal(curDlg);
-        return { ok: false, state: 'error', reason: 'permission_denied', detail: '当前账号缺少启用项目 API 的权限' };
+        return { ok: false, state: 'error', reason: dlgErr.reason, detail: dlgErr.detail };
       }
       const nowCounts = countApiStatuses(curDlg);
-      const nowEnableBtn = findButtons(curDlg).find((b) =>
-        /^(?:启用|啟用|全部启用|全部啟用|enable|enable\\s*all)$/i.test(labelOf(b))
-      );
-      if (nowCounts.disabledCount === 0 && nowCounts.enabledCount > 0) {
+      const nowEnableBtn = findModalEnableBtn(curDlg);
+      if (
+        clickedEnable &&
+        !retriedClick &&
+        w >= 2 &&
+        nowCounts.inProgressCount === 0 &&
+        nowCounts.disabledCount > 0 &&
+        nowEnableBtn &&
+        !isDisabled(nowEnableBtn)
+      ) {
+        retriedClick = true;
+        nowEnableBtn.click();
+        continue;
+      }
+      if (
+        nowCounts.disabledCount === 0 &&
+        nowCounts.inProgressCount === 0 &&
+        nowCounts.enabledCount > 0 &&
+        (!nowEnableBtn || isDisabled(nowEnableBtn))
+      ) {
         await closeModal(curDlg);
         return {
           ok: true,
           state: 'enabled_all_now',
           enabledCount: nowCounts.enabledCount,
           disabledCount: 0,
-          detail: '已一键全部启用 Gemini 平台缺失的 ' + initialDisabled + ' 项 API（共 ' + nowCounts.enabledCount + ' 项已启用）'
-        };
-      }
-      if (!nowEnableBtn && /完成|done|关闭|close/i.test(findButtons(curDlg).map(labelOf).join(' '))) {
-        await closeModal(curDlg);
-        return {
-          ok: true,
-          state: 'enabled_all_now',
-          enabledCount: nowCounts.enabledCount,
-          disabledCount: nowCounts.disabledCount,
-          detail: '一键全部启用 API 已提交完成'
+          detail: '已一键全部启用 Gemini / Agent Platform 全部 ' + nowCounts.enabledCount + ' 项 API'
         };
       }
     }
@@ -3353,7 +3435,7 @@ export async function ensureGeminiPlatformAllApisEnabledOnce(
       ok: false,
       state: 'error',
       reason: 'timeout',
-      detail: '等待一键全部启用 API 超时（55 秒），请稍候点「继续」复检'
+      detail: '等待一键全部启用 API 超时（85 秒），请稍候点「继续」复检'
     };
   })()`)) as EnableAllApisOutcome
 }

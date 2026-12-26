@@ -241,6 +241,7 @@ export interface CloudDockPreloadApi {
     openOutputDir: (payload: VtSaOpenOutputDirPayload) => Promise<VtSaActionResult>
     openKeysConsole: (payload: VtSaOpenConsolePayload) => Promise<VtSaActionResult>
     testCall: (payload: VtSaTestCallPayload) => Promise<VtSaActionResult>
+    cancelTestCall: () => Promise<VtSaActionResult>
     copyForNewApi: (payload: VtSaCopyNewApiPayload) => Promise<VtSaCopyNewApiResult>
     removeRecord: (payload: VtSaRemoveRecordPayload) => Promise<VtSaActionResult>
     clearRecords: (payload: VtSaClearRecordsPayload) => Promise<VtSaActionResult>
@@ -517,6 +518,7 @@ export function createCloudDockPreloadApi(): CloudDockPreloadApi {
       openOutputDir: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openOutputDir, payload),
       openKeysConsole: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.openKeysConsole, payload),
       testCall: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.testCall, payload),
+      cancelTestCall: () => ipcRenderer.invoke(VT_SA_CHANNELS.cancelTestCall),
       copyForNewApi: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.copyForNewApi, payload),
       removeRecord: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.removeRecord, payload),
       clearRecords: (payload) => ipcRenderer.invoke(VT_SA_CHANNELS.clearRecords, payload),
