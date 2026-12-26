@@ -19,7 +19,16 @@ import {
 } from 'electron'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { copyFile, cp, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -56,7 +65,8 @@ import {
   minimizeCdpWindow,
   restoreAndFocusCdpWindow,
   setCdpWindowBounds,
-  waitForCdpBrowserWsUrl
+  waitForCdpBrowserWsUrl,
+  type CdpTargetInfo
 } from '../cdp-adapter'
 import { assertMainWindowSender } from '../ipc-guard'
 import { toggleTranslateCdpBrowser } from '../context-menu/cdp-translator'
@@ -81,7 +91,126 @@ const V10_IV = Buffer.alloc(16, 0x20)
 const WEBKIT_EPOCH_OFFSET_SEC = 11_644_473_600
 
 const DEFAULT_GOOGLE_SEARCH_MARKER = '.clouddock-default-search-google-v1'
+const LAST_TABS_FILE = '.clouddock-last-tabs.json'
+const MAX_RESTORED_TABS = 20
 const defaultSearchSetupInFlight = new Set<string>()
+
+function sanitizeRestorableTabUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim()
+  if (!/^https?:\/\//i.test(clean)) return null
+  try {
+    const parsed = new URL(clean)
+    const host = parsed.hostname.toLowerCase()
+    const path = parsed.pathname.toLowerCase()
+    const isRejectedOrCloudSignup =
+      (host === 'accounts.google.com' && path.includes('/signin/rejected')) ||
+      host === 'accounts.cloud.google.com' ||
+      clean.toLowerCase().includes('disallowed_useragent')
+    if (isRejectedOrCloudSignup) {
+      const cont = parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
+      if (cont && /^https?:\/\//i.test(cont)) return cont.trim()
+      return null
+    }
+    return clean
+  } catch {
+    return null
+  }
+}
+
+function dedupeRestorableUrls(rawList: unknown): string[] {
+  if (!Array.isArray(rawList)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of rawList) {
+    const clean = sanitizeRestorableTabUrl(item)
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+    if (out.length >= MAX_RESTORED_TABS) break
+  }
+  return out
+}
+
+function extractRestorableUrlsFromTargets(pages: CdpTargetInfo[]): string[] {
+  // Chromium /json/list 默认按最近创建倒序返回，反转后即可保持浏览器标签栏从左到右的自然顺序
+  const ordered = [...pages].reverse().map((p) => p.url)
+  return dedupeRestorableUrls(ordered)
+}
+
+function readSavedProfileTabs(profileDir: string): { exists: boolean; urls: string[] } {
+  const filePath = join(profileDir, LAST_TABS_FILE)
+  if (!existsSync(filePath)) return { exists: false, urls: [] }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { urls?: unknown }
+    if (!parsed || !Array.isArray(parsed.urls)) return { exists: false, urls: [] }
+    return { exists: true, urls: dedupeRestorableUrls(parsed.urls) }
+  } catch {
+    return { exists: false, urls: [] }
+  }
+}
+
+function writeSavedProfileTabs(profileDir: string, urls: string[]): void {
+  try {
+    mkdirSync(profileDir, { recursive: true })
+    const filePath = join(profileDir, LAST_TABS_FILE)
+    const tmpPath = `${filePath}.tmp.${process.pid}`
+    writeFileSync(
+      tmpPath,
+      JSON.stringify({ version: 1, urls: dedupeRestorableUrls(urls), updatedAt: Date.now() }, null, 2),
+      'utf8'
+    )
+    renameSync(tmpPath, filePath)
+  } catch {
+    // ignore disk write errors
+  }
+}
+
+/**
+ * 启动真内核前将 Default/Preferences 标记为正常退出且 restore_on_startup=5（新标签页），
+ * 防止 Chromium 自身脏崩溃缓存把已手动删除的旧标签页反复复活；关闭前留着的真实标签页完全由 .clouddock-last-tabs.json 精确接管恢复。
+ */
+function ensureCleanChromiumStartupPrefs(profileDir: string): void {
+  const prefsPath = join(profileDir, 'Default', 'Preferences')
+  if (!existsSync(prefsPath)) return
+  try {
+    const parsed = JSON.parse(readFileSync(prefsPath, 'utf8')) as Record<string, unknown>
+    let changed = false
+    const prof =
+      parsed.profile && typeof parsed.profile === 'object'
+        ? (parsed.profile as Record<string, unknown>)
+        : {}
+    if (prof.exit_type !== 'Normal') {
+      prof.exit_type = 'Normal'
+      changed = true
+    }
+    if (prof.exited_cleanly !== true) {
+      prof.exited_cleanly = true
+      changed = true
+    }
+    parsed.profile = prof
+
+    const sess =
+      parsed.session && typeof parsed.session === 'object'
+        ? (parsed.session as Record<string, unknown>)
+        : {}
+    if (sess.restore_on_startup !== 5) {
+      sess.restore_on_startup = 5
+      changed = true
+    }
+    parsed.session = sess
+
+    if (changed) {
+      const tmpPath = `${prefsPath}.cdtmp.${process.pid}`
+      writeFileSync(tmpPath, JSON.stringify(parsed), 'utf8')
+      renameSync(tmpPath, prefsPath)
+    }
+  } catch {
+    // ignore invalid or locked Preferences
+  }
+}
 
 /**
  * C++ 指纹内核（基于 ungoogled-chromium）出厂默认把搜索引擎设成 "No Search"（http://{searchTerms}）且不含 Google。
@@ -439,6 +568,8 @@ interface ActiveExternalInstance {
   emptyPagePolls: number
   closingAfterWindowClose: boolean
   syncDispatched: boolean
+  initialExpectedUrls: string[]
+  lastSavedTabsKey: string | null
 }
 
 let pendingMacActivationTimer: ReturnType<typeof setTimeout> | null = null
@@ -1651,6 +1782,27 @@ export function createAntiLeakModule(deps: {
     return { binaryPath, kernelMode, engineName, profileDir, isFpKernel }
   }
 
+  function recordLiveTabsForInstance(
+    inst: ActiveExternalInstance,
+    pages: CdpTargetInfo[]
+  ): void {
+    // pages.length === 0 代表窗口已被整体关闭（例如 macOS 点红叉），严禁覆盖为空列表，保留关闭前最后一刻的页面快照
+    if (pages.length === 0) return
+    const urls = extractRestorableUrlsFromTargets(pages)
+    // 刚启动前 4.5 秒内若初始网址还在导航/空白加载中，不误写空快照覆盖用户上次页面
+    if (
+      urls.length === 0 &&
+      inst.initialExpectedUrls.length > 0 &&
+      Date.now() - inst.launchedAt < 4500
+    ) {
+      return
+    }
+    const key = urls.join('\n')
+    if (key === inst.lastSavedTabsKey) return
+    writeSavedProfileTabs(inst.profileDir, urls)
+    inst.lastSavedTabsKey = key
+  }
+
   async function terminateExternalInstance(inst: ActiveExternalInstance): Promise<void> {
     inst.syncDispatched = true
     inst.closingAfterWindowClose = true
@@ -1659,6 +1811,11 @@ export function createAntiLeakModule(deps: {
       inst.pollTimer = null
     }
     if (inst.child.exitCode !== null || inst.child.killed) return
+    // 关闭浏览器前先实时抓一次当前留着的真实标签页（确保点关闭/全关/退出软件前刚关掉的标签绝不再复活）
+    const livePagesBeforeClose = await listCdpPageTargets(inst.cdpPort, 900).catch(() => [])
+    if (livePagesBeforeClose.length > 0) {
+      recordLiveTabsForInstance(inst, livePagesBeforeClose)
+    }
     await closeExternalBrowserViaCdp(inst.cdpPort, 2000).catch(() => false)
     await new Promise<void>((resolve) => {
       if (inst.child.exitCode !== null || inst.child.killed) {
@@ -3319,61 +3476,27 @@ export function createAntiLeakModule(deps: {
       }
     }
 
-    // 启动网址解析优先级（彻底移除旧版 sessions.json 残留标签回放，避免已关闭的十几个历史标签每次重开反复复活并打满渲染线程）：
-    // 1. 显式传入的 payload.urls（例如快捷网页 / 自动化打开指定页）
-    // 2. 该账号专属 accountMeta.startupUrls（新建/编辑环境时显式填写的网址，[] 表示仅开空白页）
-    // 3. 全局设置 defaultStartupUrls（留空 = 不自动打开网站，仅开新标签页）
-    const dedupeHttpUrls = (rawList: unknown): string[] => {
-      if (!Array.isArray(rawList)) return []
-      const seen = new Set<string>()
-      const out: string[] = []
-      for (const item of rawList) {
-        if (typeof item !== 'string') continue
-        const clean = item.trim()
-        if (!/^https?:\/\//i.test(clean)) continue
-        const key = clean.toLowerCase()
-        if (seen.has(key)) continue
-        seen.add(key)
-        out.push(clean)
-      }
-      return out
-    }
-
+    // 启动网址解析优先级（关闭时是什么页面，再次打开就是什么页面；绝不复活已删旧页，也不强制重置回默认页）：
+    // 1. 若有显式传入的 payload.urls（例如快捷网址/外部直达）：在已有上次记忆页面基础上追加该网址（无记忆则直接打开该网址）
+    // 2. 该真内核 Profile 关闭前真实留着的标签页快照（.clouddock-last-tabs.json）：
+    //    - 关窗前留着哪些网页 → 下次原封不动打开哪些网页；
+    //    - 关窗前已手动把全部网页关到只剩新标签页（urls: []） → 下次只开干净新标签页，不强塞默认页；
+    // 3. 首次打开该账号的新环境（尚无 .clouddock-last-tabs.json）：才使用账号专属 startupUrls 或全局 defaultStartupUrls。
     const metaStartup = db.accountMeta[sessionId]?.startupUrls
     const accountDefaultUrls = Array.isArray(metaStartup)
-      ? dedupeHttpUrls(metaStartup)
-      : dedupeHttpUrls(db.settings.defaultStartupUrls)
+      ? dedupeRestorableUrls(metaStartup)
+      : dedupeRestorableUrls(db.settings.defaultStartupUrls)
 
-    const sanitizedInputUrls = dedupeHttpUrls(
-      Array.isArray(payload.urls)
-        ? payload.urls
-            .map((raw) => {
-              if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return null
-              try {
-                const parsed = new URL(raw)
-                const host = parsed.hostname.toLowerCase()
-                const path = parsed.pathname.toLowerCase()
-                const isRejectedOrCloudSignup =
-                  (host === 'accounts.google.com' && path.includes('/signin/rejected')) ||
-                  host === 'accounts.cloud.google.com' ||
-                  raw.toLowerCase().includes('disallowed_useragent')
-                if (isRejectedOrCloudSignup) {
-                  const cont =
-                    parsed.searchParams.get('continue') || parsed.searchParams.get('continueUrl')
-                  if (cont && /^https?:\/\//i.test(cont)) {
-                    return cont
-                  }
-                  return null
-                }
-                return raw
-              } catch {
-                return null
-              }
-            })
-            .filter((u): u is string => Boolean(u))
-        : []
-    )
-    const urls = sanitizedInputUrls.length > 0 ? sanitizedInputUrls : accountDefaultUrls
+    const sanitizedInputUrls = dedupeRestorableUrls(payload.urls)
+    const savedTabs = readSavedProfileTabs(profileDir)
+    const urls =
+      sanitizedInputUrls.length > 0
+        ? savedTabs.exists && savedTabs.urls.length > 0
+          ? dedupeRestorableUrls([...savedTabs.urls, ...sanitizedInputUrls])
+          : sanitizedInputUrls
+        : savedTabs.exists
+          ? savedTabs.urls
+          : accountDefaultUrls
 
     const wantProxyMode: 'bridged' | 'direct' = proxy || killSwitchEnabled ? 'bridged' : 'direct'
 
@@ -3499,6 +3622,9 @@ export function createAntiLeakModule(deps: {
       )
     }
 
+    // 启动前确保 Chromium Preferences 为正常退出 + 不启用内置崩溃恢复，避免 Chromium 自行复活已手动关掉的历史标签
+    ensureCleanChromiumStartupPrefs(profileDir)
+
     const shouldMigrateLegacy = legacyCookiesToMigrate.length > 0
     if (shouldMigrateLegacy) {
       args.push('about:blank')
@@ -3544,7 +3670,9 @@ export function createAntiLeakModule(deps: {
         hasSeenPageTarget: false,
         emptyPagePolls: 0,
         closingAfterWindowClose: false,
-        syncDispatched: true
+        syncDispatched: true,
+        initialExpectedUrls: [...urls],
+        lastSavedTabsKey: savedTabs.exists ? savedTabs.urls.join('\n') : null
       }
 
       let pushedCookieCount = 0
@@ -3573,20 +3701,22 @@ export function createAntiLeakModule(deps: {
         void ensureDefaultGoogleSearchForFpProfile(cdpPort, profileDir)
       }
 
-      // 轻量级窗口存活监测（仅用浏览器级 Target.getTargets，0 网页附加、0 Cookie 轮询开销）：
-      // 当 macOS 点红叉关闭全部浏览器窗口（连续 2 次可见 page 归 0）后自动优雅退出空壳进程并更新中控台状态
+      // 轻量级窗口存活与标签快照同步（仅本地回环 /json/list，0 网页附加、0% CPU 开销）：
+      // 1. 每 2 秒静默记录当前真正打开的标签页到 .clouddock-last-tabs.json（仅内容变化时落盘），确保关闭什么页面再开就是什么页面；
+      // 2. macOS 点红叉关闭全部浏览器窗口（连续 2 次可见 page 归 0）后自动优雅退出空壳进程并保留关窗前的页面快照。
       let pollInFlight = false
       inst.pollTimer = setInterval(() => {
         if (pollInFlight || inst.closingAfterWindowClose || child.exitCode !== null || child.killed) {
           return
         }
         pollInFlight = true
-        void listCdpPageTargets(cdpPort, 1800)
+        void listCdpPageTargets(cdpPort, 1500)
           .then((pages) => {
             if (inst.closingAfterWindowClose) return
             if (pages.length > 0) {
               inst.hasSeenPageTarget = true
               inst.emptyPagePolls = 0
+              recordLiveTabsForInstance(inst, pages)
               return
             }
             if (inst.hasSeenPageTarget) {
@@ -3599,7 +3729,7 @@ export function createAntiLeakModule(deps: {
           .finally(() => {
             pollInFlight = false
           })
-      }, 5000)
+      }, 1200)
       inst.pollTimer.unref?.()
 
       const existingList = activeExternalInstances.get(sessionId) ?? []
