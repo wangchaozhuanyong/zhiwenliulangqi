@@ -186,6 +186,10 @@ export function createVtSaModule(deps: {
   let runningLoop = false
   let pendingCancelAfterWrite = false
 
+  function getAutoExportBaseDir(): string {
+    return process.platform === 'darwin' ? app.getPath('home') : app.getPath('desktop')
+  }
+
   function recordObservedConsoleEmail(email: string | null | undefined): void {
     if (!email || typeof email !== 'string') return
     const clean = email.trim().toLowerCase()
@@ -193,7 +197,7 @@ export function createVtSaModule(deps: {
     observedConsoleEmail = clean
     if (currentTask && !outputDirResetDone) {
       const nextOutDir = getAutoOutputDirPath(
-        app.getPath('desktop'),
+        getAutoExportBaseDir(),
         resolveCurrentExportEmailLabel(currentTask.sessionId, currentTask.accountName),
         currentTask.sessionId
       )
@@ -2153,9 +2157,9 @@ export function createVtSaModule(deps: {
     const keysUrl =
       currentTask.consoleKeysUrl || VT_SA_OFFICIAL_URLS.serviceAccountKeys(projectId, saEmail)
 
-    // 4a. 单项目与全自动批量模式统一零弹窗自动导出到 ~/Desktop/Vertex-JSON/<邮箱>/，重复邮箱文件夹将在新文件核验通过后覆盖保留最新
+    // 4a. 单项目与全自动批量模式统一零弹窗自动导出（macOS 落盘 ~/Vertex-JSON/<邮箱>/ 避开桌面 TCC 弹窗；Windows 落盘桌面 Vertex-JSON/<邮箱>/）
     const isAuto = currentTask.mode === 'auto_batch'
-    const desktopDir = app.getPath('desktop')
+    const exportBaseDir = getAutoExportBaseDir()
     const exportEmailLabel = resolveCurrentExportEmailLabel(
       currentTask.sessionId,
       currentTask.accountName
@@ -2163,7 +2167,7 @@ export function createVtSaModule(deps: {
     const outDir =
       outputDirResetDone && currentTask.outputDir
         ? currentTask.outputDir
-        : await ensureAutoOutputDir(desktopDir, exportEmailLabel, currentTask.sessionId)
+        : await ensureAutoOutputDir(exportBaseDir, exportEmailLabel, currentTask.sessionId)
     if (currentTask.outputDir !== outDir) {
       updateTask({ outputDir: outDir })
     }
@@ -2186,7 +2190,7 @@ export function createVtSaModule(deps: {
     pushTimeline(
       'prepare_and_create',
       'info',
-      `已自动定位桌面导出路径：Vertex-JSON/${exportEmailLabel}/${targetPrep.fileName}`
+      `已自动定位导出路径：Vertex-JSON/${exportEmailLabel}/${targetPrep.fileName}`
     )
 
     // 4b. 发起写入前再强校验一次锁定的标签页与官方控制台域
@@ -2381,10 +2385,10 @@ export function createVtSaModule(deps: {
       return false
     }
 
-    // 5c. 若桌面 Vertex-JSON/<邮箱> 文件夹存在旧文件，本次首个文件核验通过后先清理旧文件实现覆盖保留最新，再原子 0600 写入
+    // 5c. 若 Vertex-JSON/<邮箱> 文件夹存在旧文件，本次首个文件核验通过后先清理旧文件实现覆盖保留最新，再原子 0600 写入
     if (!outputDirResetDone) {
       const cleaned = await clearExistingEmailFolderContents(
-        desktopDir,
+        exportBaseDir,
         outDir,
         downloadOutcome.tempPath
       )
@@ -2936,7 +2940,7 @@ export function createVtSaModule(deps: {
     }
 
     const initialExportEmailLabel = resolveCurrentExportEmailLabel(sessionId, locked.accountName)
-    const outputDir = getAutoOutputDirPath(app.getPath('desktop'), initialExportEmailLabel, sessionId)
+    const outputDir = getAutoOutputDirPath(getAutoExportBaseDir(), initialExportEmailLabel, sessionId)
 
     updateTask({
       accountName: locked.accountName,
@@ -2947,7 +2951,7 @@ export function createVtSaModule(deps: {
     pushTimeline(
       'lock_target',
       'ok',
-      `已锁定账号「${locked.accountName}」，JSON 将自动导出至桌面 Vertex-JSON/${initialExportEmailLabel}/（重复则覆盖保留最新）`
+      `已锁定账号「${locked.accountName}」，JSON 将自动导出至 ${process.platform === 'darwin' ? '~/Vertex-JSON/' : '桌面 Vertex-JSON/'}${initialExportEmailLabel}/（重复则覆盖保留最新）`
     )
 
     void runPipelineFromCurrentState()
@@ -3287,12 +3291,38 @@ export function createVtSaModule(deps: {
     const missingBySession = new Map<string, Set<string>>()
     let remainingCount = 0
 
+    const desktopVertexPrefix =
+      process.platform === 'darwin'
+        ? `${normalize(app.getPath('desktop'))}/Vertex-JSON/`
+        : ''
+    const homeVertexPrefix =
+      process.platform === 'darwin'
+        ? `${normalize(app.getPath('home'))}/Vertex-JSON/`
+        : ''
+    const migratedPaths = new Map<string, string>()
+
     for (const sid of targetSessionIds) {
       const list = db.vtSaRecords[sid]
       if (!Array.isArray(list) || list.length === 0) continue
       for (const rec of list) {
+        let checkPath = rec.filePath
+        // macOS 旧记录若指向 ~/Desktop/Vertex-JSON/，优先检查 ~/Vertex-JSON/ 避免触发系统桌面隐私弹窗
+        if (desktopVertexPrefix && normalize(rec.filePath).startsWith(desktopVertexPrefix)) {
+          const candidateHomePath = `${homeVertexPrefix}${normalize(rec.filePath).slice(desktopVertexPrefix.length)}`
+          try {
+            await access(candidateHomePath, constants.F_OK)
+            migratedPaths.set(rec.filePath, candidateHomePath)
+            checkPath = candidateHomePath
+            remainingCount += 1
+            continue
+          } catch {
+            // 若主目录尚未迁移则跳过对 Desktop 的自动探测，交由用户显式操作处理，避免每次启动弹权限框
+            remainingCount += 1
+            continue
+          }
+        }
         try {
-          await access(rec.filePath, constants.F_OK)
+          await access(checkPath, constants.F_OK)
           remainingCount += 1
         } catch {
           let set = missingBySession.get(sid)
@@ -3305,16 +3335,22 @@ export function createVtSaModule(deps: {
       }
     }
 
-    if (missingBySession.size === 0) {
+    if (missingBySession.size === 0 && migratedPaths.size === 0) {
       return { ok: true, removedCount: 0, remainingCount }
     }
 
     let removedCount = 0
     await deps.storage.mutate((draft) => {
-      for (const [sid, missingPaths] of missingBySession.entries()) {
+      for (const sid of targetSessionIds) {
         const list = draft.vtSaRecords[sid]
         if (!Array.isArray(list)) continue
-        const kept = list.filter((r) => !missingPaths.has(r.filePath))
+        const missingPaths = missingBySession.get(sid)
+        const kept = list
+          .filter((r) => !missingPaths?.has(r.filePath))
+          .map((r) => {
+            const nextPath = migratedPaths.get(r.filePath)
+            return nextPath ? { ...r, filePath: nextPath } : r
+          })
         removedCount += list.length - kept.length
         if (kept.length === 0) {
           delete draft.vtSaRecords[sid]
@@ -3323,7 +3359,7 @@ export function createVtSaModule(deps: {
         }
       }
     })
-    if (removedCount > 0) {
+    if (removedCount > 0 || migratedPaths.size > 0) {
       broadcastRecords()
     }
     return { ok: true, removedCount, remainingCount }
