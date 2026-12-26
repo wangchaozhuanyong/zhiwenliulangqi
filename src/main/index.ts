@@ -5,7 +5,7 @@ import { isExtensionCaptureBusy } from './extensions/shims'
 import { isExtensionSessionUnavailable } from './extensions/runtime/lifecycle'
 import { isUpdatePreparing, isUpdateInstalling, trackUpdateWork } from './updatePreparation'
 import { app, shell, BrowserWindow, Menu, webContents, dialog, session, screen } from 'electron'
-import { appendFileSync, mkdirSync, statSync, truncateSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'fs'
 import { join } from 'path'
 import { electronApp, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -126,6 +126,22 @@ if (isolatedUserData) {
 } else {
   // 固定 userData 目录名，确保开发启动与正式打包安装版（修改品牌名后）无损继承同一份账号/代理/登录态数据
   app.setPath('userData', join(app.getPath('appData'), 'multi-session-browser'))
+}
+
+// macOS 免系统钥匙串密码弹窗：当本地数据库不存在或已无旧版 Keychain enc: 密文时，
+// 启用 use-mock-keychain，彻底避免每次更新/重开软件弹出输入电脑密码；
+// 所有敏感数据（代理密码 / 2FA / 银行卡 / Telegram Token）均由 0o600 本地 AES-256-GCM 密钥库保护。
+if (process.platform === 'darwin') {
+  try {
+    const dbPath = join(app.getPath('userData'), 'clouddock-db.json')
+    const hasLegacyKeychainEnc =
+      existsSync(dbPath) && readFileSync(dbPath, 'utf8').includes('"enc:')
+    if (!hasLegacyKeychainEnc) {
+      app.commandLine.appendSwitch('use-mock-keychain')
+    }
+  } catch {
+    app.commandLine.appendSwitch('use-mock-keychain')
+  }
 }
 
 // 主进程全局未捕获异常兜底：脱敏落盘至 userData/main-errors.log（上限 2MB、0o600），

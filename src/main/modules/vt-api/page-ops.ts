@@ -383,7 +383,7 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       const pendingDeleteRe =
         /(?:已被?|已)?(?:标记为|標記為|安排|计划|計劃|等待)?待[删刪]除|即将[删刪]除|即將刪除|正在[删刪]除|计划[删刪]除|計劃刪除|pending\\s*delet(?:ion|e)?|scheduled\\s*for\\s*deletion|marked\\s*for\\s*deletion|delete[_\\s-]*requested/i;
       const violatedRe =
-        /违反.*(?:政策|条款|服务条款|规定)|違反.*(?:政策|條款|服務條款|規定)|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)|suspended|policy\\s*violation|violat(?:ed|ing|ion)\\s*(?:google|cloud|terms|policy)|terms\\s*of\\s*service\\s*violation|appeal\\s*suspension|提交申诉|提交申訴/i;
+        /违反.*(?:政策|条款|服务条款|规定)|違反.*(?:政策|條款|服務條款|規定)|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)|已[发發]出?警告|违[规規]警告|提出申诉|提出申訴|suspended|policy\\s*violation|violat(?:ed|ing|ion)\\s*(?:google|cloud|terms|policy)|terms\\s*of\\s*service\\s*violation|appeal\\s*suspension|\\bwarned\\b|\\bappeal\\b|提交申诉|提交申訴/i;
       if (pendingDeleteRe.test(checkBlob)) {
         const pm =
           extractBlob.match(
@@ -398,11 +398,11 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
         };
       } else if (violatedRe.test(checkBlob)) {
         const reasonRe =
-          /(?:违反[^。；\\n]{0,40}|違反[^。；\\n]{0,40}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)[^。；\\n]{0,30}|suspended[^.\\n]{0,40}|policy\\s*violation[^.\\n]{0,40})/i;
+          /(?:违反[^。；\\n]{0,40}|違反[^。；\\n]{0,40}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁|关闭|關閉)[^。；\\n]{0,30}|已[发發]出?警告[^。；\\n]{0,20}|suspended[^.\\n]{0,40}|policy\\s*violation[^.\\n]{0,40}|\\bwarned\\b(?:\\s+appeal)?|\\bappeal\\b)/i;
         const m = extractBlob.match(reasonRe) || checkBlob.match(reasonRe);
         healthHints[pid] = {
           status: 'violated',
-          reason: (m ? m[0] : '项目已暂停或违反政策').trim().slice(0, 80)
+          reason: (m ? (/^(?:warned|appeal)/i.test(m[0]) ? '违规警告（Warned / Appeal）' : m[0]) : '项目已暂停或违反政策').trim().slice(0, 80)
         };
       }
     };
@@ -3043,7 +3043,7 @@ export async function shutDownProjectOnce(
     if (/(?:已被?(?:标记为|標記為|安排)?)?待[删刪]除|计划于|pending\\s*deletion|scheduled\\s*to\\s*be\\s*deleted|marked\\s*for\\s*deletion|恢复此项目|恢復此專案|restore\\s*this\\s*project/i.test(bodyText)) {
       return { ok: true, alreadyPendingDelete: true, detail: '项目 ' + targetPid + ' 已处于待删除状态' };
     }
-    if (/you do not have sufficient permissions|permission denied|您没有足够的权限|无权访问/i.test(bodyText)) {
+    if (/you do not have sufficient permissions|insufficient permissions|permission denied|您没有足够的权限|无权访问/i.test(bodyText)) {
       return { ok: false, reason: 'permission_denied', detail: '当前账号无权关闭删除项目 ' + targetPid };
     }
 
@@ -3099,7 +3099,7 @@ export async function shutDownProjectOnce(
     for (let w = 0; w < 8; w += 1) {
       const cBtns = [...dlg.querySelectorAll('button')]
         .filter(isVisible)
-        .filter((b) => /^(?:关闭|關閉|停用|删除|刪除|确认关闭|shut\\s*down|delete|confirm)$/i.test(labelOf(b)));
+        .filter((b) => /^(?:关闭|關閉|停用|删除|刪除|确认关闭|仍然关闭|强制关闭|shut\\s*down(?:\\s*anyway|\\s*project)?|delete(?:\\s*project)?|confirm)$/i.test(labelOf(b)));
       confirmBtn = cBtns.find((b) => !isDisabled(b)) || null;
       if (confirmBtn) break;
       await sleep(300);

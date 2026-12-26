@@ -75,6 +75,8 @@ export function extractAccountIdFromEmail(email: string): string {
 /** 构造服务账号相关官方 Google Cloud Console HTTPS 地址（统一 &hl=en，避免中英切换触发整页重载且确保双角色 100% 可检索） */
 export const VT_SA_OFFICIAL_URLS = {
   resourceManager: (): string => 'https://console.cloud.google.com/cloud-resource-manager?hl=en',
+  projectSettings: (projectId: string): string =>
+    `https://console.cloud.google.com/iam-admin/settings?project=${encodeURIComponent(projectId)}&hl=en`,
   vertexApiLibrary: (projectId: string): string =>
     `https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=${encodeURIComponent(projectId)}&hl=en`,
   billingProjects: (): string => 'https://console.cloud.google.com/billing/projects?hl=en',
@@ -572,7 +574,7 @@ function classifyVertexError(httpStatus: number, rawMessage: string): VtSaCallEr
 }
 
 function shortModelTag(model: string): string {
-  return model.replace(/^gemini-4-/i, '')
+  return model.replace(/^gemini-4-/i, '').replace(/^gemini-/i, '')
 }
 
 /**

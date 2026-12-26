@@ -284,11 +284,12 @@ export const VT_SA_DEFAULT_ACCOUNT_ID = 'vertex-sa'
 export const VT_SA_DEFAULT_ROLE = 'roles/aiplatform.user'
 export const VT_SA_CONSUMER_ROLE = 'roles/serviceusage.serviceUsageConsumer'
 export const VT_SA_REQUIRED_ROLES = [VT_SA_DEFAULT_ROLE, VT_SA_CONSUMER_ROLE] as const
-export const VT_SA_DEFAULT_CALL_REGION = 'global'
+export const VT_SA_DEFAULT_CALL_REGION = 'eu'
 export const VT_SA_DEFAULT_CALL_MODEL = 'gemini-4-carbon'
 export const VT_SA_DEFAULT_TEST_MODELS = [
   'gemini-4-carbon',
   'gemini-4-argon',
   'gemini-4-neon',
-  'gemini-4-hydrogen'
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash'
 ] as const

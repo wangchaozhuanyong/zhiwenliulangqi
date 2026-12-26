@@ -1269,7 +1269,7 @@ export async function inspectBillingProjectsPage(
       );
       const violMatch = !pendingDelete
         ? nonBillingRow.match(
-            /(?:违反[^。；|]{0,36}|違反[^。；|]{0,36}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁)[^。；|]{0,24}|suspended[^.|]{0,36}|policy\\s*violation[^.|]{0,36})/i
+            /(?:违反[^。；|]{0,36}|違反[^。；|]{0,36}|已被?(?:暂停|暫停|停止|挂起|掛起|停用|禁用|禁止|冻结|凍結|封禁)[^。；|]{0,24}|已[发發]出?警告[^。；|]{0,20}|suspended[^.|]{0,36}|policy\\s*violation[^.|]{0,36}|\\bwarned\\b(?:\\s+appeal)?|\\bappeal\\b)/i
           )
         : null;
       const violated = Boolean(violMatch);

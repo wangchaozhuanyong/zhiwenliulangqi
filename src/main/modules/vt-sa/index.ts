@@ -380,59 +380,65 @@ export function createVtSaModule(deps: {
     }
   }
 
-  /** 检出已暂停 / 停用 / 违规等无法使用的项目时，弹 1 次原生确认框供用户一键关闭删除或跳过过滤 */
+  /** 检出已暂停 / 警告 / 停用 / 违规等无法使用的项目时，自动（全自动模式）或经确认后逐个打开设置页关闭删除 */
   async function handleViolatedProjectsCleanup(
     violatedList: Array<{ projectId: string; name: string; reason: string }>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts?: { autoConfirm?: boolean }
   ): Promise<{ ok: boolean; deletedIds: Set<string> }> {
     const deletedIds = new Set<string>()
     if (violatedList.length === 0) return { ok: true, deletedIds }
-    const mainWin = deps.getMainWindow()
-    if (!mainWin || mainWin.isDestroyed()) {
-      pauseTask('tab_closed', '主窗口不可用')
-      return { ok: false, deletedIds }
-    }
-    const listDetail = violatedList
-      .map((v, i) => `${i + 1}. ${v.name}（${v.projectId}）\n   状态：${v.reason}`)
-      .join('\n')
-    const confirmRes = await dialog.showMessageBox(mainWin, {
-      type: 'warning',
-      title: '检测到已暂停 / 异常的 Google Cloud 项目',
-      message: `自动巡检发现 ${violatedList.length} 个已暂停 / 停用 / 违规项目（无法正常使用），是否由脚本自动关闭删除？`,
-      detail: `${listDetail}\n\n说明：已处于「待删除」状态的项目无需再删，脚本已自动跳过。确认后脚本将自动打开上述异常项目设置页并填入项目 ID 执行关闭删除（Google 提供 30 天可恢复期），随后自动从健康项目继续生成 Vertex 服务账号 JSON。`,
-      buttons: ['自动删除以上异常项目并继续', '跳过删除，仅使用健康项目', '取消任务'],
-      defaultId: 0,
-      cancelId: 2,
-      noLink: true
-    })
 
-    if (signal.aborted || !currentTask) return { ok: false, deletedIds }
-    if (confirmRes.response === 2) {
-      cancelCurrentTask('用户取消处理异常 Google Cloud 项目')
-      return { ok: false, deletedIds }
+    let shouldDelete = Boolean(opts?.autoConfirm)
+    if (!shouldDelete) {
+      const mainWin = deps.getMainWindow()
+      if (!mainWin || mainWin.isDestroyed()) {
+        pauseTask('tab_closed', '主窗口不可用')
+        return { ok: false, deletedIds }
+      }
+      const listDetail = violatedList
+        .map((v, i) => `${i + 1}. ${v.name}（${v.projectId}）\n   状态：${v.reason}`)
+        .join('\n')
+      const confirmRes = await dialog.showMessageBox(mainWin, {
+        type: 'warning',
+        title: '检测到已暂停 / 警告 / 异常的 Google Cloud 项目',
+        message: `自动巡检发现 ${violatedList.length} 个已暂停 / 违规警告项目（无法正常使用），是否由脚本自动关闭删除？`,
+        detail: `${listDetail}\n\n说明：已处于「待删除」状态的项目无需再删，脚本已自动跳过。确认后脚本将自动打开上述异常项目设置页并填入项目 ID 执行关闭删除（Google 提供 30 天可恢复期），随后自动从健康项目继续生成 Vertex 服务账号 JSON。`,
+        buttons: ['自动删除以上异常项目并继续', '跳过删除，仅使用健康项目', '取消任务'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      })
+
+      if (signal.aborted || !currentTask) return { ok: false, deletedIds }
+      if (confirmRes.response === 2) {
+        cancelCurrentTask('用户取消处理异常 Google Cloud 项目')
+        return { ok: false, deletedIds }
+      }
+      shouldDelete = confirmRes.response === 0
     }
 
-    if (confirmRes.response === 0) {
+    if (shouldDelete) {
       for (let i = 0; i < violatedList.length; i += 1) {
         if (signal.aborted || !currentTask) return { ok: false, deletedIds }
         const vp = violatedList[i]
         pushTimeline(
           'lock_target',
-          'info',
-          `正在自动关闭删除异常项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+          'warn',
+          `检测到违规/警告项目（${i + 1}/${violatedList.length}）：${vp.projectId}（${vp.reason}），正在自动关闭删除…`
         )
         updateTask({
-          statusMessage: `正在自动关闭删除异常项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
+          statusMessage: `正在优先自动关闭删除违规项目（${i + 1}/${violatedList.length}）：${vp.projectId}…`
         })
         const navSet = await guard.navigateLockedTab(
-          VT_OFFICIAL_URLS.projectSettings(vp.projectId),
+          VT_SA_OFFICIAL_URLS.projectSettings(vp.projectId),
           signal
         )
         if (!navSet.ok) {
-          pushTimeline('lock_target', 'warn', `打开异常项目 ${vp.projectId} 设置页失败，跳过继续`)
+          pushTimeline('lock_target', 'warn', `打开违规项目 ${vp.projectId} 设置页失败，跳过继续`)
           continue
         }
-        await abortableSleep(1500, signal)
+        await abortableSleep(1800, signal)
         if (signal.aborted || !currentTask) return { ok: false, deletedIds }
         const delReady = guard.assertReadyForAction({
           requireOfficialConsole: true,
@@ -448,13 +454,13 @@ export function createVtSaModule(deps: {
           pushTimeline(
             'lock_target',
             'ok',
-            delRes.detail || `已自动关闭删除异常项目 ${vp.projectId}`
+            delRes.detail || `已自动关闭删除违规项目 ${vp.projectId}`
           )
         } else {
           pushTimeline(
             'lock_target',
             'warn',
-            `异常项目 ${vp.projectId} 自动删除未完成（${delRes.detail || delRes.reason}），已过滤跳过`
+            `违规项目 ${vp.projectId} 自动删除未完成（${delRes.detail || delRes.reason}），已过滤跳过`
           )
         }
       }
@@ -696,58 +702,8 @@ export function createVtSaModule(deps: {
     > => {
       const pendingDeleteIds = new Set<string>()
       const violatedMap = new Map<string, { projectId: string; name: string; reason: string }>()
+      const mergedMap = new Map<string, { projectId: string; name: string; billingLinked: boolean }>()
 
-      // 1. 优先读 /billing/projects（可直接识别结算是否关联与待删除/异常态）
-      let billingSnap = null as Awaited<ReturnType<typeof inspectBillingProjectsPage>> | null
-      for (let attempt = 0; attempt <= READ_RETRY_LIMIT; attempt += 1) {
-        if (signal.aborted) return { ok: false }
-        const nav = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.billingProjects(), signal)
-        if (!nav.ok) {
-          pauseTask(mapGuardReason(nav.reason), nav.detail)
-          return { ok: false }
-        }
-        await abortableSleep(1900, signal)
-        if (signal.aborted) return { ok: false }
-        const ready = guard.assertReadyForAction({ requireOfficialConsole: true })
-        if (!ready.ok) {
-          pauseTask(mapGuardReason(ready.reason), ready.detail)
-          return { ok: false }
-        }
-        billingSnap = await inspectBillingProjectsPage(ready.wc)
-        recordObservedConsoleEmail(billingSnap.loggedInEmail)
-        if (billingSnap.needMfa) {
-          pauseTask('mfa_required')
-          return { ok: false }
-        }
-        if (billingSnap.needLogin) {
-          pauseTask('login_required')
-          return { ok: false }
-        }
-        if (!billingSnap.loading && billingSnap.projects.length >= targetCount) break
-        if (!billingSnap.loading && billingSnap.projects.length > 0 && attempt >= 1) break
-        if (attempt < READ_RETRY_LIMIT) await abortableSleep(1600, signal)
-      }
-
-      const activeFromBilling: Array<{ projectId: string; name: string; billingLinked: boolean }> = []
-      for (const p of billingSnap?.projects ?? []) {
-        if (p.pendingDelete) {
-          pendingDeleteIds.add(p.projectId)
-          continue
-        }
-        if (p.violated) {
-          violatedMap.set(p.projectId, {
-            projectId: p.projectId,
-            name: p.name,
-            reason: p.violationReason || '项目已暂停/停用或违反政策'
-          })
-          continue
-        }
-        activeFromBilling.push({
-          projectId: p.projectId,
-          name: p.name,
-          billingLinked: p.billingLinked
-        })
-      }
       const sortBatchProjects = (
         list: Array<{ projectId: string; name: string; billingLinked: boolean }>
       ): void => {
@@ -760,100 +716,125 @@ export function createVtSaModule(deps: {
           return aIsGenLang - bIsGenLang
         })
       }
-      if (activeFromBilling.length >= targetCount) {
-        sortBatchProjects(activeFromBilling)
-        return {
-          ok: true,
-          projects: activeFromBilling,
-          violated: [...violatedMap.values()],
-          pendingDeleteIds
-        }
-      }
 
-      // 2. 兜底读 /cloud-resource-manager + 项目选择器，合并补全尚未出现在结算页的健康项目，同时同步过滤异常/待删除项
+      // 1. 始终先巡检 /cloud-resource-manager（只有资源管理器页完整展示 Warned / Appeal / Suspended / Pending deletion 违规状态！）
+      let rmSnap = null as Awaited<ReturnType<typeof inspectProjectsOnConsole>> | null
       const navRm = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.resourceManager(), signal)
       if (!navRm.ok) {
-        if (activeFromBilling.length > 0) {
-          sortBatchProjects(activeFromBilling)
-          return {
-            ok: true,
-            projects: activeFromBilling,
-            violated: [...violatedMap.values()],
-            pendingDeleteIds
-          }
-        }
         pauseTask(mapGuardReason(navRm.reason), navRm.detail)
         return { ok: false }
       }
-      await abortableSleep(1800, signal)
+      await abortableSleep(2000, signal)
       if (signal.aborted) return { ok: false }
-      const readyRm = guard.assertReadyForAction({ requireOfficialConsole: true })
-      if (!readyRm.ok) {
-        if (activeFromBilling.length > 0) {
-          sortBatchProjects(activeFromBilling)
-          return {
-            ok: true,
-            projects: activeFromBilling,
-            violated: [...violatedMap.values()],
-            pendingDeleteIds
+
+      for (let rmAttempt = 0; rmAttempt < 4; rmAttempt += 1) {
+        if (signal.aborted) return { ok: false }
+        const readyRm = guard.assertReadyForAction({ requireOfficialConsole: true })
+        if (!readyRm.ok) {
+          pauseTask(mapGuardReason(readyRm.reason), readyRm.detail)
+          return { ok: false }
+        }
+        rmSnap = await inspectProjectsOnConsole(readyRm.wc)
+        recordObservedConsoleEmail(rmSnap.loggedInEmail)
+        if (rmSnap.needMfa) {
+          pauseTask('mfa_required')
+          return { ok: false }
+        }
+        if (rmSnap.needLogin) {
+          pauseTask('login_required')
+          return { ok: false }
+        }
+        if (!rmSnap.loading && rmSnap.projects.length > 0) break
+        if (rmAttempt < 3) await abortableSleep(1300, signal)
+      }
+
+      if (rmSnap && rmSnap.projects.length === 0) {
+        const readySw = guard.assertReadyForAction({ requireOfficialConsole: true })
+        if (readySw.ok) {
+          const opened = await openProjectSwitcherReadOnly(readySw.wc)
+          if (opened) {
+            await abortableSleep(1400, signal)
+            const r2 = guard.assertReadyForAction({ requireOfficialConsole: true })
+            if (r2.ok) {
+              rmSnap = await inspectProjectsOnConsole(r2.wc)
+              recordObservedConsoleEmail(rmSnap.loggedInEmail)
+            }
           }
         }
-        pauseTask(mapGuardReason(readyRm.reason), readyRm.detail)
-        return { ok: false }
       }
-      let rmSnap = await inspectProjectsOnConsole(readyRm.wc)
-      recordObservedConsoleEmail(rmSnap.loggedInEmail)
-      if (rmSnap.needMfa) {
-        pauseTask('mfa_required')
-        return { ok: false }
-      }
-      if (rmSnap.needLogin) {
-        pauseTask('login_required')
-        return { ok: false }
-      }
-      if (rmSnap.projects.length === 0) {
-        const opened = await openProjectSwitcherReadOnly(readyRm.wc)
-        if (opened) {
-          await abortableSleep(1400, signal)
-          const r2 = guard.assertReadyForAction({ requireOfficialConsole: true })
-          if (r2.ok) {
-            rmSnap = await inspectProjectsOnConsole(r2.wc)
-            recordObservedConsoleEmail(rmSnap.loggedInEmail)
-          }
-        }
-      }
-      const mergedMap = new Map<string, { projectId: string; name: string; billingLinked: boolean }>()
-      for (const p of activeFromBilling) {
-        mergedMap.set(p.projectId, {
-          projectId: p.projectId,
-          name: p.name,
-          billingLinked: p.billingLinked
-        })
-      }
-      for (const p of rmSnap.projects) {
-        const hint = rmSnap.projectHealthHints[p.projectId]
+
+      for (const p of rmSnap?.projects ?? []) {
+        const hint = rmSnap?.projectHealthHints[p.projectId]
         if (hint?.status === 'pending_delete') {
           pendingDeleteIds.add(p.projectId)
-          mergedMap.delete(p.projectId)
           continue
         }
         if (hint?.status === 'violated') {
           violatedMap.set(p.projectId, {
             projectId: p.projectId,
             name: p.name,
-            reason: hint.reason || '项目已暂停/停用或违反政策'
+            reason: hint.reason || '项目存在违规警告或已暂停'
           })
-          mergedMap.delete(p.projectId)
           continue
         }
-        if (!mergedMap.has(p.projectId)) {
-          mergedMap.set(p.projectId, {
-            projectId: p.projectId,
-            name: p.name,
-            billingLinked: false
-          })
+        mergedMap.set(p.projectId, {
+          projectId: p.projectId,
+          name: p.name,
+          billingLinked: false
+        })
+      }
+
+      // 2. 再读 /billing/projects 补全结算关联标记（若资源管理器已判定违规/待删，绝不回加到健康列表）
+      const navBilling = await guard.navigateLockedTab(VT_SA_OFFICIAL_URLS.billingProjects(), signal)
+      if (navBilling.ok) {
+        await abortableSleep(1900, signal)
+        if (!signal.aborted) {
+          let billingSnap = null as Awaited<ReturnType<typeof inspectBillingProjectsPage>> | null
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (signal.aborted) return { ok: false }
+            const ready = guard.assertReadyForAction({ requireOfficialConsole: true })
+            if (!ready.ok) break
+            billingSnap = await inspectBillingProjectsPage(ready.wc)
+            recordObservedConsoleEmail(billingSnap.loggedInEmail)
+            if (billingSnap.needMfa) {
+              pauseTask('mfa_required')
+              return { ok: false }
+            }
+            if (billingSnap.needLogin) {
+              pauseTask('login_required')
+              return { ok: false }
+            }
+            if (!billingSnap.loading && billingSnap.projects.length > 0) break
+            if (attempt < 2) await abortableSleep(1300, signal)
+          }
+
+          for (const p of billingSnap?.projects ?? []) {
+            if (p.pendingDelete || pendingDeleteIds.has(p.projectId)) {
+              pendingDeleteIds.add(p.projectId)
+              mergedMap.delete(p.projectId)
+              continue
+            }
+            if (p.violated || violatedMap.has(p.projectId)) {
+              if (!violatedMap.has(p.projectId)) {
+                violatedMap.set(p.projectId, {
+                  projectId: p.projectId,
+                  name: p.name,
+                  reason: p.violationReason || '项目已暂停/停用或违反政策'
+                })
+              }
+              mergedMap.delete(p.projectId)
+              continue
+            }
+            const prev = mergedMap.get(p.projectId)
+            mergedMap.set(p.projectId, {
+              projectId: p.projectId,
+              name: prev?.name || p.name,
+              billingLinked: Boolean(prev?.billingLinked || p.billingLinked)
+            })
+          }
         }
       }
+
       const mergedList = [...mergedMap.values()]
       sortBatchProjects(mergedList)
       return {
@@ -875,12 +856,12 @@ export function createVtSaModule(deps: {
       )
     }
     if (initial.violated.length > 0) {
-      // 全自动模式严格零弹窗：自动过滤跳过异常/暂停项目，直接用健康项目或新建项目继续，绝不打断等待人工点击
-      pushTimeline(
-        'lock_target',
-        'warn',
-        `已自动跳过 ${initial.violated.length} 个已暂停/异常项目（${initial.violated.map((v) => v.projectId).join(', ')}），仅使用健康项目继续全自动生成`
-      )
+      // 优先全自动关闭删除所有违规 / 警告（Warned/Appeal）/ 暂停项目，绝不弹窗阻塞，清理完毕再使用健康项目继续
+      const cleanup = await handleViolatedProjectsCleanup(initial.violated, signal, { autoConfirm: true })
+      if (!cleanup.ok || signal.aborted || !currentTask) return false
+      for (const vp of initial.violated) {
+        skippedUnusableProjects.add(vp.projectId)
+      }
     }
 
     const planned = [...currentTask.plannedProjectIds]
@@ -2471,7 +2452,7 @@ export function createVtSaModule(deps: {
         statusMessage:
           currentTask.mode === 'auto_batch'
             ? `已完成 ${nextDelivered.length}/${currentTask.targetCount} 份 JSON：${record.fileName}`
-            : `已导出至 Vertex-JSON/${exportEmailLabel}/${record.fileName}，准备自动测通 4 个 Gemini 4 模型…`
+            : `已导出至 Vertex-JSON/${exportEmailLabel}/${record.fileName}，准备自动测通 5 个模型（Gemini 4 + 3.8 Flash）…`
       })
       return true
     }
@@ -2502,7 +2483,7 @@ export function createVtSaModule(deps: {
       currentStep: 'verify_call',
       currentIndex: list.length,
       targetCount: list.length,
-      statusMessage: `已交付 ${list.length} 份 JSON，正在按 New-API 协议实测 4 个 Gemini 4 模型（carbon / argon / neon / hydrogen）…`
+      statusMessage: `已交付 ${list.length} 份 JSON，正在按 New-API 协议实测 5 个模型（carbon / argon / neon / hydrogen / 3.8-flash）…`
     })
 
     await deps.proxyBridge.applyForSession(currentTask.sessionId).catch(() => undefined)
@@ -2550,10 +2531,10 @@ export function createVtSaModule(deps: {
         pushTimeline(
           'verify_call',
           'info',
-          `${rec.projectId} 刚授予 IAM 角色等待 Google 同步生效（第 ${iamRetry + 1}/${iamRetryDelaysMs.length} 次，${waitSec} 秒后复测 4 模型）`
+          `${rec.projectId} 刚授予 IAM 角色等待 Google 同步生效（第 ${iamRetry + 1}/${iamRetryDelaysMs.length} 次，${waitSec} 秒后复测 5 模型）`
         )
         updateTask({
-          statusMessage: `${rec.projectId} IAM 角色同步中（等待 ${waitSec} 秒后自动复测 4 模型）…`
+          statusMessage: `${rec.projectId} IAM 角色同步中（等待 ${waitSec} 秒后自动复测 5 模型）…`
         })
         await abortableSleep(iamRetryDelaysMs[iamRetry], signal)
         if (signal.aborted) break
@@ -2566,6 +2547,42 @@ export function createVtSaModule(deps: {
           fetcher,
           onProgress
         })
+      }
+
+      // 若默认 eu 区域遇到节点 429 或区域结算 403（非条款封禁），自动补测 global 一次并保留通过模型更多的区域结果
+      if (!callResult.passed && !signal.aborted) {
+        const detailsBlob = (callResult.modelResults || []).map((m) => m.summary).join(' ') + ' ' + callResult.summary
+        const isPolicyTermsRejection = /terms of use and policies|政策\/风控拦截/i.test(detailsBlob)
+        const shouldTryFallbackRegion =
+          !isPolicyTermsRejection &&
+          (callResult.category === 'rate_limit' || callResult.category === 'billing')
+        const fallbackRegion = VT_SA_DEFAULT_CALL_REGION === 'eu' ? 'global' : 'eu'
+        if (shouldTryFallbackRegion) {
+          pushTimeline(
+            'verify_call',
+            'info',
+            `${rec.projectId} 在 ${callResult.region} 遇到节点波动，自动补测备用区域 ${fallbackRegion}…`
+          )
+          const fallbackRes = await runMultiModelVertexCallTest({
+            filePath: rec.filePath,
+            expectedProjectId: rec.projectId,
+            expectedEmail: rec.serviceAccountEmail,
+            region: fallbackRegion,
+            models: VT_SA_DEFAULT_TEST_MODELS,
+            fetcher,
+            onProgress: (mIdx, mTotal, modelName) => {
+              if (!currentTask || signal.aborted) return
+              updateTask({
+                statusMessage: `正在补测第 ${i + 1}/${list.length} 份 JSON（${rec.projectId} · ${fallbackRegion} · [${mIdx + 1}/${mTotal}] ${modelName}）…`
+              })
+            }
+          })
+          const curPassed = (callResult.modelResults || []).filter((m) => m.passed).length
+          const fbPassed = (fallbackRes.modelResults || []).filter((m) => m.passed).length
+          if (fallbackRes.passed || fbPassed > curPassed) {
+            callResult = fallbackRes
+          }
+        }
       }
 
       const saved = await saveDeliveryRecord({
@@ -2585,11 +2602,12 @@ export function createVtSaModule(deps: {
     if (!currentTask) return
     const allPassed = passedCount === updatedList.length
     const rateLimitedCount = updatedList.filter((r) => r.callTest?.category === 'rate_limit').length
+    const bestRegion = updatedList.find((r) => r.callTest?.passed)?.callTest?.region || VT_SA_DEFAULT_CALL_REGION
     const statusMessage = allPassed
-      ? `全部完成！${updatedList.length}/${updatedList.length} 份 JSON 的 4 个 Gemini 4 模型均已测通（已存入 ${currentTask.outputDir ?? '桌面'}）`
+      ? `全部完成！${updatedList.length}/${updatedList.length} 份 JSON 的 5 个模型（Gemini 4 + 3.8 Flash）均已在 ${bestRegion} 测通（New-API 地区建议填 ${bestRegion}，已存入 ${currentTask.outputDir ?? '桌面'}）`
       : rateLimitedCount > 0
-        ? `已生成 ${updatedList.length} 份 JSON（${passedCount} 份 4 模型全通，${rateLimitedCount} 份在 global 遇到 429 限流；可点「🧪 测通」切换 eu 节点或稍后复测）`
-        : `已生成 ${updatedList.length} 份 JSON（${passedCount}/${updatedList.length} 份 4 模型全通，其余可点「🧪 测通」查看逐模型结果）`
+        ? `已生成 ${updatedList.length} 份 JSON（${passedCount} 份 5 模型全通，${rateLimitedCount} 份遇到节点 429 限流；可点「🧪 测通」切换 eu / global / us 节点复测）`
+        : `已生成 ${updatedList.length} 份 JSON（${passedCount}/${updatedList.length} 份 5 模型全通，其余可点「🧪 测通」查看逐模型结果）`
     updateTask({
       status: allPassed ? 'verified_call' : 'downloaded',
       currentStep: 'verify_call',

@@ -13,10 +13,10 @@ import {
   type VtSaStepId
 } from '../../../../shared/modules'
 
-const QUICK_REGIONS = ['global', 'eu', 'us', 'us-central1'] as const
+const QUICK_REGIONS = ['eu', 'global', 'us', 'us-central1'] as const
 
 function shortModelLabel(model: string): string {
-  return model.replace(/^gemini-4-/i, '')
+  return model.replace(/^gemini-4-/i, '').replace(/^gemini-/i, '')
 }
 
 function parseModelsInput(raw: string): string[] {
@@ -196,7 +196,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
     if (res.ok) {
       message.success(
         mode === 'batch_array'
-          ? `已复制 ${res.count ?? 0} 份 JSON 的 New-API 批量数组 [{...}]（部署地区建议填 {"default":"global"}）`
+          ? `已复制 ${res.count ?? 0} 份 JSON 的 New-API 批量数组 [{...}]（部署地区建议填 {"default":"${VT_SA_DEFAULT_CALL_REGION}"}）`
           : '已复制单行压缩 JSON（可直接粘贴到 New-API 单渠道或多 Key 追加，不拆行）'
       )
     } else if (res.error) {
@@ -473,7 +473,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                       style={{ height: 22, fontSize: 11, padding: '0 8px' }}
                       onClick={() => openCallTestModal(rec)}
                     >
-                      🧪 测 4 模型
+                      🧪 测 5 模型
                     </button>
                     <button
                       type="button"
@@ -736,7 +736,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                   style={{ height: 24, fontSize: 11, padding: '0 9px' }}
                   onClick={() => openCallTestModal(st.credential!)}
                 >
-                  🧪 测 4 模型
+                  🧪 测 5 模型
                 </button>
               </>
             )}
@@ -842,7 +842,7 @@ export default function VtSaTaskBar(): React.JSX.Element | null {
                       style={{ height: 21, fontSize: 10.5, padding: '0 7px' }}
                       onClick={() => openCallTestModal(rec)}
                     >
-                      🧪 测 4 模型
+                      🧪 测 5 模型
                     </button>
                   </div>
                 </div>
@@ -893,7 +893,7 @@ function CallTestModal(props: {
   return (
     <Modal
       open={rec !== null}
-      title={rec ? `Vertex 4 模型测通（New-API 同款协议）· ${rec.projectId}` : 'Vertex 模型测通'}
+      title={rec ? `Vertex 5 模型测通（New-API 同款协议）· ${rec.projectId}` : 'Vertex 模型测通'}
       okText={
         props.running
           ? '正在逐一调用 Vertex…'
@@ -928,7 +928,7 @@ function CallTestModal(props: {
           >
             <div>文件：{rec.filePath}</div>
             <div>服务账号：{rec.serviceAccountEmail}</div>
-            <div>New-API 部署地区建议：{`{"default": "${props.region.trim() || 'global'}"}`}</div>
+            <div>New-API 部署地区建议：{`{"default": "${props.region.trim() || VT_SA_DEFAULT_CALL_REGION}"}`}</div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -982,7 +982,7 @@ function CallTestModal(props: {
                   gap: 6
                 }}
               >
-                <span>模型列表（逗号分隔，默认全测 4 个 Gemini 4 模型）</span>
+                <span>模型列表（逗号分隔，默认全测 5 个模型：Gemini 4 + 3.8 Flash）</span>
                 <button
                   type="button"
                   className="cd-btn cd-btn-soft"
@@ -990,7 +990,7 @@ function CallTestModal(props: {
                   disabled={props.running}
                   onClick={() => props.onModelChange(VT_SA_DEFAULT_TEST_MODELS.join(','))}
                 >
-                  重置全部 4 模型
+                  重置全部 5 模型
                 </button>
               </div>
               <Input

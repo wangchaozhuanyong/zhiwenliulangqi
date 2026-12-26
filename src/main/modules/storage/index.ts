@@ -3,8 +3,9 @@
 
 import { app, safeStorage } from 'electron'
 import { chmod, copyFile, readFile, rename } from 'node:fs/promises'
-import { join } from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { atomicWriteJson } from '../../fs-utils'
 import {
   DEFAULT_CLOUDDOCK_SETTINGS,
@@ -176,8 +177,14 @@ export function normalizeStoredTelegramConfig(
     base.proxyMode = raw.proxyMode
   }
   if (typeof raw.customProxyUrlEnc === 'string' && raw.customProxyUrlEnc) {
-    base.customProxyUrl = decryptSecret(raw.customProxyUrlEnc).trim().slice(0, 300)
-    base.customProxyUrlEnc = raw.customProxyUrlEnc
+    const dec = decryptSecret(raw.customProxyUrlEnc).trim().slice(0, 300)
+    if (dec) {
+      base.customProxyUrl = dec
+      base.customProxyUrlEnc = raw.customProxyUrlEnc.startsWith('enc:') ? '' : raw.customProxyUrlEnc
+    } else if (raw.customProxyUrlEnc.startsWith('enc:')) {
+      // 若用户临时拒绝旧版钥匙串授权，保留原 enc: 密文防丢失
+      base.customProxyUrlEnc = raw.customProxyUrlEnc
+    }
   } else if (typeof raw.customProxyUrl === 'string') {
     base.customProxyUrl = raw.customProxyUrl.trim().slice(0, 300)
   }
@@ -252,25 +259,41 @@ function decryptAccountMetaMap(raw: unknown): Record<string, AccountMeta> {
     if (!value || typeof value !== 'object') continue
     const copy: StoredDiskAccountMeta = { ...value }
     if (typeof copy.bankCardEnc === 'string' && copy.bankCardEnc) {
-      copy.bankCard = decryptSecret(copy.bankCardEnc).trim().slice(0, 64)
-    } else if (typeof copy.bankCard === 'string') {
-      copy.bankCard = copy.bankCard.trim().slice(0, 64)
+      const dec = decryptSecret(copy.bankCardEnc).trim().slice(0, 64)
+      if (dec) {
+        copy.bankCard = dec
+        delete copy.bankCardEnc
+      } else if (!copy.bankCardEnc.startsWith('enc:')) {
+        delete copy.bankCardEnc
+      }
+      // 若旧版 enc: 暂未获钥匙串授权，保留 copy.bankCardEnc 防止写回时丢数据
+    } else {
+      if (typeof copy.bankCard === 'string') {
+        copy.bankCard = copy.bankCard.trim().slice(0, 64)
+      }
+      delete copy.bankCardEnc
     }
-    delete copy.bankCardEnc
     out[sid] = copy
   }
   return out
 }
 
-/** 落盘前对账号银行卡与 Telegram 自定义代理（可能含账密）做 safeStorage 加密，不把明文敏感字段写进磁盘 JSON */
+/** 落盘前对账号银行卡与 Telegram 自定义代理（可能含账密）做本地 AES-256-GCM 加密，不把明文敏感字段写进磁盘 JSON */
 export function serializeDbForDisk(db: CloudDockDbSchema): Record<string, unknown> {
   const diskAccountMeta: Record<string, Record<string, unknown>> = {}
   for (const [sid, meta] of Object.entries(db.accountMeta)) {
     const rec: Record<string, unknown> = { ...meta }
     const rawCard = typeof meta.bankCard === 'string' ? meta.bankCard.trim().slice(0, 64) : ''
+    const preservedLegacyEnc =
+      typeof (meta as StoredDiskAccountMeta).bankCardEnc === 'string' &&
+      (meta as StoredDiskAccountMeta).bankCardEnc!.startsWith('enc:')
+        ? (meta as StoredDiskAccountMeta).bankCardEnc!
+        : ''
     delete rec.bankCard
     if (rawCard) {
       rec.bankCardEnc = encryptSecret(rawCard)
+    } else if (preservedLegacyEnc) {
+      rec.bankCardEnc = preservedLegacyEnc
     } else {
       delete rec.bankCardEnc
     }
@@ -279,9 +302,16 @@ export function serializeDbForDisk(db: CloudDockDbSchema): Record<string, unknow
 
   const tgDisk: Record<string, unknown> = { ...db.telegramConfig }
   const rawProxyUrl = db.telegramConfig.customProxyUrl?.trim() || ''
+  const preservedProxyEnc =
+    typeof db.telegramConfig.customProxyUrlEnc === 'string' &&
+    db.telegramConfig.customProxyUrlEnc.startsWith('enc:')
+      ? db.telegramConfig.customProxyUrlEnc
+      : ''
   delete tgDisk.customProxyUrl
   if (rawProxyUrl) {
     tgDisk.customProxyUrlEnc = encryptSecret(rawProxyUrl)
+  } else if (preservedProxyEnc) {
+    tgDisk.customProxyUrlEnc = preservedProxyEnc
   } else {
     delete tgDisk.customProxyUrlEnc
   }
@@ -369,14 +399,74 @@ export function parseRawDbContent(content: string): CloudDockDbSchema | null {
   }
 }
 
+const LOCAL_VAULT_KEY_FILENAME = '.clouddock-local.key'
+let cachedLocalVaultKey: Buffer | null = null
+let cachedLocalVaultKeyPath: string | null = null
+
+function getOrCreateLocalVaultKey(): Buffer {
+  const keyPath = join(app.getPath('userData'), LOCAL_VAULT_KEY_FILENAME)
+  if (cachedLocalVaultKey && cachedLocalVaultKeyPath === keyPath) {
+    return cachedLocalVaultKey
+  }
+  try {
+    if (existsSync(keyPath)) {
+      const hex = readFileSync(keyPath, 'utf8').trim()
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedLocalVaultKey = Buffer.from(hex, 'hex')
+        cachedLocalVaultKeyPath = keyPath
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(keyPath, 0o600)
+          } catch {
+            // ignore
+          }
+        }
+        return cachedLocalVaultKey
+      }
+    }
+  } catch {
+    // 读取失败时尝试重建
+  }
+
+  const freshKey = randomBytes(32)
+  try {
+    mkdirSync(dirname(keyPath), { recursive: true })
+    writeFileSync(keyPath, freshKey.toString('hex'), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(keyPath, 0o600)
+      } catch {
+        // ignore
+      }
+    }
+    cachedLocalVaultKey = freshKey
+    cachedLocalVaultKeyPath = keyPath
+    return freshKey
+  } catch (err) {
+    const code = (err as { code?: string })?.code
+    if (code === 'EEXIST') {
+      const hex = readFileSync(keyPath, 'utf8').trim()
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedLocalVaultKey = Buffer.from(hex, 'hex')
+        cachedLocalVaultKeyPath = keyPath
+        return cachedLocalVaultKey
+      }
+    }
+    throw err
+  }
+}
+
 export function encryptSecret(plain: string): string {
   if (!plain) return ''
   try {
-    if (safeStorage.isEncryptionAvailable()) {
-      return `enc:${safeStorage.encryptString(plain).toString('base64')}`
-    }
+    const key = getOrCreateLocalVaultKey()
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', key, iv)
+    const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+    const tag = cipher.getAuthTag()
+    return `aes:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`
   } catch (error) {
-    console.warn('[clouddock:storage] safeStorage 加密失败，回退 base64 存储:', error)
+    console.warn('[clouddock:storage] 本地 AES-256-GCM 加密失败，回退 base64 存储:', error)
   }
   return `b64:${Buffer.from(plain, 'utf8').toString('base64')}`
 }
@@ -384,6 +474,17 @@ export function encryptSecret(plain: string): string {
 export function decryptSecret(encoded: string): string {
   if (!encoded) return ''
   try {
+    if (encoded.startsWith('aes:')) {
+      const parts = encoded.slice(4).split(':')
+      if (parts.length !== 3) return ''
+      const key = getOrCreateLocalVaultKey()
+      const iv = Buffer.from(parts[0], 'base64')
+      const tag = Buffer.from(parts[1], 'base64')
+      const ciphertext = Buffer.from(parts[2], 'base64')
+      const decipher = createDecipheriv('aes-256-gcm', key, iv)
+      decipher.setAuthTag(tag)
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
+    }
     if (encoded.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
       return safeStorage.decryptString(Buffer.from(encoded.slice(4), 'base64'))
     }
@@ -394,6 +495,62 @@ export function decryptSecret(encoded: string): string {
     console.warn('[clouddock:storage] 密钥解密失败:', error)
   }
   return ''
+}
+
+/** 将历史遗留的 macOS Keychain enc: 密文一次性无损重加密为本地 0600 AES-256-GCM 密文（后续启动彻底免输电脑密码） */
+function migrateLegacyKeychainEncInDb(db: CloudDockDbSchema): { migrated: number; failed: number } {
+  let migrated = 0
+  let failed = 0
+
+  for (const meta of Object.values(db.accountMeta)) {
+    const legacy = (meta as StoredDiskAccountMeta).bankCardEnc
+    if (typeof legacy === 'string' && legacy.startsWith('enc:')) {
+      failed += 1
+    }
+  }
+
+  for (const p of db.proxies) {
+    if (typeof p.passwordEnc === 'string' && p.passwordEnc.startsWith('enc:')) {
+      const plain = decryptSecret(p.passwordEnc)
+      if (plain) {
+        p.passwordEnc = encryptSecret(plain)
+        migrated += 1
+      } else {
+        failed += 1
+      }
+    }
+  }
+
+  for (const entry of db.twoFaEntries) {
+    if (typeof entry.secretEnc === 'string' && entry.secretEnc.startsWith('enc:')) {
+      const plain = decryptSecret(entry.secretEnc)
+      if (plain) {
+        entry.secretEnc = encryptSecret(plain)
+        migrated += 1
+      } else {
+        failed += 1
+      }
+    }
+  }
+
+  if (typeof db.telegramConfig.botTokenEnc === 'string' && db.telegramConfig.botTokenEnc.startsWith('enc:')) {
+    const plain = decryptSecret(db.telegramConfig.botTokenEnc)
+    if (plain) {
+      db.telegramConfig.botTokenEnc = encryptSecret(plain)
+      migrated += 1
+    } else {
+      failed += 1
+    }
+  }
+
+  if (
+    typeof db.telegramConfig.customProxyUrlEnc === 'string' &&
+    db.telegramConfig.customProxyUrlEnc.startsWith('enc:')
+  ) {
+    failed += 1
+  }
+
+  return { migrated, failed }
 }
 
 export function generateFingerprintSeed(): string {
@@ -509,22 +666,23 @@ export function createCloudDockStorage(): CloudDockStorage {
     return null
   }
 
-  async function readFromDisk(): Promise<CloudDockDbSchema> {
+  async function readFromDisk(): Promise<{ db: CloudDockDbSchema; hadLegacyKeychainEnc: boolean }> {
     const dbPath = getDbPath()
     try {
       const content = await readFile(dbPath, 'utf8')
+      const hadLegacyKeychainEnc = content.includes('"enc:')
       const parsed = parseRawDbContent(content)
       if (!parsed) {
         throw new Error('数据库根节点不是合法 JSON 对象')
       }
       // 首次读取即收敛既有文件权限（0o600，仅当前用户可读）
       await tightenFilePermission(dbPath)
-      return parsed
+      return { db: parsed, hadLegacyKeychainEnc }
     } catch (error) {
       const code = (error as { code?: string })?.code
       if (code === 'ENOENT') {
         const recovered = await tryRecoverFromBackup()
-        return recovered ?? createEmptyDb()
+        return { db: recovered ?? createEmptyDb(), hadLegacyKeychainEnc: false }
       }
       // 损坏隔离：保留坏文件为 .corrupt-<时间戳>，绝不直接用空库覆盖丢失历史数据
       const corruptPath = `${dbPath}.corrupt-${Date.now()}`
@@ -539,16 +697,31 @@ export function createCloudDockStorage(): CloudDockStorage {
         console.warn('[clouddock:storage] 隔离损坏 clouddock-db.json 失败:', quarantineErr)
       }
       const recovered = await tryRecoverFromBackup()
-      if (recovered) return recovered
-      return createEmptyDb()
+      if (recovered) return { db: recovered, hadLegacyKeychainEnc: false }
+      return { db: createEmptyDb(), hadLegacyKeychainEnc: false }
     }
   }
 
   async function load(): Promise<CloudDockDbSchema> {
     if (!cache) {
-      const loaded = await readFromDisk()
-      const needsMigrationPersist = loaded.version < CLOUDDOCK_DB_VERSION
+      const { db: loaded, hadLegacyKeychainEnc } = await readFromDisk()
+      let needsMigrationPersist = loaded.version < CLOUDDOCK_DB_VERSION
       loaded.version = CLOUDDOCK_DB_VERSION
+
+      if (hadLegacyKeychainEnc) {
+        const res = migrateLegacyKeychainEncInDb(loaded)
+        if (res.failed === 0) {
+          needsMigrationPersist = true
+          console.info(
+            `[clouddock:storage] 已将旧版钥匙串密文无损迁移至本地 AES-256-GCM 密钥库（${res.migrated} 项显式重加密 + 银行卡/代理字段），后续启动将自动启用免钥匙串模式`
+          )
+        } else {
+          console.warn(
+            `[clouddock:storage] 检测到 ${res.failed} 条旧版钥匙串密文未解密（可能拒绝了系统钥匙串授权），已保留原密文未覆盖`
+          )
+        }
+      }
+
       cache = loaded
       if (needsMigrationPersist) {
         await mutate(() => undefined).catch(() => undefined)
