@@ -141,6 +141,8 @@ export interface ProjectDiscoverySnapshot {
   currentProjectId: string | null
   projects: VtApiProjectOption[]
   projectHealthHints: Record<string, ProjectHealthHint>
+  tableRowCount?: number
+  chargedProjectIds?: string[]
   loading: boolean
 }
 
@@ -343,6 +345,8 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       currentProjectId: null,
       projects: [],
       projectHealthHints: {},
+      tableRowCount: 0,
+      chargedProjectIds: [],
       loading: false
     }
   }
@@ -358,13 +362,17 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
     const accessDenied =
       /you do not have sufficient permissions|permission denied|您没有足够的权限|您沒有足夠的權限|无权访问/.test(lowerBody);
 
-    const loading = Boolean(
-      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]') &&
-        bodyText.trim().length < 220
+    const hasProgressIndicator = Boolean(
+      document.querySelector('mat-spinner, mat-progress-bar, [role="progressbar"]')
     );
+    const isResourceManagerPage = /cloud-resource-manager/i.test(href);
+    const explicitNoResources =
+      /you don[’']t have any projects|no projects found|no resources found|没有项目|暂无项目|没有资源/i.test(lowerBody);
 
     const found = new Map();
     const healthHints = {};
+    const chargedSet = new Set();
+    let tableRowCount = 0;
     const pidRe = /^(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,30}[a-z0-9]$/;
     const pNumRe = /^\\d{8,16}$/;
     const reservedSlugs = new Set([
@@ -451,8 +459,18 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
           }
         }
         if (pid) {
+          tableRowCount += 1;
           pushProj(pid, name || pid, num);
           recordRowHealth(pid, row);
+          if (
+            cells.some((c) =>
+              /^(?:myr|usd|rm|aud|eur|gbp|hkd|sgd|twd|jpy|cny|a\\$|au\\$|us\\$|hk\\$|nt\\$|s\\$|c\\$|€|£|¥|\\$)\\s*[0-9][0-9.,]*$/i.test(
+                c
+              )
+            )
+          ) {
+            chargedSet.add(pid);
+          }
         }
       }
       // 顺带扫行内带 ?project= 的链接
@@ -506,6 +524,13 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
     }));
     list.sort((a, b) => Number(Boolean(b.isCurrent)) - Number(Boolean(a.isCurrent)));
 
+    const loading = Boolean(
+      (hasProgressIndicator && bodyText.trim().length < 220) ||
+        (isResourceManagerPage &&
+          tableRowCount === 0 &&
+          (hasProgressIndicator || !explicitNoResources))
+    );
+
     return {
       href,
       loggedInEmail,
@@ -517,6 +542,8 @@ export async function inspectProjectsOnConsole(wc: WebContents): Promise<Project
       currentProjectId: currentPid,
       projects: list.slice(0, 120),
       projectHealthHints: healthHints,
+      tableRowCount,
+      chargedProjectIds: [...chargedSet],
       loading
     };
   })()`)) as ProjectDiscoverySnapshot

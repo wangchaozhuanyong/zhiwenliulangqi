@@ -179,6 +179,7 @@ export function createVtSaModule(deps: {
   let policyUnlockRetryCounts = new Map<string, number>()
   let skippedUnusableProjects = new Set<string>()
   let batchKnownProjectIds = new Set<string>()
+  let spareExistingProjects: string[] = []
   let projectCreateQuotaExhausted = false
   let observedConsoleEmail: string | null = null
   let outputDirResetDone = false
@@ -731,7 +732,7 @@ export function createVtSaModule(deps: {
       await abortableSleep(2000, signal)
       if (signal.aborted) return { ok: false }
 
-      for (let rmAttempt = 0; rmAttempt < 4; rmAttempt += 1) {
+      for (let rmAttempt = 0; rmAttempt < 7; rmAttempt += 1) {
         if (signal.aborted) return { ok: false }
         const readyRm = guard.assertReadyForAction({ requireOfficialConsole: true })
         if (!readyRm.ok) {
@@ -748,8 +749,13 @@ export function createVtSaModule(deps: {
           pauseTask('login_required')
           return { ok: false }
         }
-        if (!rmSnap.loading && rmSnap.projects.length > 0) break
-        if (rmAttempt < 3) await abortableSleep(1300, signal)
+        if (
+          !rmSnap.loading &&
+          ((rmSnap.tableRowCount ?? 0) > 0 || (rmAttempt >= 3 && rmSnap.projects.length > 0))
+        ) {
+          break
+        }
+        if (rmAttempt < 6) await abortableSleep(1400, signal)
       }
 
       if (rmSnap && rmSnap.projects.length === 0) {
@@ -767,6 +773,7 @@ export function createVtSaModule(deps: {
         }
       }
 
+      const rmChargedIds = new Set(rmSnap?.chargedProjectIds ?? [])
       for (const p of rmSnap?.projects ?? []) {
         const hint = rmSnap?.projectHealthHints[p.projectId]
         if (hint?.status === 'pending_delete') {
@@ -784,7 +791,7 @@ export function createVtSaModule(deps: {
         mergedMap.set(p.projectId, {
           projectId: p.projectId,
           name: p.name,
-          billingLinked: false
+          billingLinked: rmChargedIds.has(p.projectId)
         })
       }
 
@@ -868,8 +875,31 @@ export function createVtSaModule(deps: {
       }
     }
 
+    const existingOwnedIds = new Set(
+      (deps.storage.getCached().vtSaRecords[currentTask.sessionId] ?? [])
+        .map((r) => r.projectId)
+        .filter((pid): pid is string => Boolean(pid))
+    )
+
+    const sortBatchProjectsWithOwnership = (
+      list: Array<{ projectId: string; name: string; billingLinked: boolean }>
+    ): void => {
+      list.sort((a, b) => {
+        const billingDiff = Number(b.billingLinked) - Number(a.billingLinked)
+        if (billingDiff !== 0) return billingDiff
+        // 已在本账号历史成功交付过的项目优先，避免企业组织下排在前面的子号无权项目导致白跑跳过
+        const ownedDiff = Number(existingOwnedIds.has(b.projectId)) - Number(existingOwnedIds.has(a.projectId))
+        if (ownedDiff !== 0) return ownedDiff
+        const aIsGenLang = a.projectId.startsWith('gen-lang-client-') ? 1 : 0
+        const bIsGenLang = b.projectId.startsWith('gen-lang-client-') ? 1 : 0
+        return aIsGenLang - bIsGenLang
+      })
+    }
+    sortBatchProjectsWithOwnership(initial.projects)
+
     const planned = [...currentTask.plannedProjectIds]
     const seen = new Set(planned)
+    const spareSeen = new Set(spareExistingProjects)
     const knownAll = new Set([
       ...batchKnownProjectIds,
       ...skippedUnusableProjects,
@@ -882,10 +912,15 @@ export function createVtSaModule(deps: {
     for (const p of initial.projects) {
       if (p.billingLinked) confirmedBillingProjects.add(p.projectId)
       if (skippedUnusableProjects.has(p.projectId)) continue
-      if (planned.length >= targetCount) break
-      if (!seen.has(p.projectId)) {
-        planned.push(p.projectId)
-        seen.add(p.projectId)
+      if (planned.length < targetCount) {
+        if (!seen.has(p.projectId)) {
+          planned.push(p.projectId)
+          seen.add(p.projectId)
+        }
+      } else if (!seen.has(p.projectId) && !spareSeen.has(p.projectId)) {
+        // 保留其余已发现项目作为备选队列：一旦遇到企业子号无权项目被跳过，优先从现有项目补位，避免配额已满时误停
+        spareExistingProjects.push(p.projectId)
+        spareSeen.add(p.projectId)
       }
     }
 
@@ -894,7 +929,9 @@ export function createVtSaModule(deps: {
       pushTimeline(
         'lock_target',
         'ok',
-        `已发现 ${planned.length} 个现有项目（${planned.join(', ')}）`
+        spareExistingProjects.length > 0
+          ? `已发现 ${planned.length + spareExistingProjects.length} 个现有项目（优先锁定 ${planned.join(', ')}，备选 ${spareExistingProjects.length} 个）`
+          : `已发现 ${planned.length} 个现有项目（${planned.join(', ')}）`
       )
     }
 
@@ -2718,12 +2755,24 @@ export function createVtSaModule(deps: {
             serviceAccountEmail: null,
             serviceAccountName: null
           })
-          if (remaining.length < currentTask.targetCount && !projectCreateQuotaExhausted) {
-            const prov = await tryProvisionOneReplacementProject(signal)
-            if ((!prov.ok && prov.paused) || signal.aborted || !currentTask) return
-            if (prov.ok) {
-              const appended = [...currentTask.plannedProjectIds, prov.projectId]
+          if (remaining.length < currentTask.targetCount) {
+            let replacedFromSpare = false
+            while (spareExistingProjects.length > 0) {
+              const sparePid = spareExistingProjects.shift()!
+              if (skippedUnusableProjects.has(sparePid) || remaining.includes(sparePid)) continue
+              const appended = [...currentTask.plannedProjectIds, sparePid]
               updateTask({ plannedProjectIds: appended })
+              pushTimeline('lock_target', 'info', `已自动切换至下一个已有项目补位：${sparePid}`)
+              replacedFromSpare = true
+              break
+            }
+            if (!replacedFromSpare && !projectCreateQuotaExhausted) {
+              const prov = await tryProvisionOneReplacementProject(signal)
+              if ((!prov.ok && prov.paused) || signal.aborted || !currentTask) return
+              if (prov.ok) {
+                const appended = [...currentTask.plannedProjectIds, prov.projectId]
+                updateTask({ plannedProjectIds: appended })
+              }
             }
           }
           if (currentTask.plannedProjectIds.length < currentTask.targetCount) {
@@ -2862,6 +2911,7 @@ export function createVtSaModule(deps: {
     policyUnlockRetryCounts = new Map()
     skippedUnusableProjects = new Set()
     batchKnownProjectIds = new Set()
+    spareExistingProjects = []
     projectCreateQuotaExhausted = false
     observedConsoleEmail = null
     outputDirResetDone = false
